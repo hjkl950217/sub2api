@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -69,34 +70,11 @@ func NormalizeCompactionTriggerInputOrder(body []byte) ([]byte, bool, error) {
 		return body, false, nil
 	}
 	// 重排前核对所有嵌套对象，使输出继续采用完整解码的末值语义。
-	if compactionPayloadHasDuplicateKeys(root) {
+	if _, conflict := requestmodel.ConflictingField("application/json", body); conflict {
 		return normalizeCompactionTriggerInputOrderDecoded(body)
 	}
 	items = append(items, `{"type":"compaction_trigger"}`)
 	return replaceOpenAIRawInput(body, input, items), true, nil
-}
-
-func compactionPayloadHasDuplicateKeys(value gjson.Result) bool {
-	if !value.IsObject() && !value.IsArray() {
-		return false
-	}
-	var seen map[string]struct{}
-	if value.IsObject() {
-		seen = make(map[string]struct{})
-	}
-	duplicate := false
-	value.ForEach(func(key, child gjson.Result) bool {
-		if seen != nil {
-			if _, exists := seen[key.Str]; exists {
-				duplicate = true
-				return false
-			}
-			seen[key.Str] = struct{}{}
-		}
-		duplicate = compactionPayloadHasDuplicateKeys(child)
-		return !duplicate
-	})
-	return duplicate
 }
 
 func normalizeCompactionTriggerInputOrderDecoded(body []byte) ([]byte, bool, error) {

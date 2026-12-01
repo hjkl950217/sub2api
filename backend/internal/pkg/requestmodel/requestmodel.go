@@ -48,7 +48,7 @@ func FromBodyCandidates(routePath, contentType string, body []byte) []string {
 	if doc := TrimUTF8BOM(body); LooksLikeJSON(doc) {
 		// 按内容识别 JSON，不看 Content-Type：JSON handler 不校验请求头，且宽容
 		// 读取会剥掉 BOM，两者都不能成为绕过准入的手段。gjson 只读首个顶层值。
-		// 同步解析时复用请求字节，返回给路由与计费的模型名单独持有字符串。
+		// 同步解析时复用请求字节，返回的模型名独立拥有字符串。
 		root := gjson.Parse(unsafe.String(unsafe.SliceData(doc), len(doc)))
 		topLevel = jsonModelCandidates(root)
 		session = jsonSessionModelCandidates(root)

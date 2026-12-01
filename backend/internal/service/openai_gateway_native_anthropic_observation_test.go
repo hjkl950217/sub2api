@@ -120,15 +120,12 @@ func TestNativeAnthropicResponseObservationReachesUsage(t *testing.T) {
 			require.Equal(t, 20, result.Usage.InputTokens)
 			wantOutput := 10
 			if tt.partial {
-				// 二开：message_start 已上报的 output_tokens=1 在流中断时保留计费。
+				// 流在 message_delta 前中断：保留 message_start 已上报的 output_tokens（夹具为 1），
+				// 而不是记成 0（#7873）。
 				wantOutput = 1
 			}
 			require.Equal(t, wantOutput, result.Usage.OutputTokens)
-			if tt.disconnect {
-				require.True(t, result.ClientDisconnect)
-			} else if !tt.partial {
-				require.False(t, result.ClientDisconnect)
-			}
+			require.Equal(t, tt.disconnect, result.ClientDisconnect)
 			if !tt.disconnect {
 				require.Equal(t, wire, rec.Body.String(), "observation must preserve the upstream response bytes")
 			}

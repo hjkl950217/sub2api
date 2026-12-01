@@ -713,9 +713,14 @@ type ClaudeUsage struct {
 	CacheCreation1hTokens    int // 1小时缓存创建token（来自嵌套 cache_creation 对象）
 	ImageOutputTokens        int `json:"image_output_tokens,omitempty"`
 
+	// FORK-ANCHOR: claude-usage-server-tool-fields (二开：服务端工具用量不在顶层计数里，单独记)
 	// Provider-billed items that sit outside the top-level counts (usage.server_tool_use / usage.iterations).
 	WebSearchRequests int                    `json:"-"`
 	Iterations        []ClaudeUsageIteration `json:"-"`
+	// thinkingTokens 是 usage.output_tokens_details.thinking_tokens（output_tokens 的子集，不另计费），
+	// 只用于转 OpenAI 格式时输出 reasoning_tokens；上游给了才算数（0 也算）。
+	thinkingTokens        int
+	thinkingTokensPresent bool
 
 	cacheCreationInputTokensPresent     bool
 	cacheCreationInputTokensFromDetails bool
