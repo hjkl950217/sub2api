@@ -18,11 +18,12 @@ func TestStrictHTTPResponsesInvalidCallIDs(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, changed)
 				require.Equal(t, "900719925474099312345", gjson.GetBytes(next, "unknown").Raw)
+				// 具名无 call_id 的上下文项按原生类型原样放行；无名且无合法 call_id 的孤儿被丢弃。
 				require.Len(t, gjson.GetBytes(next, "input").Array(), 3)
 				require.Equal(t, "before", gjson.GetBytes(next, "input.0.content").String())
-				require.Equal(t, "user", gjson.GetBytes(next, "input.1.role").String())
-				require.Contains(t, gjson.GetBytes(next, "input.1.content.0.text").String(), "Recovered tool/delegation context")
-				require.Equal(t, "\n exact task \t\n", gjson.GetBytes(next, "input.1.content.1.text").String())
+				require.Equal(t, "function_call_output", gjson.GetBytes(next, "input.1.type").String())
+				require.Equal(t, "delegate", gjson.GetBytes(next, "input.1.name").String())
+				require.Equal(t, "\n exact task \t\n", gjson.GetBytes(next, "input.1.output").String())
 				require.Equal(t, "after", gjson.GetBytes(next, "input.2.content").String())
 				again, changed, err := sanitizeStrictHTTPResponsesBody(next)
 				require.NoError(t, err)
@@ -56,22 +57,19 @@ func TestStrictHTTPResponsesRawPreservation(t *testing.T) {
 }
 
 func TestStrictHTTPResponsesStructuredRecovery(t *testing.T) {
+	// 结构化输出的上下文项按原生形态透传（不引号化进 message），JSON 合法性由原样转发保证。
 	output := `[{"type":"input_image","image_url":"data:image/png;base64,AA=="},{"type":"input_text","text":" exact "},{"unknown":900719925474099312345}]`
 	body := []byte(`{"input":[{"type":"function_call_output","name":"task","output":` + output + `}]}`)
 	next, changed, err := sanitizeStrictHTTPResponsesBody(body)
 	require.NoError(t, err)
-	require.True(t, changed)
-	recovered := gjson.GetBytes(next, "input.0.content.1.text").String()
-	var original, got any
-	require.NoError(t, decodeOpenAIJSONUseNumber([]byte(output), &original))
-	require.NoError(t, decodeOpenAIJSONUseNumber([]byte(recovered), &got))
-	require.Equal(t, original, got)
+	require.False(t, changed)
 	require.True(t, json.Valid(next))
+	require.Equal(t, "task", gjson.GetBytes(next, "input.0.name").String())
+	require.JSONEq(t, output, gjson.GetBytes(next, "input.0.output").Raw)
 }
 
 func TestStrictHTTPResponsesPrecheckPolicy(t *testing.T) {
 	for _, fixture := range []string{
-		`{"previous_response_id":"resp","input":[{"type":"function_call_output","name":"task","output":"task"}]}`,
 		`{"previous_response_id":"resp","input":[],"input":[{"type":"function_call_output","output":"drop"}]}`,
 		`{"previous_response_id":"resp","in\u0070ut":[{"type":"function_call_output","output":"drop"}]}`,
 	} {
@@ -81,6 +79,13 @@ func TestStrictHTTPResponsesPrecheckPolicy(t *testing.T) {
 		require.True(t, changed)
 		require.NotEqual(t, fixture, string(next))
 	}
+	// 具名无 call_id 的上下文项不属于孤儿。预检是保守判断（可能仍需清理），
+	// 实际清理必须对这份 body 保持无操作。
+	named := `{"previous_response_id":"resp","input":[{"type":"function_call_output","name":"task","output":"task"}]}`
+	next, changed, err := sanitizeStrictHTTPResponsesBody([]byte(named))
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Equal(t, named, string(next))
 }
 
 // Reproduce a clean continuation whose malformed output exists only in replay.
@@ -114,11 +119,13 @@ func TestStrictHTTPResponsesMergedReplay(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, changed)
 			items := gjson.GetBytes(next, "input").Array()
+			// 无名且无合法 call_id 的孤儿项被丢弃，其余项（含具名上下文项、纯文本、
+			// 已配对工具输出、服务端历史、密文项）原样保留。
 			require.Len(t, items, len(merged)-1)
 			require.Equal(t, "before", items[0].Get("content").String())
-			require.Equal(t, "user", items[1].Get("role").String())
-			require.Contains(t, items[1].Get("content.0.text").String(), "Recovered tool/delegation context")
-			require.Equal(t, "\n exact delegation \t\n", items[1].Get("content.1.text").String())
+			require.Equal(t, "function_call_output", items[1].Get("type").String())
+			require.Equal(t, "delegate", items[1].Get("name").String())
+			require.Equal(t, "\n exact delegation \t\n", items[1].Get("output").String())
 			for i := 3; i < len(merged); i++ {
 				require.JSONEq(t, string(merged[i]), items[i-1].Raw)
 			}

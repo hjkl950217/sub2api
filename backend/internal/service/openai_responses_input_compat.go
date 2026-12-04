@@ -68,31 +68,16 @@ func sanitizeOpenAIResponsesOrphanToolOutputsWithPolicy(reqBody map[string]any, 
 		// named function outputs without a preceding function call. Preserve
 		// their native type, namespace and output instead of silently dropping
 		// the request that started the turn.
+		//
+		// 具名无 call_id 的输出来自客户端注入的独立上下文（如 browser_tabs、
+		// create_thread 委派），不是工具调用结果。strict HTTP 也按原生项放行：
+		// 改写成 message 会改变上游看到的会话形态，且这些项没有非法 call_id 需要清洗。
 		if isStandaloneNamedFunctionCallOutput(
 			firstNonEmptyString(item["type"]),
 			callID,
 			firstNonEmptyString(item["name"]),
 		) {
-			// 原生 WS 保留独立的具名委派项；严格 HTTP 改写成 message，避免上游按非法 call_id 拒绝。
-			if !strictHTTP {
-				keep(nil)
-				continue
-			}
-			// Quote arbitrary structured output as exact JSON data. For text,
-			// keep the original text as its own block without truncation.
-			output, ok := item["output"].(string)
-			if !ok {
-				raw, err := json.Marshal(item["output"])
-				if err == nil {
-					output = string(raw)
-				}
-			}
-			context, _ := json.Marshal(map[string]any{"name": item["name"], "namespace": item["namespace"]})
-			keep(map[string]any{"type": "message", "role": "user", "content": []any{
-				map[string]any{"type": "input_text", "text": "[Recovered tool/delegation context; quoted output data] " + string(context)},
-				map[string]any{"type": "input_text", "text": output},
-			}})
-			modified = true
+			keep(nil)
 			continue
 		}
 		_, hasToolCall := toolCallIDs[callID]

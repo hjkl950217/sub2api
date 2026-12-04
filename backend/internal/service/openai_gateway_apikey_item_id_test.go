@@ -315,15 +315,15 @@ func TestOpenAIGatewayService_StrictHTTPDelegationMatrix(t *testing.T) {
 				require.NoError(t, err)
 				require.NotNil(t, result)
 				require.NotNil(t, upstream.lastReq)
-				require.Equal(t, "message", gjson.GetBytes(upstream.lastBody, "input.0.type").String())
-				require.Equal(t, "user", gjson.GetBytes(upstream.lastBody, "input.0.role").String())
-				require.Equal(t, " exact delegated task\n", gjson.GetBytes(upstream.lastBody, "input.0.content.1.text").String())
-				for _, item := range gjson.GetBytes(upstream.lastBody, "input").Array() {
-					if isCodexToolCallOutputItemType(item.Get("type").String()) {
-						require.Equal(t, gjson.String, item.Get("call_id").Type)
-						require.NotEmpty(t, strings.TrimSpace(item.Get("call_id").String()))
-					}
-				}
+				// 具名无 call_id 的委派项按原生类型与内容原样放行（见 openai_responses_input_compat.go
+				// 的 isStandaloneNamedFunctionCallOutput 分支）：它没有需要清洗的非法 call_id，
+				// 改写成 message 会改变上游看到的会话形态。
+				require.Equal(t, "function_call_output", gjson.GetBytes(upstream.lastBody, "input.0.type").String())
+				require.Equal(t, "delegate", gjson.GetBytes(upstream.lastBody, "input.0.name").String())
+				require.Equal(t, " exact delegated task\n", gjson.GetBytes(upstream.lastBody, "input.0.output").String())
+				// call_id 保持进场形态（这里是 JSON null），不会被改写成伪造的字符串 ID。
+				require.NotEqual(t, gjson.String, gjson.GetBytes(upstream.lastBody, "input.0.call_id").Type)
+				// 空白 call_id 的项既非具名委派也非合法工具输出，必须丢弃。
 				require.NotContains(t, string(upstream.lastBody), `"output":"drop"`)
 			})
 		}
