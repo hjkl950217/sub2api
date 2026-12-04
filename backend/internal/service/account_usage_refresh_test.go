@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -431,7 +432,8 @@ func TestAccountUsageRefresh_AntigravityForceCacheAndFlight(t *testing.T) {
 	defer func() { antigravity.BaseURLs, antigravity.DefaultURLAvailability = oldURLs, oldAvailability }()
 	a := &Account{ID: 1, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "token"}}
 	s := &AccountUsageService{cache: NewUsageCache(), antigravityQuotaFetcher: NewAntigravityQuotaFetcher(nil, nil)}
-	s.cache.antigravityCache.Store(a.ID, &antigravityUsageCache{usageInfo: &UsageInfo{FiveHour: &UsageProgress{Utilization: 12}}, timestamp: time.Now()})
+	tokenHash := sha256.Sum256([]byte(a.GetCredential("access_token")))
+	s.cache.antigravityCache.Store(a.ID, &antigravityUsageCache{accessTokenHash: tokenHash, usageInfo: &UsageInfo{FiveHour: &UsageProgress{Utilization: 12}}, timestamp: time.Now()})
 	u, err := s.getAntigravityUsage(t.Context(), a, false)
 	require.NoError(t, err)
 	require.Equal(t, 12.0, u.FiveHour.Utilization)
@@ -452,10 +454,13 @@ func TestAccountUsageRefresh_AntigravityForceCacheAndFlight(t *testing.T) {
 	close(release)
 	wg.Wait()
 	require.EqualValues(t, 1, fetches.Load())
+	// A forced query never answers from the cache, not even a negative one: the
+	// usage cell's query button has to reach upstream, so this issues a second
+	// real request.
 	negative := &UsageInfo{ErrorCode: errorCodeRateLimited, Error: "HTTP 429"}
-	s.cache.antigravityCache.Store(a.ID, &antigravityUsageCache{usageInfo: negative, timestamp: time.Now()})
+	s.cache.antigravityCache.Store(a.ID, &antigravityUsageCache{accessTokenHash: tokenHash, usageInfo: negative, timestamp: time.Now()})
 	u, err = s.getAntigravityUsage(t.Context(), a, true)
 	require.NoError(t, err)
-	require.Same(t, negative, u)
-	require.EqualValues(t, 1, fetches.Load())
+	require.NotSame(t, negative, u)
+	require.EqualValues(t, 2, fetches.Load())
 }
