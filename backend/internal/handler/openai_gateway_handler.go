@@ -2065,37 +2065,6 @@ func isResponsesServerSideCallType(typ string) bool {
 	}
 }
 
-func hasMissingOrBlankCallID(item map[string]any) bool {
-	callIDValue, exists := item["call_id"]
-	if !exists {
-		return true
-	}
-	callID, isString := callIDValue.(string)
-	return isString && strings.TrimSpace(callID) == ""
-}
-
-// isCodexCoexistingStandaloneOutput 允许同一请求中的合法兄弟 Codex ExternalMessage 共存：
-//  1. automation_update 与 delegation（create_thread/send_message_to_thread）可共存，避免两步归一化互相死锁；
-//  2. namespace=="agent" 的 standalone 环境上下文（如 browser_tabs/terminal_info）与 codex_app 任务触发独立，
-//     不应阻断 automation/delegation 归一化。
-//
-// 注意：不放行 codex_app/codex_tui 下畸形的非候选输出，保留原有拒绝语义。
-func isCodexCoexistingStandaloneOutput(item map[string]any) bool {
-	if !hasMissingOrBlankCallID(item) {
-		return false
-	}
-	if isCodexAutomationCandidate(item) || isCodexDelegationCandidate(item) {
-		return true
-	}
-	if stringField(item, "type") != "function_call_output" ||
-		stringField(item, "namespace") != "agent" ||
-		strings.TrimSpace(stringField(item, "name")) == "" {
-		return false
-	}
-	_, ok := item["output"].(string)
-	return ok
-}
-
 func isCodexDelegationCandidate(item map[string]any) bool {
 	if stringField(item, "type") != "function_call_output" ||
 		!isCodexDelegationTool(stringField(item, "namespace"), stringField(item, "name")) {
