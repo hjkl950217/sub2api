@@ -69,6 +69,20 @@ var (
 	openAIResponsesCallIDFieldBytes = []byte(`"call_id"`)
 )
 
+// openAIResponsesInputItemSanitization reports which identifiers of one input
+// item have to be removed.
+func openAIResponsesInputItemSanitization(item gjson.Result) (stripID, stripCallID bool) {
+	if !item.IsObject() {
+		return false, false
+	}
+	itemType := strings.TrimSpace(item.Get("type").String())
+	stripCallID = item.Get("call_id").Exists() && shouldStripOpenAIResponsesNonPairCallID(itemType)
+	if id := item.Get("id"); id.Type == gjson.String {
+		stripID = shouldStripOpenAIResponsesInputItemID(itemType, id.String())
+	}
+	return stripID, stripCallID
+}
+
 func sanitizeOpenAIResponsesInputItemIDs(body []byte) ([]byte, bool, error) {
 	if !bytes.Contains(body, openAIResponsesIDFieldBytes) && !bytes.Contains(body, openAIResponsesCallIDFieldBytes) && !JSONMayEscapePlainASCII(body) {
 		return body, false, nil
@@ -89,78 +103,44 @@ func sanitizeOpenAIResponsesInputItemIDsWithInput(body []byte, input gjson.Resul
 		return body, false, nil
 	}
 
-	type inputItem struct {
-		raw         string
-		stripID     bool
-		stripCallID bool
-	}
-
-	items := make([]inputItem, 0)
-	input.ForEach(func(_, item gjson.Result) bool {
-		parsed := inputItem{raw: item.Raw}
-		if item.IsObject() {
-			var itemType, id gjson.Result
-			var seenType, seenID, seenCallID bool
-			item.ForEach(func(k, v gjson.Result) bool {
-				switch k.Str {
-				case "type":
-					if !seenType {
-						itemType = v
-						seenType = true
-					}
-				case "id":
-					if !seenID {
-						id = v
-						seenID = true
-					}
-				case "call_id":
-					if !seenCallID {
-						seenCallID = true
-					}
-				}
-				return !seenType || !seenID || !seenCallID
-			})
-			trimmedItemType := strings.TrimSpace(itemType.String())
-			parsed.stripCallID = seenCallID && shouldStripOpenAIResponsesNonPairCallID(trimmedItemType)
-			if seenID && id.Type == gjson.String {
-				parsed.stripID = shouldStripOpenAIResponsesInputItemID(trimmedItemType, id.String())
-			}
-		}
-		items = append(items, parsed)
-		return true
-	})
-	hasSanitization := false
-	for _, item := range items {
-		if item.stripID || item.stripCallID {
-			hasSanitization = true
-			break
-		}
-	}
-	if !hasSanitization {
-		return body, false, nil
-	}
-
 	// Codex replays tool outputs with IDs that have to be stripped, and those
-	// outputs (including images) are most of the body. Write the result once:
-	// unchanged items are copied as they are and changed items are rewritten
-	// straight into the result, so no item is copied more than once. Removing
-	// members and the whitespace between items never makes the body longer.
+	// outputs (including images) are most of the body. Write the result once in
+	// a single ForEach: unchanged items are copied as they are and changed items
+	// are rewritten straight into the result, so no item is parsed or copied more
+	// than once. Removing members and the whitespace between items never makes
+	// the body longer. If nothing needed stripping the buffered result is
+	// discarded and the original body is returned, keeping the no-op path
+	// allocation-free apart from this buffer.
 	result := make([]byte, 0, len(body))
 	result = append(result, body[:input.Index]...)
 	result = append(result, '[')
-	for index, item := range items {
+	index := 0
+	changed := false
+	var err error
+	input.ForEach(func(_, item gjson.Result) bool {
 		if index > 0 {
 			result = append(result, ',')
 		}
-		if item.stripID || item.stripCallID {
-			var err error
-			result, err = appendOpenAIResponsesInputItemWithoutIDs(result, item.raw, item.stripID, item.stripCallID)
+		stripID, stripCallID := openAIResponsesInputItemSanitization(item)
+		if stripID || stripCallID {
+			changed = true
+			result, err = appendOpenAIResponsesInputItemWithoutIDs(result, item.Raw, stripID, stripCallID)
 			if err != nil {
-				return nil, false, fmt.Errorf("sanitize input.%d: %w", index, err)
+				err = fmt.Errorf("sanitize input.%d: %w", index, err)
+				return false
 			}
-			continue
+			index++
+			return true
 		}
-		result = append(result, item.raw...)
+		result = append(result, item.Raw...)
+		index++
+		return true
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if !changed {
+		return body, false, nil
 	}
 	result = append(result, ']')
 	return append(result, body[input.Index+len(input.Raw):]...), true, nil
