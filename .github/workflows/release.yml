@@ -35,6 +35,11 @@ on:
         required: false
         type: boolean
         default: false
+      allow_version_mismatch:
+        description: 'Re-release an older tag whose committed VERSION predates the tag (builds with the tag version)'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: release-${{ github.repository }}
@@ -82,11 +87,15 @@ jobs:
           # FORK-ANCHOR: ci-version-file-plan（把 use_version_file 传给 release_matrix.py）
           # FORK: 用所选 ref 上的 VERSION 文件发版，不要求存在同名 tag
           USE_VERSION_FILE: ${{ inputs.use_version_file == true }}
+          ALLOW_VERSION_MISMATCH: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_version_mismatch == true }}
         run: |
           args=(--ref "$REQUESTED_REF")
           if [[ "$SIMPLE_RELEASE" == true ]]; then args+=(--simple); fi
           if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run); fi
           if [[ "$USE_VERSION_FILE" == true ]]; then args+=(--version-file); fi
+          # The tagged commit must already carry the release VERSION. Only an explicit
+          # manual re-release of an older tag may bypass this.
+          if [[ "$ALLOW_VERSION_MISMATCH" == true ]]; then args+=(--allow-version-mismatch); fi
           python "$RUNNER_TEMP/release-tools/release_matrix.py" plan "${args[@]}"
       - uses: actions/upload-artifact@v7
         with:

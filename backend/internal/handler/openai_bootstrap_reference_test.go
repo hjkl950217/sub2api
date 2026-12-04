@@ -7,8 +7,11 @@ import (
 	"strings"
 )
 
-// Frozen implementation from upstream 5fc0e486c, kept only as a differential
-// oracle and allocation benchmark baseline.
+// Frozen implementation of upstream's pre-single-pass rewrite, kept only as a
+// differential oracle and allocation benchmark baseline. It mirrors the current
+// upstream rules (including allowHistoricalContext) rather than any single
+// historical commit, so the single-pass scanner is checked against the behavior
+// it replaces.
 func referenceCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]any) bool, allowHistoricalContext bool) ([]byte, bool) {
 	if !referenceHasUniqueJSONMembers(body) {
 		return body, false
@@ -32,8 +35,8 @@ func referenceCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]
 
 	// Responses built-ins follow the *_call / *_call_output naming convention,
 	// so classify by the wire type shape instead of maintaining an incomplete
-	// allowlist. Delegation may coexist with historical anchors only when their
-	// IDs make them unambiguous; automation retains the bootstrap-only boundary.
+	// allowlist. Delegation and automation may coexist with historical anchors
+	// only when their IDs make them unambiguous.
 	for _, raw := range input {
 		item, ok := raw.(map[string]any)
 		if !ok {
@@ -48,8 +51,23 @@ func referenceCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]
 			}
 			continue
 		}
+		if allowHistoricalContext && referenceCodexCoexistingStandaloneOutput(item) {
+			continue
+		}
 		if typ == "item_reference" {
 			if allowHistoricalContext && strings.TrimSpace(stringField(item, "id")) != "" {
+				continue
+			}
+			return body, false
+		}
+		if referenceIsResponsesServerSideCallType(typ) {
+			if allowHistoricalContext {
+				continue
+			}
+			return body, false
+		}
+		if typ == "tool_search_call" {
+			if allowHistoricalContext && (strings.TrimSpace(stringField(item, "call_id")) != "" || strings.TrimSpace(stringField(item, "id")) != "") {
 				continue
 			}
 			return body, false
@@ -90,6 +108,40 @@ func referenceCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]
 		return body, false
 	}
 	return normalized, true
+}
+
+func referenceCodexCoexistingStandaloneOutput(item map[string]any) bool {
+	if !referenceHasMissingOrBlankCallID(item) {
+		return false
+	}
+	if isCodexAutomationCandidate(item) || isCodexDelegationCandidate(item) {
+		return true
+	}
+	if stringField(item, "type") != "function_call_output" ||
+		stringField(item, "namespace") != "agent" ||
+		strings.TrimSpace(stringField(item, "name")) == "" {
+		return false
+	}
+	_, ok := item["output"].(string)
+	return ok
+}
+
+func referenceHasMissingOrBlankCallID(item map[string]any) bool {
+	callIDValue, exists := item["call_id"]
+	if !exists {
+		return true
+	}
+	callID, isString := callIDValue.(string)
+	return isString && strings.TrimSpace(callID) == ""
+}
+
+func referenceIsResponsesServerSideCallType(typ string) bool {
+	switch typ {
+	case "web_search_call", "x_search_call", "file_search_call", "code_interpreter_call", "image_generation_call", "mcp_call":
+		return true
+	default:
+		return false
+	}
 }
 
 func referenceHasUniqueJSONMembers(body []byte) bool {
@@ -144,28 +196,4 @@ func referenceConsumeUniqueJSONValue(decoder *json.Decoder) bool {
 	default:
 		return false
 	}
-}
-
-func isCodexDelegationCandidate(item map[string]any) bool {
-	if stringField(item, "type") != "function_call_output" ||
-		!isCodexDelegationTool(stringField(item, "namespace"), stringField(item, "name")) {
-		return false
-	}
-	output, ok := item["output"].(string)
-	return ok && validCodexDelegationEnvelope(output)
-}
-
-func isCodexAutomationCandidate(item map[string]any) bool {
-	if stringField(item, "type") != "function_call_output" ||
-		stringField(item, "namespace") != "codex_app" ||
-		stringField(item, "name") != "automation_update" {
-		return false
-	}
-	output, ok := item["output"].(string)
-	return ok && (validCodexAutomationBootstrap(output) || validCodexAutomationHeartbeat(output))
-}
-
-func stringField(item map[string]any, key string) string {
-	value, _ := item[key].(string)
-	return value
 }

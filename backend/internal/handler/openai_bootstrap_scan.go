@@ -18,6 +18,7 @@ type bootstrapItem struct {
 	fields                                   [6]bootstrapSpan
 	typ, namespace, name, callID, id, output string
 	automation, delegation                   bool
+	automationCandidate, delegationCandidate bool
 }
 
 const (
@@ -51,7 +52,13 @@ func bootstrapField(key string) int {
 // Content strings (including image data) are scanned but not materialized. Only
 // potential bootstrap outputs are decoded. Changes are decided after validation
 // and history checks, then raw unchanged spans are copied into one final body.
-func normalizeCodexBootstrapKinds(body []byte, automation, delegation bool) ([]byte, bool, bool) {
+//
+// historicalContext mirrors upstream's allowHistoricalContext: a bootstrap
+// trigger injected by the client may coexist with replayable history once every
+// historical anchor carries the IDs that make it unambiguous. automation and
+// delegation share it because both are client-injected user input, never the
+// result of a historical tool call.
+func normalizeCodexBootstrapKinds(body []byte, automation, delegation, historicalContext bool) ([]byte, bool, bool) {
 	scan := bootstrapScanner{body: body}
 	_, err := scan.value(0, true, false, nil)
 	scan.space()
@@ -68,17 +75,24 @@ func normalizeCodexBootstrapKinds(body []byte, automation, delegation bool) ([]b
 		if it.typ != "function_call_output" || it.fields[bootstrapOutput].kind != '"' {
 			continue
 		}
-		possibleAuto := automation && it.namespace == "codex_app" && it.name == "automation_update"
-		possibleDelegation := delegation && isCodexDelegationTool(it.namespace, it.name)
-		if !possibleAuto && !possibleDelegation {
-			continue
-		}
 		it.output = scan.text(it.fields[bootstrapOutput])
-		it.automation = possibleAuto && (validCodexAutomationBootstrap(it.output) || validCodexAutomationHeartbeat(it.output))
-		it.delegation = possibleDelegation && validCodexDelegationEnvelope(it.output)
+		// The candidate classification is mode-independent: a sibling survives the
+		// rewrite when isCodexCoexistingStandaloneOutput accepts it, whether or not
+		// the current call would rewrite it.
+		it.automationCandidate = it.namespace == "codex_app" && it.name == "automation_update" &&
+			(validCodexAutomationBootstrap(it.output) || validCodexAutomationHeartbeat(it.output))
+		it.delegationCandidate = isCodexDelegationTool(it.namespace, it.name) && validCodexDelegationEnvelope(it.output)
+		it.automation = automation && it.automationCandidate
+		it.delegation = delegation && it.delegationCandidate
 	}
+	// A standalone sibling Codex ExternalMessage stays allowed only when it is a
+	// candidate itself or an agent-namespaced output; otherwise it rejects the
+	// rewrite, matching isCodexCoexistingStandaloneOutput.
 	previousOK := scan.previous.kind == 0 || scan.previous.kind == '"'
-	autoOK := automation && previousOK && strings.TrimSpace(scan.text(scan.previous)) == ""
+	if !historicalContext {
+		previousOK = previousOK && strings.TrimSpace(scan.text(scan.previous)) == ""
+	}
+	autoOK := automation && previousOK
 	autoCount := 0
 	for _, it := range scan.items {
 		if it.automation {
@@ -86,7 +100,36 @@ func normalizeCodexBootstrapKinds(body []byte, automation, delegation bool) ([]b
 			if it.fields[bootstrapCallID].kind != 0 && (it.fields[bootstrapCallID].kind != '"' || strings.TrimSpace(it.callID) != "") {
 				autoOK = false
 			}
-		} else if it.typ == "item_reference" || strings.HasSuffix(it.typ, "_call") || isResponsesCallOutputType(it.typ) {
+			continue
+		}
+		if historicalContext && coexistingStandaloneOutput(it) {
+			continue
+		}
+		if it.typ == "item_reference" {
+			if historicalContext && strings.TrimSpace(it.id) != "" {
+				continue
+			}
+			autoOK = false
+			continue
+		}
+		if isResponsesServerSideCallType(it.typ) {
+			if historicalContext {
+				continue
+			}
+			autoOK = false
+			continue
+		}
+		if it.typ == "tool_search_call" {
+			if historicalContext && (strings.TrimSpace(it.callID) != "" || strings.TrimSpace(it.id) != "") {
+				continue
+			}
+			autoOK = false
+			continue
+		}
+		if strings.HasSuffix(it.typ, "_call") || isResponsesCallOutputType(it.typ) {
+			if historicalContext && strings.TrimSpace(it.callID) != "" {
+				continue
+			}
 			autoOK = false
 		}
 	}
@@ -103,14 +146,37 @@ func normalizeCodexBootstrapKinds(body []byte, automation, delegation bool) ([]b
 			if it.fields[bootstrapCallID].kind != 0 && (it.fields[bootstrapCallID].kind != '"' || strings.TrimSpace(it.callID) != "") {
 				delegationOK = false
 			}
-		} else if it.typ == "item_reference" {
-			if strings.TrimSpace(it.id) == "" {
-				delegationOK = false
+			continue
+		}
+		if historicalContext && coexistingStandaloneOutput(it) {
+			continue
+		}
+		if it.typ == "item_reference" {
+			if historicalContext && strings.TrimSpace(it.id) != "" {
+				continue
 			}
-		} else if strings.HasSuffix(it.typ, "_call") || isResponsesCallOutputType(it.typ) {
-			if strings.TrimSpace(it.callID) == "" {
-				delegationOK = false
+			delegationOK = false
+			continue
+		}
+		if isResponsesServerSideCallType(it.typ) {
+			if historicalContext {
+				continue
 			}
+			delegationOK = false
+			continue
+		}
+		if it.typ == "tool_search_call" {
+			if historicalContext && (strings.TrimSpace(it.callID) != "" || strings.TrimSpace(it.id) != "") {
+				continue
+			}
+			delegationOK = false
+			continue
+		}
+		if strings.HasSuffix(it.typ, "_call") || isResponsesCallOutputType(it.typ) {
+			if historicalContext && strings.TrimSpace(it.callID) != "" {
+				continue
+			}
+			delegationOK = false
 		}
 	}
 	delegationChanged := delegationOK && delegationCount > 0
@@ -147,6 +213,24 @@ func normalizeCodexBootstrapKinds(body []byte, automation, delegation bool) ([]b
 }
 
 var errBootstrapJSON = errors.New("invalid or duplicate-member bootstrap JSON")
+
+// coexistingStandaloneOutput mirrors isCodexCoexistingStandaloneOutput: a
+// candidate sibling, or an agent-namespaced function_call_output with a name
+// and string output, may sit next to the trigger without making its IDs
+// ambiguous. Anything else (notably a malformed codex_app/tui output) rejects
+// the rewrite.
+func coexistingStandaloneOutput(it bootstrapItem) bool {
+	if it.fields[bootstrapCallID].kind != 0 && (it.fields[bootstrapCallID].kind != '"' || strings.TrimSpace(it.callID) != "") {
+		return false
+	}
+	if it.automationCandidate || it.delegationCandidate {
+		return true
+	}
+	if it.typ != "function_call_output" || it.namespace != "agent" || strings.TrimSpace(it.name) == "" {
+		return false
+	}
+	return it.fields[bootstrapOutput].kind == '"'
+}
 
 type bootstrapScanner struct {
 	body       []byte

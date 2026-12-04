@@ -1,9 +1,11 @@
 package service
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strings"
+	"unsafe"
 
 	"github.com/tidwall/gjson"
 )
@@ -62,32 +64,78 @@ func shouldStripOpenAIResponsesNonPairCallID(itemType string) bool {
 	}
 }
 
-// openAIResponsesInputItemSanitization reports which identifiers of one input
-// item have to be removed.
-func openAIResponsesInputItemSanitization(item gjson.Result) (stripID, stripCallID bool) {
-	if !item.IsObject() {
-		return false, false
-	}
-	itemType := strings.TrimSpace(item.Get("type").String())
-	stripCallID = item.Get("call_id").Exists() && shouldStripOpenAIResponsesNonPairCallID(itemType)
-	if id := item.Get("id"); id.Type == gjson.String {
-		stripID = shouldStripOpenAIResponsesInputItemID(itemType, id.String())
-	}
-	return stripID, stripCallID
-}
+var (
+	openAIResponsesIDFieldBytes     = []byte(`"id"`)
+	openAIResponsesCallIDFieldBytes = []byte(`"call_id"`)
+)
 
 func sanitizeOpenAIResponsesInputItemIDs(body []byte) ([]byte, bool, error) {
+	if !bytes.Contains(body, openAIResponsesIDFieldBytes) && !bytes.Contains(body, openAIResponsesCallIDFieldBytes) && !JSONMayEscapePlainASCII(body) {
+		return body, false, nil
+	}
 	input := parseRawJSONView(body).Get("input")
 	if !input.IsArray() {
 		return body, false, nil
 	}
+	return sanitizeOpenAIResponsesInputItemIDsWithInput(body, input)
+}
 
-	hasSanitization := false
+func sanitizeOpenAIResponsesInputItemIDsWithInput(body []byte, input gjson.Result) ([]byte, bool, error) {
+	if !input.IsArray() {
+		return body, false, nil
+	}
+	inputBytes := unsafe.Slice(unsafe.StringData(input.Raw), len(input.Raw))
+	if !bytes.Contains(inputBytes, openAIResponsesIDFieldBytes) && !bytes.Contains(inputBytes, openAIResponsesCallIDFieldBytes) && !JSONMayEscapePlainASCII(inputBytes) {
+		return body, false, nil
+	}
+
+	type inputItem struct {
+		raw         string
+		stripID     bool
+		stripCallID bool
+	}
+
+	items := make([]inputItem, 0)
 	input.ForEach(func(_, item gjson.Result) bool {
-		stripID, stripCallID := openAIResponsesInputItemSanitization(item)
-		hasSanitization = stripID || stripCallID
-		return !hasSanitization
+		parsed := inputItem{raw: item.Raw}
+		if item.IsObject() {
+			var itemType, id gjson.Result
+			var seenType, seenID, seenCallID bool
+			item.ForEach(func(k, v gjson.Result) bool {
+				switch k.Str {
+				case "type":
+					if !seenType {
+						itemType = v
+						seenType = true
+					}
+				case "id":
+					if !seenID {
+						id = v
+						seenID = true
+					}
+				case "call_id":
+					if !seenCallID {
+						seenCallID = true
+					}
+				}
+				return !seenType || !seenID || !seenCallID
+			})
+			trimmedItemType := strings.TrimSpace(itemType.String())
+			parsed.stripCallID = seenCallID && shouldStripOpenAIResponsesNonPairCallID(trimmedItemType)
+			if seenID && id.Type == gjson.String {
+				parsed.stripID = shouldStripOpenAIResponsesInputItemID(trimmedItemType, id.String())
+			}
+		}
+		items = append(items, parsed)
+		return true
 	})
+	hasSanitization := false
+	for _, item := range items {
+		if item.stripID || item.stripCallID {
+			hasSanitization = true
+			break
+		}
+	}
 	if !hasSanitization {
 		return body, false, nil
 	}
@@ -100,26 +148,19 @@ func sanitizeOpenAIResponsesInputItemIDs(body []byte) ([]byte, bool, error) {
 	result := make([]byte, 0, len(body))
 	result = append(result, body[:input.Index]...)
 	result = append(result, '[')
-	index := 0
-	var err error
-	input.ForEach(func(_, item gjson.Result) bool {
+	for index, item := range items {
 		if index > 0 {
 			result = append(result, ',')
 		}
-		if stripID, stripCallID := openAIResponsesInputItemSanitization(item); stripID || stripCallID {
-			result, err = appendOpenAIResponsesInputItemWithoutIDs(result, item.Raw, stripID, stripCallID)
+		if item.stripID || item.stripCallID {
+			var err error
+			result, err = appendOpenAIResponsesInputItemWithoutIDs(result, item.raw, item.stripID, item.stripCallID)
 			if err != nil {
-				err = fmt.Errorf("sanitize input.%d: %w", index, err)
-				return false
+				return nil, false, fmt.Errorf("sanitize input.%d: %w", index, err)
 			}
-		} else {
-			result = append(result, item.Raw...)
+			continue
 		}
-		index++
-		return true
-	})
-	if err != nil {
-		return nil, false, err
+		result = append(result, item.raw...)
 	}
 	result = append(result, ']')
 	return append(result, body[input.Index+len(input.Raw):]...), true, nil

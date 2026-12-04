@@ -54,7 +54,7 @@ func TestCodexCallOutputGateAdmitsEveryRewrite(t *testing.T) {
 		}
 		body := []byte(`{"model":"gpt-5","tools":[{"type":"function","name":"automation_update"}],"input":[` + strings.Join(parts, ",") + `]}`)
 		// 二开：归一是单遍扫描实现，用统一入口取回 automation 是否改写，语义与上游一致。
-		_, rewritten, _ := normalizeCodexBootstrapKinds(body, true, false)
+		_, rewritten, _ := normalizeCodexBootstrapKinds(body, true, false, true)
 		if rewritten {
 			rewrites++
 			require.True(t, mayContainCodexCallOutputCandidate(body, "automation_update"), "%s", body)

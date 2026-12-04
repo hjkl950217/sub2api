@@ -851,6 +851,12 @@ type UpstreamFailoverError struct {
 	// 重试成功时该字段必须被丢弃，避免与成功结果重复计费；仅在重试全部耗尽、
 	// 且账号开启 ShouldRecordFailedStreamUsage 时用于补记上游成本。
 	PartialResult *ForwardResult
+	// ConnectionResetBeforeOutput marks a connection reset/EOF observed after the
+	// upstream connection was established and before any byte reached the client.
+	// The request body is replayable, so it may be retried once on the same
+	// account over a fresh connection; the reset is not an account failure and
+	// must not trigger sticky-session escape or a schedule-result failure.
+	ConnectionResetBeforeOutput bool
 }
 
 func (e *UpstreamFailoverError) Error() string {
@@ -1598,6 +1604,13 @@ func mixedListingModelAllowed(groupPlatform, model string) bool {
 	return groupPlatform == PlatformGemini && isAntigravityGeminiModel(model)
 }
 
+func (s *GatewayService) listModelCatalogAccounts(ctx context.Context, groupID *int64) ([]Account, error) {
+	// Catalog membership follows persistent configuration. Temporary quota,
+	// balance, and rate-limit blocks affect routing, not model identity.
+	includeGrouped := groupID != nil || !s.cfg.SimpleModeGroupIsolationEnabled()
+	return s.accountRepo.ListModelAvailabilityCandidates(ctx, groupID, domain.ConcretePlatformIDs(), includeGrouped)
+}
+
 func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
 	cacheKey := modelsListCacheKey(groupID, platform)
 	if s.modelsListCache != nil {
@@ -1610,9 +1623,7 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	}
 	modelsListCacheMissTotal.Add(1)
 
-	// Catalog membership follows persistent configuration. Temporary quota,
-	// balance, and rate-limit blocks affect routing, not model identity.
-	accounts, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, groupID, domain.ConcretePlatformIDs(), true)
+	accounts, err := s.listModelCatalogAccounts(ctx, groupID)
 	if err != nil || len(accounts) == 0 {
 		return nil
 	}
@@ -1763,7 +1774,7 @@ func (s *GatewayService) GetModelCatalogPlatforms(ctx context.Context, groupID *
 		return platforms
 	}
 
-	accounts, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, groupID, domain.ConcretePlatformIDs(), true)
+	accounts, err := s.listModelCatalogAccounts(ctx, groupID)
 	if err != nil {
 		return platforms
 	}

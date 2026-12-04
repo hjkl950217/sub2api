@@ -10,13 +10,13 @@ import (
 	"testing"
 )
 
-func referenceBootstrapKinds(body []byte, automation, delegation bool) ([]byte, bool, bool) {
+func referenceBootstrapKinds(body []byte, automation, delegation, historicalContext bool) ([]byte, bool, bool) {
 	var a, d bool
 	if automation {
-		body, a = referenceCodexCallOutputBootstrap(body, isCodexAutomationCandidate, false)
+		body, a = referenceCodexCallOutputBootstrap(body, isCodexAutomationCandidate, historicalContext)
 	}
 	if delegation {
-		body, d = referenceCodexCallOutputBootstrap(body, isCodexDelegationCandidate, true)
+		body, d = referenceCodexCallOutputBootstrap(body, isCodexDelegationCandidate, historicalContext)
 	}
 	return body, a, d
 }
@@ -24,9 +24,9 @@ func referenceBootstrapKinds(body []byte, automation, delegation bool) ([]byte, 
 func checkBootstrapEquivalent(t testing.TB, body []byte) {
 	t.Helper()
 	original := bytes.Clone(body)
-	for _, mode := range [][2]bool{{true, true}, {true, false}, {false, true}} {
-		want, wa, wd := referenceBootstrapKinds(body, mode[0], mode[1])
-		got, ga, gd := normalizeCodexBootstrapKinds(body, mode[0], mode[1])
+	for _, mode := range [][3]bool{{true, true, true}, {true, true, false}, {true, false, true}, {true, false, false}, {false, true, true}, {false, true, false}} {
+		want, wa, wd := referenceBootstrapKinds(body, mode[0], mode[1], mode[2])
+		got, ga, gd := normalizeCodexBootstrapKinds(body, mode[0], mode[1], mode[2])
 		if wa != ga || wd != gd {
 			t.Fatalf("flags mode=%v want=%v/%v got=%v/%v body=%.2000s", mode, wa, wd, ga, gd, body)
 		}
@@ -119,7 +119,7 @@ func TestBootstrapSinglePassJSONEdges(t *testing.T) {
 func TestBootstrapSinglePassPreservesRawSpans(t *testing.T) {
 	raw := `{ "type":"message", "content":"\u0061", "number":1.20e+3 }`
 	body := []byte("{\n \"input\" : [" + raw + "," + bootstrapTestItems()[1] + "], \"other\": 9007199254740993 }")
-	got, _, d := normalizeCodexBootstrapKinds(body, true, true)
+	got, _, d := normalizeCodexBootstrapKinds(body, true, true, true)
 	if !d || !bytes.Contains(got, []byte(raw)) || !bytes.HasPrefix(got, []byte("{\n \"input\" : [")) {
 		t.Fatalf("raw spans not preserved: %s", got)
 	}
@@ -195,9 +195,9 @@ func BenchmarkBootstrapSinglePass(b *testing.B) {
 					b.ResetTimer()
 					for i := 0; i < b.N; i++ {
 						if impl == "old" {
-							bootstrapBenchmarkSink, _, _ = referenceBootstrapKinds(body, true, true)
+							bootstrapBenchmarkSink, _, _ = referenceBootstrapKinds(body, true, true, true)
 						} else {
-							bootstrapBenchmarkSink, _, _ = normalizeCodexBootstrapKinds(body, true, true)
+							bootstrapBenchmarkSink, _, _ = normalizeCodexBootstrapKinds(body, true, true, true)
 						}
 					}
 				})

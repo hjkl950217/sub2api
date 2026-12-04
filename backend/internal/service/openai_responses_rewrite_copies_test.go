@@ -13,6 +13,20 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+// openAIResponsesInputItemSanitization reports which identifiers of one input
+// item the sjson reference below has to delete.
+func openAIResponsesInputItemSanitization(item gjson.Result) (stripID, stripCallID bool) {
+	if !item.IsObject() {
+		return false, false
+	}
+	itemType := strings.TrimSpace(item.Get("type").String())
+	stripCallID = item.Get("call_id").Exists() && shouldStripOpenAIResponsesNonPairCallID(itemType)
+	if id := item.Get("id"); id.Type == gjson.String {
+		stripID = shouldStripOpenAIResponsesInputItemID(itemType, id.String())
+	}
+	return stripID, stripCallID
+}
+
 // sanitizeOpenAIResponsesInputItemIDsWithSJSON is the previous implementation,
 // kept as the reference: it deletes the IDs from a copy of each item with
 // sjson and joins the rebuilt items.
