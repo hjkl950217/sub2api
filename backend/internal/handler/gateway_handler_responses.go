@@ -83,6 +83,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	reqModel := modelResult.String()
 	bindRequestedReasoningEffort(c, body, reqModel)
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
+	bridgeScope := responsesWSBridgeScopeFromContext(c)
+	if !bridgeScope.allowsRoute(c, apiKey) {
+		h.handleStreamingAwareErrorWithCode(c, http.StatusBadRequest, "invalid_request_error", responsesWSBridgePreviousCode, responsesWSBridgePlatformError, streamStarted)
+		return
+	}
 	if !compositeTargetPlatformResolved(c, apiKey, reqModel) {
 		h.responsesErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by composite groups")
 		return
@@ -243,6 +248,10 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			}
 		}
 		account := selection.Account
+		if !bridgeScope.acceptAccount(selection) {
+			h.handleStreamingAwareErrorWithCode(c, http.StatusBadRequest, "invalid_request_error", responsesWSBridgePreviousCode, responsesWSBridgePlatformError, streamStarted)
+			return
+		}
 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.responsesSecurityAuditError) {
 			return
 		}
