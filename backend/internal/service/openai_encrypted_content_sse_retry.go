@@ -19,9 +19,17 @@ func (*openAIEncryptedContentRecoverySignal) Error() string {
 type openAIEncryptedContentRecoveryContextKey struct{}
 
 func isOpenAIInvalidEncryptedContentError(code, message string) bool {
-	return code == "invalid_encrypted_content" || (code == "thinking_signature_invalid" &&
-		strings.Contains(message, "The encrypted content") && strings.Contains(message, "could not be verified") &&
-		strings.Contains(message, "could not be decrypted or parsed"))
+	if code == "invalid_encrypted_content" {
+		return true
+	}
+	if code == "thinking_signature_invalid" {
+		return strings.Contains(message, "The encrypted content") && strings.Contains(message, "could not be verified") &&
+			strings.Contains(message, "could not be decrypted or parsed")
+	}
+	// OpenAI 兼容中转也会用 encrypted function output 的措辞，且可能完全不给结构化 code。
+	lower := strings.ToLower(message)
+	return strings.Contains(lower, "encrypted function output") &&
+		(strings.Contains(lower, "could not be decrypted") || strings.Contains(lower, "could not be decoded"))
 }
 
 func isOpenAIInvalidEncryptedContentSSE(payload []byte, eventType string) bool {

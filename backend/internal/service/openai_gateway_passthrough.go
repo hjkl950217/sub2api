@@ -870,7 +870,11 @@ func isOpenAIInvalidEncryptedContentResponseError(statusCode int, upstreamMsg st
 		return strings.Contains(lowerMsg, "encrypted content") &&
 			(strings.Contains(lowerMsg, "could not be verified") || strings.Contains(lowerMsg, "could not be decrypted"))
 	}
-	return openAIEncryptedContentHydrationFailedMessage(lowerMsg)
+	if openAIEncryptedContentHydrationFailedMessage(lowerMsg) {
+		return true
+	}
+	return strings.Contains(lowerMsg, "encrypted function output") &&
+		(strings.Contains(lowerMsg, "could not be decrypted") || strings.Contains(lowerMsg, "could not be decoded"))
 }
 
 // sanitizeOpenAIPassthroughClientErrorText 脱敏透传错误字段，除常规敏感参数外，
