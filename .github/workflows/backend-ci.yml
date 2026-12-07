@@ -17,13 +17,14 @@ permissions:
 
 jobs:
   shell:
-    runs-on: macos-15
+    # Apple container 部署脚本只在 macOS 上可跑，二开部署 Linux docker，这里不执行。
+    # 脚本与测试仍保留在仓库里（deploy/apple-container.sh.disabled、
+    # deploy/tests/apple-container-test.sh.disabled），需要时改回原文件名并恢复本条即可。
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - name: Check deployment scripts
         run: |
-          /bin/bash -n deploy/apple-container.sh
-          /bin/bash deploy/tests/apple-container-test.sh
           /bin/sh deploy/tests/docker-compose-security-test.sh
           /bin/sh deploy/tests/docker-compose-gateway-env-test.sh
           /bin/sh deploy/tests/docker-runtime-resources-test.sh
