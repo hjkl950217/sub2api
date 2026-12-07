@@ -10,12 +10,15 @@ import (
 )
 
 const (
-	openAIAccountStateUpdateTimeout       = 5 * time.Second
-	openAIOAuth429FallbackCooldown        = 5 * time.Second
-	openAIOAuth429RetryWindow             = 2 * time.Minute
-	openAIOAuth429RetryDelay              = 500 * time.Millisecond
-	openAIOAuth429MaxRetryDelay           = 8 * time.Second
-	openAIOAuth429MaxAccountAttempts      = 3
+	openAIAccountStateUpdateTimeout  = 5 * time.Second
+	openAIOAuth429FallbackCooldown   = 5 * time.Second
+	openAIOAuth429RetryWindow        = 2 * time.Minute
+	openAIOAuth429RetryDelay         = 500 * time.Millisecond
+	openAIOAuth429MaxRetryDelay      = 8 * time.Second
+	openAIOAuth429MaxAccountAttempts = 3
+	// openAIOAuth429MaxSameAccountRetries 封顶 OAuth 429 重试窗口内的同号重试次数。
+	// 窗口本身是 2 分钟，没有这个上限时单次请求可以在窗口内连续重试几十次。
+	openAIOAuth429MaxSameAccountRetries   = 4
 	openAIStopSchedulingBridgeCooldown    = 2 * time.Minute
 	openAIOAuth429StormWindow             = 10 * time.Second
 	openAIOAuth429StormMaxAccountSwitches = 1

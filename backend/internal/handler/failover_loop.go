@@ -118,8 +118,13 @@ func sameAccountRetryAllowed(failoverErr *service.UpstreamFailoverError, retryCo
 		return retryCount < retryLimit
 	}
 	// OAuth 429 explicitly opts into a deadline window. It is intentionally not
-	// bounded by the ordinary/default pool retry count.
+	// bounded by the ordinary/default pool retry count, but it is still bounded
+	// by the window's own attempt cap: a multi-minute window without a cap lets
+	// one request hammer upstream dozens of times before it gives up.
 	if !failoverErr.SameAccountRetryDeadline.IsZero() {
+		if failoverErr.SameAccountRetryWindowMax > 0 {
+			return retryCount < failoverErr.SameAccountRetryWindowMax
+		}
 		return true
 	}
 	return retryLimit > 0 && retryCount < retryLimit

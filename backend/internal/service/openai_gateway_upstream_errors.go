@@ -611,6 +611,9 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 	if oauth429Retry {
 		failoverErr.SameAccountRetryDeadline = s.openAIOAuth429RetryDeadline(account)
 		failoverErr.SameAccountRetryDelay = openAIOAuth429SameAccountRetryDelay(responseHeaders, failoverErr.SameAccountRetryDeadline)
+		// 截止时间只保证不会无限期重试；窗口内的次数还要另行封顶，
+		// 否则单个请求会在 2 分钟窗口里反复撞上游。
+		failoverErr.SameAccountRetryWindowMax = openAIOAuth429MaxSameAccountRetries
 	}
 	if !shouldDisable && account != nil && account.IsPoolMode() && isOpenAIRelayGenericUpstreamFailure(statusCode, responseBody) {
 		failoverErr.RetryableOnSameAccount = true

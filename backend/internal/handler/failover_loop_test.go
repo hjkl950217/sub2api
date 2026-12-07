@@ -76,6 +76,25 @@ func TestSameAccountRetryAllowedUsesDeadlineInsteadOfPoolCount(t *testing.T) {
 	require.False(t, sameAccountRetryAllowed(err, 0, 100))
 }
 
+func TestSameAccountRetryAllowedCapsLongDeadlineWindow(t *testing.T) {
+	// 带截止时间的重试窗口不受池模式次数限制，但窗口内仍要封顶：
+	// 2 分钟的 OAuth 429 窗口没有次数上限时，单次请求会反复撞上游。
+	err := &service.UpstreamFailoverError{
+		RetryableOnSameAccount:    true,
+		SameAccountRetryDeadline:  time.Now().Add(2 * time.Minute),
+		SameAccountRetryWindowMax: 4,
+	}
+	for attempt := 0; attempt < 4; attempt++ {
+		require.True(t, sameAccountRetryAllowed(err, attempt, 0), "attempt %d", attempt)
+	}
+	require.False(t, sameAccountRetryAllowed(err, 4, 0))
+	require.False(t, sameAccountRetryAllowed(err, 100, 0))
+
+	// 零值保持旧语义：只受截止时间约束，不额外限制次数。
+	err.SameAccountRetryWindowMax = 0
+	require.True(t, sameAccountRetryAllowed(err, 1000, 0))
+}
+
 func TestSameAccountRetryAllowedRequiresOptInAndDefaultsToCountLimit(t *testing.T) {
 	err := &service.UpstreamFailoverError{SameAccountRetryDeadline: time.Now().Add(time.Minute)}
 	require.False(t, sameAccountRetryAllowed(err, 0, maxSameAccountRetries))

@@ -719,6 +719,8 @@ func TestOpenAIStreamOAuthLike429GetsDeadlineWithoutImmediateRuntimeBlock(t *tes
 			require.False(t, disabled)
 			require.True(t, err.RetryableOnSameAccount)
 			require.False(t, err.SameAccountRetryDeadline.IsZero())
+			// 截止时间之外还要封顶次数，否则 2 分钟窗口内会反复重试同一个账号。
+			require.Equal(t, openAIOAuth429MaxSameAccountRetries, err.SameAccountRetryWindowMax)
 			require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
 		})
 	}
