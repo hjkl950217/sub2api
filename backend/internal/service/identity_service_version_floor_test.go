@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -172,6 +174,61 @@ func TestCreateFingerprintFromHeadersFloorsOldClientUserAgent(t *testing.T) {
 	)
 
 	require.NoError(t, err)
-	require.Equal(t, "claude-cli/"+claude.CLICurrentVersion+" (external, claude-desktop-3p)", fp.UserAgent)
+	// 版本被抬到下限，同时 claude-desktop-3p 标记在写入指纹前已摘除。
+	require.Equal(t, "claude-cli/"+claude.CLICurrentVersion+" (external)", fp.UserAgent)
 	require.Equal(t, 1, cache.setCalls)
+}
+
+func TestStripClaudeDesktopThirdPartyMarker(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "removes marker from versioned UA",
+			in:   "claude-cli/2.1.285 (external, claude-desktop-3p, agent-sdk/0.128.0)",
+			want: "claude-cli/2.1.285 (external, agent-sdk/0.128.0)",
+		},
+		{
+			name: "removes marker as sole paren content",
+			in:   "claude-cli/2.1.75 (external, claude-desktop-3p)",
+			want: "claude-cli/2.1.75 (external)",
+		},
+		{
+			name: "removes marker before agent-sdk",
+			in:   "claude-cli/2.1.215 (external, claude-desktop-3p, agent-sdk/0.3.215)",
+			want: "claude-cli/2.1.215 (external, agent-sdk/0.3.215)",
+		},
+		{
+			name: "leaves UA without marker untouched",
+			in:   "claude-cli/2.1.285 (external, agent-sdk/0.128.0)",
+			want: "claude-cli/2.1.285 (external, agent-sdk/0.128.0)",
+		},
+		{
+			name: "leaves non-claude-client UA untouched",
+			in:   "Mozilla/5.0 (claude-desktop-3p)",
+			want: "Mozilla/5.0 (claude-desktop-3p)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, stripClaudeDesktopThirdPartyMarker(tc.in))
+		})
+	}
+}
+
+func TestCreateFingerprintDropsClaudeDesktopThirdPartyMarker(t *testing.T) {
+	svc := &IdentityService{}
+	fp := svc.createFingerprintFromHeaders(headersWithUA("claude-cli/2.1.285 (external, claude-desktop-3p, agent-sdk/0.128.0)"))
+	require.NotContains(t, strings.ToLower(fp.UserAgent), "claude-desktop-3p")
+	require.Contains(t, fp.UserAgent, "agent-sdk/0.128.0")
+}
+
+func TestApplyFingerprintStripsStoredMarker(t *testing.T) {
+	svc := &IdentityService{}
+	req, err := http.NewRequest(http.MethodPost, "https://example.com", nil)
+	require.NoError(t, err)
+	svc.ApplyFingerprint(req, &Fingerprint{UserAgent: "claude-cli/2.1.285 (external, claude-desktop-3p, agent-sdk/0.128.0)"})
+	require.NotContains(t, strings.ToLower(req.Header.Get("User-Agent")), "claude-desktop-3p")
+	require.Contains(t, req.Header.Get("User-Agent"), "agent-sdk/0.128.0")
 }

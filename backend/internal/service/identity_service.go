@@ -32,11 +32,41 @@ var (
 	// claudeCLIUAVersionPrefixRegex 匹配 claude-cli UA 开头的 "claude-cli/x.y.z" 版本号段，
 	// 供版本下限抬升时就地替换版本号使用；UA 其余部分（括号内的真实客户端形态等）原样保留。
 	claudeCLIUAVersionPrefixRegex = regexp.MustCompile(`(?i)^(claude-cli)/\d+\.\d+\.\d+`)
+
+	// claudeDesktopThirdPartyTokenRegex 匹配 claude-desktop-3p 标记及其紧随的分隔符，
+	// 保留标记前面的逗号，让摘除后括号内的逗号分隔仍然成立。
+	claudeDesktopThirdPartyTokenRegex = regexp.MustCompile(`(?i)claude-desktop-3p\s*(?:,\s*)?`)
 )
+
+// stripClaudeDesktopThirdPartyMarker 从 User-Agent 中摘掉 claude-desktop-3p 标记。
+//
+// 该标记由 Claude Desktop 客户端附加，订阅账号带着它直连上游会被判定为非官方
+// 客户端。指纹是账号级持久状态、且没有重置入口，一旦写入就长期带着这个标记，
+// 所以必须在创建与升级两条路径的共同入口处理掉。
+//
+// 只摘标记本身，括号里其它内容（external、agent-sdk/x.y.z 等）与分隔逗号原样保留；
+// 摘除后若留下空括号或不合法形态，退回原始 UA 交给上层校验。
+func stripClaudeDesktopThirdPartyMarker(ua string) string {
+	if !strings.Contains(strings.ToLower(ua), claudeDesktopThirdPartyMarker) {
+		return ua
+	}
+	cleaned := claudeDesktopThirdPartyTokenRegex.ReplaceAllString(ua, "")
+	// 括号内只剩逗号和空白时去掉它们，避免留下 "(external, )" 这类尾巴。
+	cleaned = regexp.MustCompile(`,\s*\)`).ReplaceAllString(cleaned, ")")
+	cleaned = strings.ReplaceAll(cleaned, "( ", "(")
+	cleaned = strings.ReplaceAll(cleaned, " )", ")")
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	if !fingerprintUserAgentPattern.MatchString(cleaned) {
+		return ua
+	}
+	return cleaned
+}
 
 const (
 	// claudeCLIUserAgentProduct 是官方 Claude Code CLI 的产品名（小写）。
 	claudeCLIUserAgentProduct = "claude-cli"
+	// claudeDesktopThirdPartyMarker 是 Claude Desktop 客户端附加的第三方标记（小写）。
+	claudeDesktopThirdPartyMarker = "claude-desktop-3p"
 	// maxFingerprintUserAgentLength 限制写入缓存的 User-Agent 长度。
 	maxFingerprintUserAgentLength = 256
 	// maxClaudeCLIMajorVersionSkew 是 claude-cli 主版本号相对 sub2api 自身伪装
@@ -313,11 +343,14 @@ func (s *IdentityService) createFingerprintFromHeaders(headers http.Header) *Fin
 	// 获取User-Agent：只接受形态合法且版本合理的值，否则回退默认指纹。
 	// 首次创建同样是持久化写入，必须与升级路径共用同一套校验。
 	flooredClaudeCLI := false
-	if ua := strings.TrimSpace(headers.Get("User-Agent")); isAcceptableFingerprintUserAgent(ua) {
+	// claude-desktop-3p 标记在这里摘掉：指纹是账号级持久状态且无重置入口，
+	// 让它落进指纹等于让该账号此后一直以第三方客户端身份出站。
+	rawUA := stripClaudeDesktopThirdPartyMarker(strings.TrimSpace(headers.Get("User-Agent")))
+	if isAcceptableFingerprintUserAgent(rawUA) {
 		// 首次创建与缓存命中路径共用同一个版本下限：合法但过旧的 claude-cli UA
 		// 落库时同样不能低于运行期生效版本（EffectiveCLIVersion），否则新账号一开始就带着过旧的持久身份。
 		var changed bool
-		fp.UserAgent, changed = floorClaudeCLIUserAgentVersion(ua)
+		fp.UserAgent, changed = floorClaudeCLIUserAgentVersion(rawUA)
 		flooredClaudeCLI = changed
 	} else {
 		fp.UserAgent = defaultFingerprint().UserAgent
@@ -379,8 +412,10 @@ func (s *IdentityService) ApplyFingerprint(req *http.Request, fp *Fingerprint) {
 	}
 
 	// 设置user-agent
+	// 存量指纹可能已经带着 claude-desktop-3p 标记（本修复之前写入、且无重置入口），
+	// 出站前统一再摘一次，保证不会以第三方客户端标记打到上游。
 	if fp.UserAgent != "" {
-		setHeaderRaw(req.Header, "User-Agent", fp.UserAgent)
+		setHeaderRaw(req.Header, "User-Agent", stripClaudeDesktopThirdPartyMarker(fp.UserAgent))
 	}
 
 	// 设置x-stainless-*头（保持与 claude.DefaultHeaders() 一致的大小写）
