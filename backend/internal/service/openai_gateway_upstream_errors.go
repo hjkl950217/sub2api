@@ -257,17 +257,6 @@ func openAICapacityShedAllowsSameAccountRetry(upstreamRetryAfter time.Duration) 
 	return upstreamRetryAfter <= 0 || upstreamRetryAfter <= openAIRequestScopedRetryMaxDelay
 }
 
-func openAIRequestScopedRetryDelay(responseHeaders http.Header, responseBody []byte) time.Duration {
-	delay, ok := parseUpstreamRetryAfterDelay(responseHeaders, responseBody)
-	if !ok || delay <= 0 {
-		return 0
-	}
-	if delay > openAIRequestScopedRetryMaxDelay {
-		return openAIRequestScopedRetryMaxDelay
-	}
-	return delay
-}
-
 func isOpenAIContextWindowError(upstreamMsg string, upstreamBody []byte) bool {
 	match := func(text string) bool {
 		lower := strings.ToLower(strings.TrimSpace(text))

@@ -2,7 +2,6 @@ package handler
 
 import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
-	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -89,8 +88,4 @@ func (h *OpenAIGatewayHandler) deriveOpenAIForwardAttemptBody(
 		}
 	}
 	return attemptBody
-}
-
-func openAIRequestCarriesAccountBoundContinuation(body []byte) bool {
-	return gjson.GetBytes(body, "previous_response_id").Exists() || service.HasCompactionTriggerInInput(body)
 }
