@@ -432,6 +432,11 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			// payload has been classified for failover.
 			refusalDetector.ObservePayload(payloadBytes)
 			trimmedPayload := strings.TrimSpace(payload)
+			if failure := parseCCStreamUpstreamError(trimmedPayload); failure != nil {
+				streamFailure = failure
+				break
+			}
+			hasModelOutput = hasModelOutput || ccPayloadHasModelOutput(trimmedPayload)
 			terminal.ObserveDataLine(trimmedPayload)
 			if trimmedPayload != "[DONE]" {
 				observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
