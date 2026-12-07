@@ -160,11 +160,8 @@ func (s *AccountTestService) probeProtocolsConcurrently(
 
 	// FORK-ANCHOR: protocol-matrix-network-ping-probe (二开：网络层 ping 延迟与协议并发)
 	// 只测到账号主地址的连通性（GET 响应头），复用一个账号已配置的代理。
-	proxyURL := ""
+	proxyURL := AccountProxyURLFailClosed(account)
 	proxyUnavailable := account.ProxyID != nil && account.Proxy == nil
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
 	pingTarget := accountNetworkPingTarget(account)
 	pingCtx := c.Request.Context()
 	s.sendEvent(c, TestEvent{Type: "protocol_probe", Protocol: networkPingProtocol})
