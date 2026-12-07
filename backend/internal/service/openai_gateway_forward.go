@@ -28,6 +28,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 		body = repaired
 	}
+	// 在清洗之后取白名单快照会丢掉被清洗掉的字段，但清洗只删非法 call_id 的孤儿项，
+	// 白名单判定用的是字段集合，两者不冲突；保留清洗后的 body 作为重放依据。
+	ctx = s.WithOpenAI400FailoverRequest(ctx, account, body)
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
 	filteredBody, filterErr := filterOpenAIResponsesNoneReasoningEffortForAccount(account, body)
@@ -1241,6 +1244,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			respBody = s.redactAgentIdentitySensitiveBody(ctx, account, respBody)
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
+			if err := s.failoverOpenAICompatibility400(ctx, c, account, resp, respBody, false); err != nil {
+				return nil, err
+			}
 			invalidEncryptedContentError := upstreamCode == "invalid_encrypted_content" ||
 				(upstreamCode == "thinking_signature_invalid" &&
 					strings.Contains(upstreamMsg, "The encrypted content") &&
