@@ -459,6 +459,24 @@ func (s *defaultOpenAIAccountScheduler) Select(
 		if err != nil {
 			return nil, decision, err
 		}
+		// 粘性命中优先于优先级排序，但一个被调低优先级的账号不该因此永远接管
+		// 这个会话。存在优先级明显更优的可调度账号时放弃本次粘性，改走正常选号。
+		if selection != nil && selection.Account != nil {
+			gapLimit := s.service.openAIStickyPriorityGapLimit()
+			if s.betterPriorityAccountExists(ctx, req, selection.Account, gapLimit) {
+				slog.Info("sticky_escape_triggered",
+					"account_id", selection.Account.ID,
+					"reason", "priority_gap",
+					"priority", openAIAccountSchedulingPriority(selection.Account),
+					"gap_limit", gapLimit,
+				)
+				if selection.ReleaseFunc != nil {
+					selection.ReleaseFunc()
+				}
+				req.PreserveStickyBinding = true
+				selection = nil
+			}
+		}
 		if selection != nil && selection.Account != nil {
 			decision.Layer = openAIAccountScheduleLayerSessionSticky
 			decision.StickySessionHit = true
@@ -620,6 +638,51 @@ func openAIAccountSchedulingPriority(account *Account) int {
 		return 0
 	}
 	return account.Priority
+}
+
+// betterPriorityAccountExists 判断池里是否存在优先级明显更优、且当前可调度的账号。
+// 优先级数值越小越优先；只要有一个未排除账号的优先级比 currentID 低 gapLimit 档以上，
+// 粘性就不该继续把它钉在优先级较差的账号上。
+//
+// 只在 gapLimit > 0 时被调用；列举成本与走一次负载均衡选择同级，且仅发生在命中粘性时。
+func (s *defaultOpenAIAccountScheduler) betterPriorityAccountExists(
+	ctx context.Context,
+	req OpenAIAccountScheduleRequest,
+	stickyAccount *Account,
+	gapLimit int,
+) bool {
+	if gapLimit <= 0 || stickyAccount == nil || s == nil || s.service == nil {
+		return false
+	}
+	accounts, err := s.service.listSchedulableAccounts(ctx, req.GroupID, req.Platform)
+	if err != nil || len(accounts) == 0 {
+		return false
+	}
+	stickyPriority := openAIAccountSchedulingPriority(stickyAccount)
+	for i := range accounts {
+		candidate := &accounts[i]
+		if candidate.ID == stickyAccount.ID {
+			continue
+		}
+		if req.ExcludedIDs != nil {
+			if _, excluded := req.ExcludedIDs[candidate.ID]; excluded {
+				continue
+			}
+		}
+		if !candidate.IsSchedulable() {
+			continue
+		}
+		if candidate.Platform != NormalizeOpenAICompatiblePlatform(req.Platform) || !candidate.IsOpenAICompatible() {
+			continue
+		}
+		if s.service.isOpenAIAccountRequestRuntimeBlocked(candidate, req.RequestedModel) {
+			continue
+		}
+		if stickyPriority-openAIAccountSchedulingPriority(candidate) >= gapLimit {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *defaultOpenAIAccountScheduler) shouldEscapeStickyAccount(accountID int64, cfg openAIStickyEscapeConfig) (reason string, errorRate float64, ttft float64, shouldEscape bool) {
@@ -1256,7 +1319,15 @@ func (s *defaultOpenAIAccountScheduler) tryFallbackToWeightedSticky(
 	if !req.StickyWeighted {
 		return nil, nil
 	}
-	for _, accountID := range []int64{req.StickyPreviousAccountID, req.StickyAccountID} {
+	stickyIDs := []int64{req.StickyPreviousAccountID, req.StickyAccountID}
+	// 加权回退的两个显式 ID 都为空时，请求仍可能带着 sessionHash 的绑定；
+	// 不补这一层，粘性会在加权分支里绕过下面的优先级差判定。
+	if stickyIDs[0] <= 0 && stickyIDs[1] <= 0 && strings.TrimSpace(req.SessionHash) != "" && s.service.cache != nil {
+		if boundID, err := s.service.getStickySessionAccountID(ctx, req.GroupID, req.SessionHash); err == nil && boundID > 0 {
+			stickyIDs[1] = boundID
+		}
+	}
+	for _, accountID := range stickyIDs {
 		if accountID <= 0 {
 			continue
 		}
@@ -1301,6 +1372,16 @@ func (s *defaultOpenAIAccountScheduler) tryFallbackToWeightedSticky(
 		now := time.Now()
 		if isGrokTeamModelRateLimited(account, upstreamModel, now) ||
 			isGrokModelQuotaBlocked(account.ID, upstreamModel, now) {
+			continue
+		}
+		// 与普通粘性路径同一判据：被调低优先级的账号不该在加权回退里重新接管会话。
+		if s.betterPriorityAccountExists(ctx, req, account, s.service.openAIStickyPriorityGapLimit()) {
+			slog.Info("sticky_escape_triggered",
+				"account_id", account.ID,
+				"reason", "priority_gap",
+				"path", "weighted_fallback",
+				"priority", openAIAccountSchedulingPriority(account),
+			)
 			continue
 		}
 		result, acquireErr := s.service.tryAcquireAccountSlot(ctx, account.ID, account.Concurrency)
@@ -2660,6 +2741,17 @@ func (s *OpenAIGatewayService) openAIWSLBTopKForRequest(ctx context.Context) int
 		return settings.lbTopKOverride
 	}
 	return base
+}
+
+func (s *OpenAIGatewayService) openAIStickyPriorityGapLimit() int {
+	if s == nil || s.cfg == nil {
+		return 0
+	}
+	limit := s.cfg.Gateway.OpenAIScheduler.StickyPriorityGapLimit
+	if limit < 0 {
+		return 0
+	}
+	return limit
 }
 
 func (s *OpenAIGatewayService) openAIStickyEscapeConfig() openAIStickyEscapeConfig {

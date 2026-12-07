@@ -1019,10 +1019,65 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 		return nil
 	}
 
+	// 粘性命中优先于优先级排序，但一个被调低优先级的账号不该因此永远接管这个会话。
+	// 存在优先级差达到配置档位的其它可调度账号时放弃本次粘性。绑定本身保留，
+	// 优先级差消失后仍可复用它。
+	if s.stickyPriorityGapExceeded(ctx, groupID, platform, requestedModel, account, excludedIDs) {
+		slog.Info("sticky_escape_triggered",
+			"account_id", account.ID,
+			"reason", "priority_gap",
+			"path", "legacy_sticky_hit",
+			"priority", account.Priority,
+		)
+		return nil
+	}
+
 	// 刷新会话 TTL 并返回账号
 	// Refresh session TTL and return account
 	_ = s.refreshStickySessionTTL(ctx, groupID, sessionHash, openaiStickySessionTTL)
 	return account
+}
+
+// stickyPriorityGapExceeded 判断池里是否存在优先级明显更优、且当前可调度的账号。
+// 优先级数值越小越优先。gapLimit <= 0 时不启用。
+func (s *OpenAIGatewayService) stickyPriorityGapExceeded(
+	ctx context.Context,
+	groupID *int64,
+	platform string,
+	requestedModel string,
+	stickyAccount *Account,
+	excludedIDs map[int64]struct{},
+) bool {
+	if s == nil || s.cfg == nil || stickyAccount == nil {
+		return false
+	}
+	gapLimit := s.cfg.Gateway.OpenAIScheduler.StickyPriorityGapLimit
+	if gapLimit <= 0 {
+		return false
+	}
+	accounts, err := s.listSchedulableAccounts(ctx, groupID, platform)
+	if err != nil || len(accounts) == 0 {
+		return false
+	}
+	for i := range accounts {
+		candidate := &accounts[i]
+		if candidate.ID == stickyAccount.ID || !candidate.IsSchedulable() {
+			continue
+		}
+		if _, excluded := excludedIDs[candidate.ID]; excluded {
+			continue
+		}
+		if candidate.Platform != NormalizeOpenAICompatiblePlatform(platform) || !candidate.IsOpenAICompatible() {
+			continue
+		}
+		if s.isOpenAIAccountRequestRuntimeBlocked(candidate, requestedModel) {
+			continue
+		}
+		if stickyAccount.Priority-candidate.Priority >= gapLimit {
+			return true
+		}
+	}
+	return false
 }
 
 // selectBestAccount 从候选账号中选择最佳账号（优先级 + LRU）。
@@ -1240,6 +1295,14 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 					} else if !parentHealthyForShadow(account, s.parentAccountLookup(ctx)) {
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
+					} else if s.stickyPriorityGapExceeded(ctx, groupID, platform, requestedModel, account, excludedIDs) {
+						// 优先级明显更优的账号可用时放弃这次粘性命中，绑定性差账号不该长期接管会话。
+						slog.Info("sticky_escape_triggered",
+							"account_id", account.ID,
+							"reason", "priority_gap",
+							"path", "load_batch_layer1",
+							"priority", account.Priority,
+						)
 					} else {
 						result, err := s.tryAcquireAccountSlot(ctx, accountID, account.Concurrency)
 						if err == nil && result != nil && result.Acquired {

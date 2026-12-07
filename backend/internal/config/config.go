@@ -1540,6 +1540,9 @@ type GatewayOpenAISchedulerConfig struct {
 	StickyEscapeTTFTMs int `mapstructure:"sticky_escape_ttft_ms"`
 	// StickyEscapeErrorRate: 错误率 EWMA 超过该阈值时跳过 sticky
 	StickyEscapeErrorRate float64 `mapstructure:"sticky_escape_error_rate"`
+	// StickyPriorityGapLimit: 粘性命中账号的优先级比当前最优可用账号差超过该档位时跳过粘性。
+	// 优先级数值越小越优先。0 表示不按优先级差逃逸，保持原有「粘性优先于优先级」的行为。
+	StickyPriorityGapLimit int `mapstructure:"sticky_priority_gap_limit"`
 }
 
 // GatewayUsageRecordConfig 使用量记录异步队列配置

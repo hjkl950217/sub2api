@@ -263,3 +263,52 @@ func TestLegacySchedulerDecision_PreviousResponseRouting(t *testing.T) {
 		require.True(t, decision.StickyPreviousHit)
 	})
 }
+
+// 粘性命中优先于优先级排序，但被调低优先级的账号不该永远接管这个会话。
+// 存在优先级差达到配置档位的其它可调度账号时，本次请求放弃粘性改走正常选号。
+func TestLegacySchedulerDecision_StickyEscapesOnPriorityGap(t *testing.T) {
+	resetOpenAIAdvancedSchedulerSettingCacheForTest()
+	ctx := context.Background()
+	groupID := int64(38200)
+	accounts := []Account{
+		{
+			ID: 38201, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+			Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 0,
+			GroupIDs: []int64{groupID},
+		},
+		{
+			ID: 38202, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+			Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 10,
+			GroupIDs: []int64{groupID},
+		},
+	}
+
+	for _, tc := range []struct {
+		name          string
+		gapLimit      int
+		wantAccountID int64
+		wantStickyHit bool
+	}{
+		{name: "gap limit disabled keeps sticky", gapLimit: 0, wantAccountID: 38202, wantStickyHit: true},
+		{name: "gap within limit keeps sticky", gapLimit: 20, wantAccountID: 38202, wantStickyHit: true},
+		{name: "gap over limit escapes sticky", gapLimit: 5, wantAccountID: 38201, wantStickyHit: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newLegacySchedulerDecisionTestService(accounts, true, schedulerTestConcurrencyCache{})
+			svc.cfg.Gateway.OpenAIScheduler.StickyPriorityGapLimit = tc.gapLimit
+			sessionHash := "priority-gap-session"
+			require.NoError(t, svc.setStickySessionAccountID(ctx, &groupID, sessionHash, 38202, time.Hour))
+
+			selection, decision, err := svc.SelectAccountWithSchedulerForCapability(
+				ctx, &groupID, "", sessionHash, "gpt-5.1", nil,
+				OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions, false, false, true,
+			)
+			require.NoError(t, err)
+			require.NotNil(t, selection)
+			require.NotNil(t, selection.Account)
+			releaseLegacySchedulerDecisionSelection(selection)
+			require.Equal(t, tc.wantAccountID, selection.Account.ID)
+			require.Equal(t, tc.wantStickyHit, decision.StickySessionHit)
+		})
+	}
+}
