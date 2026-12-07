@@ -250,6 +250,23 @@ func parseOpenAIRequestScopedRetryDelayMilliseconds(raw string) (time.Duration, 
 	return 0, false
 }
 
+// openAICapacityShedAllowsSameAccountRetry 判断容量降载是否值得在同一账号上重试。
+// 上游未给出等待时长，或给出的时长在单次同号重试预算内，才原地重试。
+func openAICapacityShedAllowsSameAccountRetry(upstreamRetryAfter time.Duration) bool {
+	return upstreamRetryAfter <= 0 || upstreamRetryAfter <= openAIRequestScopedRetryMaxDelay
+}
+
+func openAIRequestScopedRetryDelay(responseHeaders http.Header, responseBody []byte) time.Duration {
+	delay, ok := parseUpstreamRetryAfterDelay(responseHeaders, responseBody)
+	if !ok || delay <= 0 {
+		return 0
+	}
+	if delay > openAIRequestScopedRetryMaxDelay {
+		return openAIRequestScopedRetryMaxDelay
+	}
+	return delay
+}
+
 func isOpenAIContextWindowError(upstreamMsg string, upstreamBody []byte) bool {
 	match := func(text string) bool {
 		lower := strings.ToLower(strings.TrimSpace(text))
@@ -386,19 +403,30 @@ func newOpenAIUpstreamFailoverError(
 	retryableOnSameAccount bool,
 ) *UpstreamFailoverError {
 	requestScopedCapacity := isOpenAIRequestScopedCapacityShed(upstreamMsg, responseBody)
+	var upstreamRetryAfter time.Duration
+	if requestScopedCapacity {
+		upstreamRetryAfter, _ = parseUpstreamRetryAfterDelay(responseHeaders, responseBody)
+	}
+	capacitySameAccountRetry := requestScopedCapacity && openAICapacityShedAllowsSameAccountRetry(upstreamRetryAfter)
 	failoverErr := &UpstreamFailoverError{
 		StatusCode:             statusCode,
 		ResponseBody:           responseBody,
 		ResponseHeaders:        responseHeaders.Clone(),
-		RetryableOnSameAccount: retryableOnSameAccount || requestScopedCapacity,
+		RetryableOnSameAccount: retryableOnSameAccount || capacitySameAccountRetry,
 		RequestScopedTransient: requestScopedCapacity,
+		UpstreamRetryAfter:     upstreamRetryAfter,
 	}
 	if requestScopedCapacity {
 		if delay, ok := openAIRequestScopedRetryAfter(responseHeaders, responseBody); ok {
-			// 上游要求等待的时间超过本地上限时，继续同号重试只会立刻再撞 429/503；
-			// 保留请求级失败语义，直接换号。
+			// 上游要求等待的时间超过本地上限时，继续同号重试只会立刻再撞 429/503。
+			// 调用方（池模式）已明确要求同号重试时，把等待钳到上限再重试；
+			// 否则保留请求级失败语义，直接换号。
 			if delay > openAIRequestScopedRetryMaxDelay {
-				failoverErr.RetryableOnSameAccount = false
+				if retryableOnSameAccount {
+					failoverErr.SameAccountRetryDelay = openAIRequestScopedRetryMaxDelay
+				} else {
+					failoverErr.RetryableOnSameAccount = false
+				}
 			} else {
 				failoverErr.SameAccountRetryDelay = delay
 			}
@@ -454,6 +482,11 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 	retryableOnSameAccount bool,
 ) *UpstreamFailoverError {
 	oauth429Retry := s.shouldRetryOpenAIOAuth429OnSameAccountWithResponse(account, statusCode, shouldDisable, classificationHeaders, responseBody)
+	if oauth429Retry && isOpenAIRequestScopedCapacityShed(upstreamMsg, responseBody) {
+		if upstreamRetryAfter, ok := parseUpstreamRetryAfterDelay(responseHeaders, responseBody); ok && !openAICapacityShedAllowsSameAccountRetry(upstreamRetryAfter) {
+			oauth429Retry = false
+		}
+	}
 	failoverErr := newOpenAIUpstreamFailoverError(
 		statusCode,
 		responseHeaders,
