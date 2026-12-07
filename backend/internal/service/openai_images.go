@@ -623,7 +623,10 @@ func isOpenAIImageGenerationModel(model string) bool {
 // IsGPTImageGenerationModel identifies the GPT native image-generation model family.
 func IsGPTImageGenerationModel(model string) bool {
 	model = strings.ToLower(strings.TrimSpace(model))
-	return strings.HasPrefix(model, "gpt-image-")
+	if strings.HasPrefix(model, "gpt-image-") {
+		return true
+	}
+	return imageModelMatchesExtraPrefixes(model)
 }
 
 func isGrokImageGenerationModel(model string) bool {

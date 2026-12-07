@@ -574,6 +574,8 @@ func NewOpenAIGatewayService(
 	// 拿不到配置，故在此发布进程级开关快照。配置取反义，零值即「强制统一出口开启」。
 	if cfg != nil {
 		SetCodexIdentityEnforcementEnabled(!cfg.Gateway.DisableCodexIdentityEnforcement)
+		// 生图模型识别同样散落在包级纯函数里，拿不到配置，故在此发布进程级快照。
+		SetImageModelExtraPrefixes(cfg.Gateway.ImageModelExtraPrefixes)
 	}
 	svc := &OpenAIGatewayService{
 		accountRepo:         accountRepo,

@@ -1238,5 +1238,7 @@ func isImageGenerationModel(model string) bool {
 		strings.HasPrefix(modelLower, "gemini-3-pro-image-") ||
 		modelLower == "gemini-2.5-flash-image" ||
 		modelLower == "gemini-2.5-flash-image-preview" ||
-		strings.HasPrefix(modelLower, "gemini-2.5-flash-image-")
+		strings.HasPrefix(modelLower, "gemini-2.5-flash-image-") ||
+		// 内置列表之外的新生图模型由 gateway.image_model_extra_prefixes 追加。
+		imageModelMatchesExtraPrefixes(modelLower)
 }

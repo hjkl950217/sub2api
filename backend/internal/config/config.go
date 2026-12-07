@@ -1066,6 +1066,9 @@ const (
 type GatewayConfig struct {
 	// AnthropicImageGuardEnabled validates inline images and bounds their longest edge before forwarding.
 	AnthropicImageGuardEnabled bool `mapstructure:"anthropic_image_guard_enabled"`
+	// ImageModelExtraPrefixes 追加生图模型识别前缀，在内置前缀之外生效。
+	// 用于账号池里出现新的生图模型、而内置列表还没跟上时，不改代码就能识别。
+	ImageModelExtraPrefixes []string `mapstructure:"image_model_extra_prefixes"`
 	// MinOutputTokens is the minimum max_output_tokens used when
 	// converting Chat Completions or Anthropic requests to Responses.
 	MinOutputTokens int `mapstructure:"min_output_tokens"`
