@@ -93,9 +93,9 @@ func TestRelayForbiddenFailedEventFailsOverWithoutCredentialPenalty(t *testing.T
 
 func TestRelayForbiddenStillPreservesPermissionFailuresAndPassthrough(t *testing.T) {
 	permission := []byte(`{"type":"response.failed","response":{"error":{"type":"permission_error","code":"forbidden","message":"You are not allowed to use this tool"}}}`)
-	require.False(t, openAIStreamFailedEventShouldFailover(permission, "You are not allowed to use this tool"))
+	require.False(t, openAIStreamFailedEventShouldFailover(nil, permission, "You are not allowed to use this tool"))
 	permission = []byte(`{"type":"response.failed","response":{"error":{"type":"permission_error","code":"upstream_error","message":"` + relayForbiddenMessage + `"}}}`)
-	require.False(t, openAIStreamFailedEventShouldFailover(permission, relayForbiddenMessage))
+	require.False(t, openAIStreamFailedEventShouldFailover(nil, permission, relayForbiddenMessage))
 	c, rec := newOpenAIUpstreamErrorTestContext(t)
 	rules := &ErrorPassthroughService{}
 	rules.setLocalCache([]*model.ErrorPassthroughRule{newNonFailoverPassthroughRule(http.StatusForbidden, "Upstream access forbidden", http.StatusTeapot, "operator response")})

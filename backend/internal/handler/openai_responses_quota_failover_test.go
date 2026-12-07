@@ -59,13 +59,14 @@ func TestOpenAIGatewayHandlerResponses_StreamQuotaErrorSwitchesAccount(t *testin
 			require.True(t, ok)
 			require.Len(t, events, 1)
 			require.Equal(t, "failover", events[0].Kind)
-			require.Equal(t, http.StatusPaymentRequired, events[0].UpstreamStatusCode)
+			// 余额耗尽按 429 上报：402 会被当作临时不调度，429 才是账号级证据。
+			require.Equal(t, http.StatusTooManyRequests, events[0].UpstreamStatusCode)
 
 			exhausted, err := repo.GetByID(c.Request.Context(), 1)
 			require.NoError(t, err)
 			require.Equal(t, service.StatusError, exhausted.Status)
 			require.False(t, exhausted.Schedulable)
-			require.Contains(t, exhausted.ErrorMessage, "quota exhausted")
+			require.Contains(t, exhausted.ErrorMessage, "credits exhausted")
 			// A new request must skip the exhausted account too, not merely exclude
 			// it from the first request's failover set.
 			next, nextRec := newOpenAIResponsesFailoverTestContext(t, nil)

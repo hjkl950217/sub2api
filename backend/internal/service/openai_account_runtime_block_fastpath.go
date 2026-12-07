@@ -129,6 +129,14 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	}
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
+	if s != nil && s.rateLimitService != nil {
+		if handled, disabled := s.rateLimitService.handleOpenAIAPIKeyCreditBalanceExhausted(stateCtx, account, statusCode, responseBody, canonicalModel...); handled {
+			if disabled && s.rateLimitService.runtimeBlocker != s {
+				s.BlockAccountScheduling(account, time.Time{}, "auth_error")
+			}
+			return true
+		}
+	}
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) {
 		message := "OpenAI upstream account or workspace is unavailable"
 		if upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(responseBody)); upstreamMsg != "" {
@@ -140,22 +148,6 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		if s != nil {
 			s.BlockAccountScheduling(account, time.Time{}, "openai_access_state")
 		}
-		return true
-	}
-
-	// Explicit billing exhaustion is durable account evidence, not a transient
-	// pool failure or a model-specific error. Apply the same permanent stop as
-	// an unavailable account before custom status/model rules can bypass it.
-	if s != nil && account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey &&
-		statusCode >= http.StatusBadRequest && isOpenAIQuotaExhaustedError(responseBody) {
-		message := "OpenAI upstream credit balance or quota exhausted"
-		if upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(responseBody))); upstreamMsg != "" {
-			message += ": " + truncateForLog([]byte(upstreamMsg), 512)
-		}
-		if s.rateLimitService != nil {
-			s.rateLimitService.handleAuthError(stateCtx, account, message)
-		}
-		s.BlockAccountScheduling(account, time.Time{}, "openai_quota_exhausted")
 		return true
 	}
 

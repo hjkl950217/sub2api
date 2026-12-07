@@ -31,9 +31,9 @@ func TestOpenAIStreamQuotaExhaustionClassification(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			payload := []byte(tc.payload)
 			message := extractOpenAISSEErrorMessage(payload)
-			require.Equal(t, http.StatusPaymentRequired, openAIStreamFailureStatus(payload, message))
-			require.True(t, openAIStreamErrorEventShouldFailover(payload, message))
-			require.True(t, openAIStreamFailedEventShouldFailover(payload, message))
+			require.Equal(t, http.StatusPaymentRequired, openAIStreamFailureStatus(nil, payload, message))
+			require.True(t, openAIStreamErrorEventShouldFailover(nil, payload, message))
+			require.True(t, openAIStreamFailedEventShouldFailover(nil, payload, message))
 			require.False(t, openAIStreamFailedEventRetryableOnSameAccount(newNonStreamingFailoverAccount(), payload, message))
 		})
 	}
@@ -52,7 +52,7 @@ func TestOpenAIStreamQuotaExhaustionDoesNotTrustMessagesOrEchoedInput(t *testing
 			account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
 			data := []byte(payload)
 			message := extractOpenAISSEErrorMessage(data)
-			require.False(t, openAIStreamErrorEventShouldFailover(data, message))
+			require.False(t, openAIStreamErrorEventShouldFailover(nil, data, message))
 			status, disabled := svc.handleOpenAIStreamTerminalAccountSideEffects(nil, account, data, message, nil)
 			require.NotEqual(t, http.StatusPaymentRequired, status)
 			require.False(t, disabled)
@@ -61,7 +61,7 @@ func TestOpenAIStreamQuotaExhaustionDoesNotTrustMessagesOrEchoedInput(t *testing
 		})
 	}
 	data := []byte(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"rate_limit_error"}}`)
-	require.Equal(t, http.StatusTooManyRequests, openAIStreamFailureStatus(data, ""))
+	require.Equal(t, http.StatusTooManyRequests, openAIStreamFailureStatus(nil, data, ""))
 }
 
 type openAIQuotaExhaustionAccountRepo struct {
@@ -83,12 +83,15 @@ func TestOpenAIStreamQuotaExhaustionDisablesAccountDespitePoolOrCustomPolicy(t *
 	for _, tc := range []struct {
 		name        string
 		credentials map[string]any
+		// 自定义错误码列表是管理员对该账号 429 是否可改变账号状态的显式配置，
+		// 列表里不含 429 时余额耗尽不写账号错误，只按请求级失败处理。
+		wantHandled bool
 	}{
-		{"normal_account", nil},
-		{"pool_account", map[string]any{"pool_mode": true}},
-		{"custom_excludes_402", map[string]any{"custom_error_codes_enabled": true, "custom_error_codes": []any{float64(401)}}},
-		{"custom_includes_402", map[string]any{"custom_error_codes_enabled": true, "custom_error_codes": []any{float64(402)}}},
-		{"pool_retries_402", map[string]any{"pool_mode": true, "pool_mode_retry_status_codes": []any{float64(402)}}},
+		{"normal_account", nil, true},
+		{"pool_account", map[string]any{"pool_mode": true}, true},
+		{"custom_excludes_429", map[string]any{"custom_error_codes_enabled": true, "custom_error_codes": []any{float64(401)}}, false},
+		{"custom_includes_429", map[string]any{"custom_error_codes_enabled": true, "custom_error_codes": []any{float64(http.StatusTooManyRequests)}}, true},
+		{"pool_retries_429", map[string]any{"pool_mode": true, "pool_mode_retry_status_codes": []any{float64(http.StatusTooManyRequests)}}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			repo := &openAIQuotaExhaustionAccountRepo{}
@@ -96,10 +99,16 @@ func TestOpenAIStreamQuotaExhaustionDisablesAccountDespitePoolOrCustomPolicy(t *
 			account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: tc.credentials}
 			payload := []byte(`{"type":"error","error":` + openAIStreamCreditExhaustedError + `}`)
 			status, disabled := svc.handleOpenAIStreamTerminalAccountSideEffects(nil, account, payload, extractOpenAISSEErrorMessage(payload), nil)
-			require.Equal(t, http.StatusPaymentRequired, status)
-			require.True(t, disabled)
+			// 余额耗尽的 API Key 按账号级故障处理，报 429 而非 402：
+			// 402 走 fork 的临时不调度路径，429 才会被识别成账号级证据并永久停调。
+			require.Equal(t, http.StatusTooManyRequests, status)
+			require.Equal(t, tc.wantHandled, disabled)
+			if !tc.wantHandled {
+				require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+				return
+			}
 			require.Equal(t, account.ID, repo.accountID)
-			require.Contains(t, repo.message, "quota exhausted")
+			require.Contains(t, repo.message, "credits exhausted")
 			require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
 			require.False(t, openAIStreamFailedEventRetryableOnSameAccount(account, payload, ""))
 		})
@@ -151,7 +160,7 @@ func TestOpenAIStreamQuotaExhaustionReplayBoundary(t *testing.T) {
 					if afterOutput {
 						require.Contains(t, rec.Body.String(), "partial")
 					} else {
-						require.Equal(t, http.StatusPaymentRequired, failoverErr.StatusCode)
+						require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
 						require.False(t, failoverErr.RetryableOnSameAccount)
 						require.False(t, c.Writer.Written())
 						require.Empty(t, rec.Body.String())
@@ -182,7 +191,7 @@ func TestOpenAINonStreamingSSEQuotaExhaustionFailsOver(t *testing.T) {
 				}
 				var failoverErr *UpstreamFailoverError
 				require.ErrorAs(t, err, &failoverErr)
-				require.Equal(t, http.StatusPaymentRequired, failoverErr.StatusCode)
+				require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
 				require.False(t, failoverErr.RetryableOnSameAccount)
 				require.Empty(t, rec.Body.String())
 				require.False(t, c.Writer.Written())

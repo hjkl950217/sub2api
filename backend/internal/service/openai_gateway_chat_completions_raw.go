@@ -410,9 +410,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			payloadType := strings.TrimSpace(gjson.Get(payload, "type").String())
 			if gjson.Get(payload, "error").IsObject() || payloadType == "response.failed" || eventType == "error" || eventType == "response.failed" {
 				message := extractOpenAISSEErrorMessage(payloadBytes)
-				shouldFailover := openAIStreamErrorEventShouldFailover(payloadBytes, message)
+				shouldFailover := openAIStreamErrorEventShouldFailover(account, payloadBytes, message)
 				if payloadType == "response.failed" || eventType == "response.failed" {
-					shouldFailover = openAIStreamFailedEventShouldFailover(payloadBytes, message)
+					shouldFailover = openAIStreamFailedEventShouldFailover(account, payloadBytes, message)
 				}
 				if !clientOutputStarted && !clientDisconnected && shouldFailover {
 					return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payloadBytes, message, upstreamModel, resp.Header)
@@ -432,11 +432,6 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			// payload has been classified for failover.
 			refusalDetector.ObservePayload(payloadBytes)
 			trimmedPayload := strings.TrimSpace(payload)
-			if failure := parseCCStreamUpstreamError(trimmedPayload); failure != nil {
-				streamFailure = failure
-				break
-			}
-			hasModelOutput = hasModelOutput || ccPayloadHasModelOutput(trimmedPayload)
 			terminal.ObserveDataLine(trimmedPayload)
 			if trimmedPayload != "[DONE]" {
 				observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
