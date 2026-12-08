@@ -1819,8 +1819,8 @@
 
       <!-- API Key input (only for apikey type, excluding Antigravity which has its own fields) -->
       <div v-if="form.type === 'apikey' && form.platform !== 'antigravity'" class="space-y-4">
-        <!-- FORK-ANCHOR: create-cn-base-url-single (非多协议平台，或 opencode_go 非自适应档，仍用单 base_url 输入) -->
-        <div v-if="!isMultiProtocolPlatform || (isOpenCodeGoPlatform && apiProtocol !== 'adaptive')">
+        <!-- FORK-ANCHOR: create-cn-base-url-single (非多协议平台，或多协议平台选了具体协议档，仍用单 base_url 输入) -->
+        <div v-if="!isMultiProtocolPlatform || (!isProtocolMultiselectPlatform && apiProtocol !== 'adaptive')">
           <label class="input-label">{{ t('admin.accounts.baseUrl') }}</label>
           <!-- FORK-ANCHOR: create-base-url-ping (二开：Base URL 旁加 ping) -->
           <div class="flex items-center gap-2">
@@ -1848,8 +1848,10 @@
             @select="onCnPresetSelect"
           />
         </div>
-        <!-- FORK-ANCHOR: create-cn-protocol-endpoints (端点输入区已上移到「兜底转发协议」下方，此处只保留 opencode_go 自适应档) -->
-        <div v-else-if="isOpenCodeGoPlatform">
+        <!-- FORK-ANCHOR: create-cn-protocol-endpoints (多协议平台选自适应档时按协议渲染端点输入。
+             CN / 聚合中转 / openai 的端点由上方协议复选区负责，此处只服务 opencode_go、ollama_cloud
+             这类不含复选区的平台) -->
+        <div v-else-if="!isProtocolMultiselectPlatform">
           <label class="input-label">{{ t('admin.accounts.cnProviders.apiProtocol.endpoints') }}</label>
           <div class="mt-2 space-y-3">
             <div v-for="item in cnEndpointProtocolOptions" :key="item.value">

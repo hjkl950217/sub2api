@@ -112,7 +112,8 @@ describe('UserPlatformQuotaModal', () => {
     const w = await mountAndOpen()
     const html = w.html()
     for (const p of QUOTA_PLATFORMS) {
-      expect(html).toContain(p)
+      // 二开表格渲染的是展示名（聚合中转等中文名），不是平台 id。
+      expect(html).toContain(platformLabel(p))
     }
     const rows = w.findAll('tbody tr')
     expect(rows.map(row => row.find('td').text())).toEqual([

@@ -968,6 +968,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
       'Command Code',
       'Cline',
       'MiniMax',
+      'Ollama',
     ])
   })
 

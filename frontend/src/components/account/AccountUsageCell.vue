@@ -872,8 +872,9 @@
         color="purple"
       />
 
-      <!-- FORK-ANCHOR: balance-cell-platform-agnostic (二开：余额探测与平台解耦，任意 API Key 账号显示在用量窗口下方) -->
-      <CNProviderBalanceCell :account="account" />
+      <!-- FORK-ANCHOR: balance-cell-platform-agnostic (二开：余额探测与平台解耦，任意 API Key 账号显示在用量窗口下方)
+           v-if 与组件内部的可见性判定同一个函数：子组件被 stub 时外层仍能反映真实可见性。 -->
+      <CNProviderBalanceCell v-if="cnBalanceCellVisible" :account="account" />
 
       <!-- No data at all -->
       <div
