@@ -2424,6 +2424,42 @@ describe('EditAccountModal ag_hub protocol UI', () => {
     expect(saved.api_base_urls).toEqual({ chat_completions: 'https://relay.example.com/v2' })
     expect(saved.base_url).toBe('https://relay.example.com/v2')
   })
+
+  // FORK-ANCHOR: ag-hub-thinking-effort-mode-ui
+  it('renders the thinking effort select with auto default and saves the chosen mode', async () => {
+    const account = buildAgHubAccount()
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+
+    const select = wrapper.get<HTMLSelectElement>('[data-testid="thinking-effort-mode"]')
+    expect(select.element.value).toBe('auto')
+
+    await select.setValue('off')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.thinking_effort_mode).toBe('off')
+  })
+
+  it('backfills a saved thinking effort mode and drops the key when set back to auto', async () => {
+    const account = buildAgHubAccount()
+    account.extra = { thinking_effort_mode: 'passthrough' }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+
+    const select = wrapper.get<HTMLSelectElement>('[data-testid="thinking-effort-mode"]')
+    expect(select.element.value).toBe('passthrough')
+
+    await select.setValue('auto')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect('thinking_effort_mode' in (updateAccountMock.mock.calls[0]?.[1]?.extra ?? {})).toBe(false)
+  })
 })
 
 describe('EditAccountModal gemini explicit cache upstream switch', () => {

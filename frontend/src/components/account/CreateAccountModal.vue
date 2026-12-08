@@ -3599,6 +3599,19 @@
         <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
       </div>
 
+      <!-- FORK-ANCHOR: ag-hub-thinking-effort-mode-ui (二开：聚合中转账号级思考档位三选一) -->
+      <div v-if="form.platform === 'ag_hub' && form.type === 'apikey'" class="flex items-center justify-between gap-4">
+        <div>
+          <label class="input-label mb-0">{{ t('admin.accounts.agHub.thinkingEffortMode') }}</label>
+          <p class="input-hint">{{ t('admin.accounts.agHub.thinkingEffortModeDesc') }}</p>
+        </div>
+        <select v-model="thinkingEffortMode" data-testid="create-thinking-effort-mode" class="input w-32 text-sm">
+          <option value="auto">{{ t('admin.accounts.agHub.thinkingEffortAuto') }}</option>
+          <option value="passthrough">{{ t('admin.accounts.agHub.thinkingEffortPassthrough') }}</option>
+          <option value="off">{{ t('admin.accounts.agHub.thinkingEffortOff') }}</option>
+        </select>
+      </div>
+
       <UpstreamRequestIdHeaderField
         v-model="upstreamRequestIdHeader"
         :platform="form.platform"
@@ -4696,6 +4709,8 @@ const withTransportErrorCooldown = (extra?: Record<string, unknown>, platform = 
   }
 }
 const upstreamRequestIdHeader = ref('')
+// FORK-ANCHOR: ag-hub-thinking-effort-mode-ui (二开：聚合中转账号级思考档位)
+const thinkingEffortMode = ref<'auto' | 'passthrough' | 'off'>('auto')
 const withUpstreamRequestIdHeader = <T extends Record<string, unknown> | undefined>(extra: T): T | Record<string, unknown> => {
   const name = upstreamRequestIdHeader.value.trim()
   if (!name) return extra
@@ -6435,6 +6450,7 @@ const resetForm = () => {
   apiKeyValue.value = ''
   showApiKeyValue.value = false
   upstreamRequestIdHeader.value = ''
+  thinkingEffortMode.value = 'auto'
   transportErrorCooldownEnabled.value = true
   transportErrorCooldownMinutes.value = DEFAULT_TRANSPORT_ERROR_COOLDOWN_MINUTES
   upstreamBillingAutoProbeEnabled.value = true
@@ -6679,6 +6695,20 @@ const buildWebSearchEmulationExtra = (base?: Record<string, unknown>): Record<st
     delete extra.web_search_emulation
   } else {
     extra.web_search_emulation = webSearchEmulationMode.value
+  }
+  return Object.keys(extra).length > 0 ? extra : undefined
+}
+
+// FORK-ANCHOR: ag-hub-thinking-effort-mode-ui (二开：聚合中转思考档位，auto 不落盘)
+const buildThinkingEffortModeExtra = (base?: Record<string, unknown>): Record<string, unknown> | undefined => {
+  if (accountCategory.value !== 'apikey' || form.platform !== 'ag_hub') {
+    return base
+  }
+  const extra: Record<string, unknown> = { ...(base || {}) }
+  if (thinkingEffortMode.value === 'auto') {
+    delete extra.thinking_effort_mode
+  } else {
+    extra.thinking_effort_mode = thinkingEffortMode.value
   }
   return Object.keys(extra).length > 0 ? extra : undefined
 }
@@ -7139,7 +7169,7 @@ const handleSubmit = async () => {
   }
 
   form.credentials = credentials
-  const extra = buildWebSearchEmulationExtra(buildAnthropicExtra(buildOpenAIExtra()))
+  const extra = buildThinkingEffortModeExtra(buildWebSearchEmulationExtra(buildAnthropicExtra(buildOpenAIExtra())))
 
   await doCreateAccount({
     ...form,

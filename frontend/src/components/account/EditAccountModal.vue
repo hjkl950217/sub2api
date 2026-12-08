@@ -2215,6 +2215,19 @@
         />
       </div>
 
+      <!-- FORK-ANCHOR: ag-hub-thinking-effort-mode-ui (二开：聚合中转账号级思考档位三选一) -->
+      <div v-if="account.platform === 'ag_hub' && account.type === 'apikey'" class="flex items-center justify-between gap-4">
+        <div>
+          <label class="input-label mb-0">{{ t('admin.accounts.agHub.thinkingEffortMode') }}</label>
+          <p class="input-hint">{{ t('admin.accounts.agHub.thinkingEffortModeDesc') }}</p>
+        </div>
+        <select v-model="thinkingEffortMode" data-testid="thinking-effort-mode" class="input w-32 text-sm">
+          <option value="auto">{{ t('admin.accounts.agHub.thinkingEffortAuto') }}</option>
+          <option value="passthrough">{{ t('admin.accounts.agHub.thinkingEffortPassthrough') }}</option>
+          <option value="off">{{ t('admin.accounts.agHub.thinkingEffortOff') }}</option>
+        </select>
+      </div>
+
       <UpstreamRequestIdHeaderField
         v-model="upstreamRequestIdHeader"
         :platform="account.platform"
@@ -4802,6 +4815,8 @@ const mixedScheduling = ref(false) // For antigravity accounts: enable mixed sch
 const transportErrorCooldownEnabled = ref(true)
 const transportErrorCooldownMinutes = ref<number | string>(DEFAULT_TRANSPORT_ERROR_COOLDOWN_MINUTES)
 const upstreamRequestZstd = ref(false)
+// FORK-ANCHOR: ag-hub-thinking-effort-mode-ui (二开：聚合中转账号级思考档位)
+const thinkingEffortMode = ref<'auto' | 'passthrough' | 'off'>('auto')
 const upstreamRequestIdHeader = ref('')
 const readUpstreamRequestIdHeader = (extra: unknown): string => {
   const value = (extra as Record<string, unknown> | undefined)?.upstream_request_id_header
@@ -5378,6 +5393,11 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 	mixedScheduling.value = extra?.mixed_scheduling === true
 	allowOverages.value = extra?.allow_overages === true
 	upstreamRequestZstd.value = extra?.upstream_request_zstd === true
+	// FORK-ANCHOR: ag-hub-thinking-effort-mode-ui
+	{
+		const raw = typeof extra?.thinking_effort_mode === 'string' ? extra.thinking_effort_mode.trim().toLowerCase() : ''
+		thinkingEffortMode.value = raw === 'passthrough' || raw === 'off' ? raw : 'auto'
+	}
 	upstreamRequestIdHeader.value = readUpstreamRequestIdHeader(extra)
   const transportCooldown = readTransportErrorCooldown(extra)
   transportErrorCooldownEnabled.value = transportCooldown.enabled
@@ -7380,6 +7400,18 @@ const handleSubmit = async () => {
         newExtra.upstream_request_zstd = true
       } else {
         delete newExtra.upstream_request_zstd
+      }
+      updatePayload.extra = newExtra
+    }
+
+    // FORK-ANCHOR: ag-hub-thinking-effort-mode-ui (二开：auto 不落盘，与 web_search_emulation 的 default 同构)
+    if (props.account.platform === 'ag_hub' && props.account.type === 'apikey') {
+      const currentExtra = (updatePayload.extra as Record<string, unknown>) || (props.account.extra as Record<string, unknown>) || {}
+      const newExtra: Record<string, unknown> = { ...currentExtra }
+      if (thinkingEffortMode.value === 'auto') {
+        delete newExtra.thinking_effort_mode
+      } else {
+        newExtra.thinking_effort_mode = thinkingEffortMode.value
       }
       updatePayload.extra = newExtra
     }

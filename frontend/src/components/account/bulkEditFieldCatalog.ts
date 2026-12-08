@@ -86,6 +86,19 @@ export const bulkEditFields: BulkEditField[] = [
       { value: 'authorization_bearer', labelKey: 'admin.accounts.anthropic.apiKeyAuthSchemeBearer' }
     ]
   },
+  // FORK-ANCHOR: ag-hub-thinking-effort-mode-ui (二开：聚合中转账号级思考档位)
+  {
+    key: 'thinking_effort_mode',
+    control: 'select',
+    labelKey: 'admin.accounts.agHub.thinkingEffortMode',
+    hintKey: 'admin.accounts.agHub.thinkingEffortModeDesc',
+    appliesTo: (platform, type) => platform === 'ag_hub' && type === 'apikey',
+    options: [
+      { value: 'auto', labelKey: 'admin.accounts.agHub.thinkingEffortAuto' },
+      { value: 'passthrough', labelKey: 'admin.accounts.agHub.thinkingEffortPassthrough' },
+      { value: 'off', labelKey: 'admin.accounts.agHub.thinkingEffortOff' }
+    ]
+  },
   {
     key: 'images_url_to_b64_json',
     control: 'toggle',
@@ -141,6 +154,8 @@ export function bulkEditFieldPayload(field: BulkEditField, raw: string): unknown
       return trimmed === '' ? undefined : trimmed
     }
     case 'select':
+      // 思考档位批量写 auto 时后端按 auto 处理（GetThinkingEffortMode 把未知值当 auto），
+      // 批量编辑走 JSONB 键合并、没有删除语义，因此这里原样写。
       return raw === '' ? undefined : raw
   }
 }

@@ -787,6 +787,14 @@ export default {
         failedEnabled: 'The compressed test failed and this account has compression enabled. If the uncompressed test succeeds, turn compression off in the account settings.',
         noAttempt: 'This test sent no request body that could be compressed, so it cannot tell whether the upstream supports it.'
       },
+      // FORK-ANCHOR: ag-hub-thinking-effort-mode-ui
+      agHub: {
+        thinkingEffortMode: 'Thinking effort',
+        thinkingEffortModeDesc: "How the client's thinking effort is sent upstream. Auto: send the tiers the upstream supports, send nothing when thinking is off. Passthrough: send whatever the client picked; the upstream errors on unsupported xhigh or max. Off: use this when the upstream rejects the parameter.",
+        thinkingEffortAuto: 'Auto (recommended)',
+        thinkingEffortPassthrough: 'Passthrough',
+        thinkingEffortOff: 'Do not send'
+      },
       // OpenAI specific hints
       openai: {
         baseUrlHint: 'Leave default for official OpenAI API',

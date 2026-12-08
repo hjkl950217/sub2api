@@ -134,6 +134,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	rememberOpenCodeInboundBody(c, body)
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
+	// FORK-ANCHOR: ag-hub-thinking-effort-mode
+	// 入口先记下客户端要的档位：跨协议转换会重算档位，出站改写时原始值已取不到。
+	ctx = WithRequestedThinkingEffort(ctx, requestedClientReasoningEffort(body))
 	if err := validateChatCompletionsTokenLimits(body); err != nil {
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err

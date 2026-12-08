@@ -250,6 +250,13 @@ func (s *OpenAIGatewayService) buildNativeAnthropicUpstreamRequest(
 	// 地址而非 CC/Responses 地址），详见 helper 注释。
 	body = clampOllamaCloudAnthropicMessagesMaxTokens(account, account.GetAnthropicProtocolBaseURL(), body)
 
+	// FORK-ANCHOR: ag-hub-thinking-effort-mode
+	// 聚合中转账号的思考档位：messages→anthropic、cc→anthropic、responses→anthropic
+	// 三条转换链最终都从这里出站。
+	if rewritten, changed := ApplyThinkingEffortModeFromContext(ctx, account, body, "output_config.effort"); changed {
+		body = rewritten
+	}
+
 	// Ollama Cloud 请求期定价预检（api_protocol=anthropic 的独立构造器，覆盖
 	// messages / responses / chat_completions 三条 anthropic 原生直通入站）：未定价
 	// 模型在任何上游 I/O 之前显式 400，且 400 已由 helper 写出。

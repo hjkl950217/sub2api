@@ -33,6 +33,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	ctx = s.WithOpenAI400FailoverRequest(ctx, account, body)
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
+	// FORK-ANCHOR: ag-hub-thinking-effort-mode
+	// 入口先记下客户端要的档位：跨协议转换会重算档位，出站改写时原始值已取不到。
+	ctx = WithRequestedThinkingEffort(ctx, requestedClientReasoningEffort(body))
 	filteredBody, filterErr := filterOpenAIResponsesNoneReasoningEffortForAccount(account, body)
 	if filterErr != nil {
 		return nil, filterErr
@@ -1657,6 +1660,12 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	// 显式 400，且 400 已由 helper 写出。非 UpstreamFailoverError ⇒ 不换号、不写账号处置。
 	if err := s.enforceOllamaCloudRequestPricingPreflight(ctx, c, account, body); err != nil {
 		return nil, err
+	}
+
+	// FORK-ANCHOR: ag-hub-thinking-effort-mode
+	// 聚合中转账号的思考档位：出站前最后一处改写，覆盖转换层的换算结果。
+	if rewritten, changed := ApplyThinkingEffortModeFromContext(ctx, account, body, "reasoning.effort"); changed {
+		body = rewritten
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))

@@ -917,6 +917,14 @@ export default {
         failedEnabled: '压缩测试失败，且该账号已开启压缩。如果取消勾选后测试成功，请在账号设置中关闭压缩。',
         noAttempt: '本次测试没有发出可以压缩的请求体，无法判断上游是否支持'
       },
+      // FORK-ANCHOR: ag-hub-thinking-effort-mode-ui
+      agHub: {
+        thinkingEffortMode: '思考档位',
+        thinkingEffortModeDesc: '客户端选的思考档位怎么发给上游。自动：按上游支持的档位发，关掉思考时不发。原样发送：客户端选哪档发哪档，上游不支持 xhigh 或 max 时会报错。不发送：上游因这个参数报错时用。',
+        thinkingEffortAuto: '自动（推荐）',
+        thinkingEffortPassthrough: '原样发送',
+        thinkingEffortOff: '不发送'
+      },
       // OpenAI specific hints
       openai: {
         baseUrlHint: '留空使用官方 OpenAI API',

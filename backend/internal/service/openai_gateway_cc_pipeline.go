@@ -233,6 +233,11 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	if err := s.enforceOllamaCloudRequestPricingPreflight(ctx, c, account, body); err != nil {
 		return nil, err
 	}
+	// FORK-ANCHOR: ag-hub-thinking-effort-mode
+	// 聚合中转账号的思考档位：CC 出站共用点，raw / 回退 / 转换链都经过这里。
+	if rewritten, changed := ApplyThinkingEffortModeFromContext(ctx, account, body, "reasoning_effort"); changed {
+		body = rewritten
+	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(body))
 	releaseUpstreamCtx()
