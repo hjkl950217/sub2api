@@ -168,3 +168,6 @@ issues/
 .vite/
 # 本地闭源插件开发目录及构建产物不进入 Sub2API 仓库
 /plugins/
+
+# 本地 pnpm 12 生成的交互式占位文件，CI 用 pnpm 9 会因缺 packages 字段失败
+frontend/pnpm-workspace.yaml

@@ -232,7 +232,7 @@ type AnthropicEventToResponsesState struct {
 	CurrentSummary     string // reasoning
 	// SummaryPartOpen: the reasoning item's summary part was announced (reasoning_summary_part.added) and is not closed yet.
 	// Strict clients reject summary text for a part that was never added.
-	SummaryPartOpen bool
+	SummaryPartOpen            bool
 	CurrentThinking            AnthropicContentBlock
 	PreserveThinkingSignatures bool
 	textAccumBuffer            *strings.Builder

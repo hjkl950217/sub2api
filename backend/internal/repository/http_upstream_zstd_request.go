@@ -139,4 +139,3 @@ func (s *httpUpstreamService) zstdHostAllowed(hostname string) bool {
 func (s *httpUpstreamService) wantsZstdRequestBody(hostname string, accountID int64) bool {
 	return s.zstdHostAllowed(hostname) || s.zstdAccounts.enabled(accountID)
 }
-
