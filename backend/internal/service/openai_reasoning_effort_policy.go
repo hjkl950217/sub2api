@@ -492,9 +492,10 @@ func applyFinalOpenAIReasoningEffortCeiling(ctx context.Context, body []byte, up
 		return body, false, err
 	}
 	glmModel := strings.HasPrefix(strings.ToLower(strings.TrimSpace(upstreamModel)), "glm-")
+	// FORK-ANCHOR: glm-thinking-budget-map (二开：low 档只在 GLM 三档思考模型上放行)
 	for _, path := range []string{"reasoning.effort", "reasoning_effort"} {
 		effort := gjson.GetBytes(capped, path).String()
-		if glmModel && effort != "" && effort != "high" && effort != "max" && (!isGLM53Model(upstreamModel) || effort != "low") {
+		if glmModel && effort != "" && effort != "high" && effort != "max" && (!isGLMThreeTierForcedThinkingModel(upstreamModel) || effort != "low") {
 			return body, false, fmt.Errorf("%s does not support capped reasoning effort %q: %w", upstreamModel, effort,
 				&ReasoningEffortOverLimitError{Requested: gjson.GetBytes(body, path).String(), Max: NormalizeMaxReasoningEffort(policy.maxEffort)})
 		}

@@ -69,11 +69,18 @@ func (s *AccountTestService) testCNProviderAdaptiveConnection(c *gin.Context, ac
 // FORK-ANCHOR: cn-adaptive-anthropic-probe-base-url (二开：探测用该协议自己的地址，不因未勾选改道)
 func (s *AccountTestService) testCNProviderAdaptiveAnthropicConnection(c *gin.Context, account *Account, testModelID string, authToken string, prompt string) error {
 	ctx := c.Request.Context()
-	baseURL, err := s.validateUpstreamBaseURL(account.GetCNProtocolBaseURLForProbe(APIProtocolAnthropic))
+	// FORK-ANCHOR: cn-adaptive-probe-base-url-fallback (二开：固定协议的账号取不到逐协议地址时回退平台默认)
+	// GetCNProtocolBaseURLForProbe 只对显式勾选/adaptive 账号返回地址，固定协议账号返回空串；
+	// 这里与 chat 探测同样回退一次，否则这些账号的探测会因「url is required」直接失败。
+	probeBaseURL := account.GetCNProtocolBaseURLForProbe(APIProtocolAnthropic)
+	if probeBaseURL == "" {
+		probeBaseURL = account.GetAnthropicProtocolBaseURL()
+	}
+	baseURL, err := s.validateUpstreamBaseURL(probeBaseURL)
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid adaptive Anthropic base URL: %s", err.Error()))
 	}
-	apiURL := strings.TrimRight(baseURL, "/") + "/v1/messages"
+	apiURL := nativeAnthropicMessagesURL(account, baseURL)
 
 	// FORK-ANCHOR: cn-adaptive-anthropic-prompt (国产供应商 Anthropic 探测使用弹窗提示词)
 	payload, err := createTestPayloadWithTools(testModelID, prompt, accountTestToolsEnabled(c))
@@ -183,7 +190,13 @@ func (s *AccountTestService) processCNProviderAdaptiveAnthropicStream(c *gin.Con
 func (s *AccountTestService) testCNProviderAdaptiveResponsesConnection(c *gin.Context, account *Account, testModelID string, authToken string, prompt string) error {
 	ctx := c.Request.Context()
 	// FORK-ANCHOR: cn-adaptive-responses-probe-base-url (二开：探测用该协议自己的地址，不因未勾选改道)
-	baseURL, err := s.validateUpstreamBaseURL(account.GetCNProtocolBaseURLForProbe(APIProtocolResponses))
+	// 固定协议账号取不到逐协议地址时回退它实际转发用的地址（账号 base_url → 平台默认），
+	// 否则 base_url 为空会让探测直接报「url is required」，自定义中转也会被误打到官方端点。
+	probeBaseURL := account.GetCNProtocolBaseURLForProbe(APIProtocolResponses)
+	if probeBaseURL == "" {
+		probeBaseURL = account.GetOpenAIBaseURL()
+	}
+	baseURL, err := s.validateUpstreamBaseURL(probeBaseURL)
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid adaptive Responses base URL: %s", err.Error()))
 	}
@@ -191,11 +204,14 @@ func (s *AccountTestService) testCNProviderAdaptiveResponsesConnection(c *gin.Co
 
 	// FORK-ANCHOR: cn-adaptive-responses-prompt (国产供应商 Responses 探测使用弹窗提示词)
 	payload := createOpenAITestPayloadWithPromptTools(testModelID, false, prompt, accountTestToolsEnabled(c))
-	// DeepSeek / Kimi native Responses endpoints are stateless and do not need
-	// the OpenAI probe's synthetic instructions.
+	// DeepSeek / Kimi / Ollama Cloud native Responses endpoints are stateless and
+	// do not need the OpenAI probe's synthetic instructions.
 	delete(payload, "instructions")
 	payloadBytes, _ := json.Marshal(payload)
-	payloadBytes = normalizeDeepSeekResponsesRequestBody(account, payloadBytes)
+	payloadBytes, payloadErr := normalizeDeepSeekResponsesRequestBody(account, payloadBytes)
+	if payloadErr != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Adaptive Responses payload rejected: %s", payloadErr.Error()))
+	}
 
 	s.sendEvent(c, TestEvent{Type: "status", Text: "正在通过原生 /responses 测试自适应 Responses 端点"})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, bytes.NewReader(payloadBytes))
@@ -263,7 +279,7 @@ func (s *AccountTestService) testCNProviderAnthropicConnection(c *gin.Context, a
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid Anthropic base URL: %s", err.Error()))
 	}
-	if hint := cnAnthropicBaseURLMisconfigHint(baseURL, account.routesByModel()); hint != "" {
+	if hint := cnAnthropicBaseURLMisconfigHint(baseURL, account.routesByModel() || account.IsOllamaCloud()); hint != "" {
 		return s.sendErrorAndEnd(c, hint)
 	}
 	apiURL := nativeAnthropicMessagesURL(account, baseURL)

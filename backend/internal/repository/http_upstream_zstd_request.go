@@ -3,7 +3,6 @@ package repository
 import (
 	"bytes"
 	"io"
-	"mime"
 	"net/http"
 	"slices"
 	"strings"
@@ -141,34 +140,3 @@ func (s *httpUpstreamService) wantsZstdRequestBody(hostname string, accountID in
 	return s.zstdHostAllowed(hostname) || s.zstdAccounts.enabled(accountID)
 }
 
-func compressibleUpstreamJSON(headers http.Header) bool {
-	var isJSON bool
-	for name, values := range headers {
-		switch strings.ToLower(name) {
-		case "content-type":
-			if len(values) != 1 || isJSON {
-				return false
-			}
-			mediaType, _, err := mime.ParseMediaType(values[0])
-			isJSON = err == nil && (mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"))
-			if !isJSON {
-				return false
-			}
-		case "content-encoding":
-			for _, value := range values {
-				if value != "" && !strings.EqualFold(strings.TrimSpace(value), "identity") {
-					return false
-				}
-			}
-		case "content-md5", "digest", "content-digest", "signature", "signature-input", "x-amz-content-sha256":
-			return false // preserve the bytes used for an integrity check or signature
-		case "authorization":
-			for _, value := range values {
-				if strings.HasPrefix(value, "AWS4-") {
-					return false
-				}
-			}
-		}
-	}
-	return isJSON
-}

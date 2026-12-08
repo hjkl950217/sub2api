@@ -247,6 +247,31 @@ describe('AccountBatchTestModal', () => {
     expect(wrapper.emitted('updated')).toHaveLength(1)
   })
 
+  // FORK-ANCHOR: batch-test-compress-partial-failure-spec (二开：单个协议失败不否定压缩结论)
+  it('部分协议失败时仍按成功协议回写压缩结论', async () => {
+    global.fetch = vi.fn().mockResolvedValue(
+      createStreamResponse([
+        'data: {"type":"protocol_result","account_id":1,"protocol":"chat_completions","protocol_ok":true}\n',
+        'data: {"type":"protocol_result","account_id":1,"protocol":"anthropic","protocol_ok":false,"error":"no anthropic endpoint"}\n',
+        'data: {"type":"test_complete","account_id":1,"success":true,"request_compression":{"account_enabled":false,"attempts":[{"host":"relay.example","raw_bytes":812,"wire_bytes":640}]}}\n',
+        'data: {"type":"batch_test_complete","account_id":1,"success":true}\n'
+      ])
+    ) as any
+
+    const wrapper = mountModal({ show: false, accountIds: [1] })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="batch-test-start-button"]').trigger('click')
+    await flushPromises()
+    await flushPromises()
+
+    await wrapper.get('[data-testid="batch-update-protocols-button"]').trigger('click')
+    await flushPromises()
+
+    expect(updateProbedProtocols).toHaveBeenCalledWith(1, ['chat_completions'], true)
+  })
+
   // FORK-ANCHOR: batch-test-network-ping-spec (二开：ping 延迟显示毫秒，不算协议写回)
   it('ping 延迟显示毫秒，且不计入支持协议写回', async () => {
     global.fetch = vi.fn().mockResolvedValue(

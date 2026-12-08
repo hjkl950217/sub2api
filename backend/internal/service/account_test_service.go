@@ -671,6 +671,11 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 
 	// FORK-ANCHOR: account-test-prompt-routing (各渠道普通文本连接测试沿用用户输入)
 	// Route to platform-specific test method
+	// Ollama Cloud 有专属测试路径（默认测试模型取账号可出站模型、原生 Responses 探针），
+	// 须先于下面按入站协议分流的通用分支。
+	if account.IsOllamaCloud() {
+		return s.testOllamaCloudAccountConnection(c, account, modelID, prompt)
+	}
 	// FORK-ANCHOR: ag-hub-test-routing (二开：聚合中转走三协议探测矩阵)
 	// 必须排在下面的 RoutesProtocolByInbound 分支之前——聚合中转也是按入站协议
 	// 分流的供应商，但它要的是「三协议全测 + 逐协议结论」，不是「只测已勾选的协议」。
@@ -772,24 +777,66 @@ func (s *AccountTestService) testModelRoutedAccountConnection(c *gin.Context, ac
 		return s.testCNProviderAnthropicConnection(c, account, testModelID, prompt)
 	case APIProtocolResponses:
 		// FORK-ANCHOR: opencode-responses-test-prompt (二开：按模型分流的 Responses 测试沿用弹窗提示词)
-		return s.testModelRoutedResponsesConnection(c, account, testModelID, prompt)
+		return s.testNativeResponsesConnection(c, account, testModelID, prompt)
 	default:
 		return s.testCNProviderChatCompletionsConnection(c, account, testModelID, prompt)
 	}
 }
 
-func (s *AccountTestService) testModelRoutedResponsesConnection(c *gin.Context, account *Account, testModelID string, prompt string) error {
+// testNativeResponsesConnection probes a multi-protocol API-key account's
+// native Responses endpoint (the same probe the adaptive path uses, including
+// the stateless body normalization). Shared by OpenCode Go and Ollama Cloud.
+// FORK-ANCHOR: opencode-responses-test-prompt (二开：多带一个 prompt，弹窗提示词一路透传到探针)
+func (s *AccountTestService) testNativeResponsesConnection(c *gin.Context, account *Account, testModelID string, prompt string) error {
 	authToken := strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
 	if authToken == "" {
 		return s.sendErrorAndEnd(c, "No API key available")
 	}
+	mappedModelID := account.GetMappedModel(testModelID)
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	c.Writer.Header().Set("Cache-Control", "no-cache")
 	c.Writer.Header().Set("Connection", "keep-alive")
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.Flush()
-	s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
-	return s.testCNProviderAdaptiveResponsesConnection(c, account, testModelID, authToken, prompt)
+	s.sendEvent(c, TestEvent{Type: "test_start", Model: mappedModelID})
+	return s.testCNProviderAdaptiveResponsesConnection(c, account, mappedModelID, authToken, prompt)
+}
+
+// testOllamaCloudAccountConnection probes an Ollama Cloud account's native
+// endpoints per GetAPIProtocol. Falling through to the generic Claude tester
+// sent Claude Code payloads to {base}/v1/messages?beta=true, so ollama accounts
+// always failed the connection test regardless of account health. Adaptive
+// (the default protocol for ollama_cloud) probes Chat Completions + Anthropic
+// + native Responses in sequence; a pinned protocol probes that single endpoint.
+func (s *AccountTestService) testOllamaCloudAccountConnection(c *gin.Context, account *Account, modelID string, prompt string) error {
+	testModelID := strings.TrimSpace(modelID)
+	if testModelID == "" {
+		// 无静态目录：默认探测账号自身的第一个可出站模型（保存期门禁保证
+		// mapping 或 allowed_models 至少其一非空）。
+		testModelID = defaultOllamaCloudTestModel(account)
+	}
+	switch account.GetAPIProtocol() {
+	case APIProtocolAdaptive:
+		// 复用 CN adaptive 三端点探针：base_url 解析、Anthropic Bearer 头与
+		// Responses 无状态归一化均已按 ollama_cloud 适配。
+		return s.testCNProviderAdaptiveConnection(c, account, testModelID, prompt)
+	case APIProtocolAnthropic:
+		return s.testCNProviderAnthropicConnection(c, account, testModelID, prompt)
+	case APIProtocolResponses:
+		return s.testNativeResponsesConnection(c, account, testModelID, prompt)
+	default:
+		return s.testCNProviderChatCompletionsConnection(c, account, testModelID, prompt)
+	}
+}
+
+// defaultOllamaCloudTestModel 返回 ollama_cloud 账号连接测试的默认模型：
+// model_mapping 目标优先，其次 extra.allowed_models 首项；两者皆空时退回
+// OpenAI 测试模型（仅出现在未过保存期门禁的账号上，由上游报错暴露）。
+func defaultOllamaCloudTestModel(account *Account) string {
+	if models := ollamaCloudOutboundModelNames(account); len(models) > 0 {
+		return models[0]
+	}
+	return openai.DefaultTestModel
 }
 
 func (s *AccountTestService) testCNProviderChatCompletionsConnection(c *gin.Context, account *Account, modelID string, prompt string) error {

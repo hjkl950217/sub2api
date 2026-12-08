@@ -289,6 +289,19 @@
             <PlatformIcon platform="minimax" size="sm" />
             MiniMax
           </button>
+          <button
+            type="button"
+            @click="selectOllamaCloudPlatform()"
+            :class="[
+              'flex flex-1 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
+              form.platform === 'ollama_cloud'
+                ? 'bg-white text-stone-700 shadow-sm dark:bg-dark-600 dark:text-stone-300'
+                : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
+            ]"
+          >
+            <PlatformIcon platform="ollama_cloud" size="sm" />
+            Ollama
+          </button>
         </div>
       </div>
 
@@ -590,6 +603,94 @@
               <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.opencodeGo.accountMode.goDesc') }}</span>
             </div>
           </button>
+        </div>
+      </div>
+
+      <!-- Ollama Cloud Account Mode (legacy window vs monthly credits) -->
+      <div v-if="form.platform === 'ollama_cloud'">
+        <label class="input-label">{{ t('admin.accounts.ollamaCloud.accountMode.title') }}</label>
+        <div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <button
+            type="button"
+            @click="ollamaAccountMode = 'ollama_legacy'"
+            :class="[
+              'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+              ollamaAccountMode === 'ollama_legacy'
+                ? cnAccentActiveClass
+                : 'border-gray-200 hover:border-gray-400 dark:border-dark-600 dark:hover:border-gray-600'
+            ]"
+          >
+            <div
+              :class="[
+                'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg',
+                ollamaAccountMode === 'ollama_legacy'
+                  ? cnAccentIconClass
+                  : 'bg-gray-100 text-gray-500 dark:bg-dark-600 dark:text-gray-400'
+              ]"
+            >
+              <Icon name="bolt" size="sm" />
+            </div>
+            <div>
+              <span class="block text-sm font-medium text-gray-900 dark:text-white">{{ t('admin.accounts.ollamaCloud.accountMode.legacy') }}</span>
+              <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.ollamaCloud.accountMode.legacyDesc') }}</span>
+            </div>
+          </button>
+          <button
+            type="button"
+            @click="ollamaAccountMode = 'ollama_credits'"
+            :class="[
+              'flex items-center gap-3 rounded-lg border-2 p-3 text-left transition-all',
+              ollamaAccountMode === 'ollama_credits'
+                ? cnAccentActiveClass
+                : 'border-gray-200 hover:border-gray-400 dark:border-dark-600 dark:hover:border-gray-600'
+            ]"
+          >
+            <div
+              :class="[
+                'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg',
+                ollamaAccountMode === 'ollama_credits'
+                  ? cnAccentIconClass
+                  : 'bg-gray-100 text-gray-500 dark:bg-dark-600 dark:text-gray-400'
+              ]"
+            >
+              <Icon name="creditCard" size="sm" />
+            </div>
+            <div>
+              <span class="block text-sm font-medium text-gray-900 dark:text-white">{{ t('admin.accounts.ollamaCloud.accountMode.credits') }}</span>
+              <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.ollamaCloud.accountMode.creditsDesc') }}</span>
+            </div>
+          </button>
+        </div>
+        <!-- credits 模式的月度信用额度（USD）：额度分母，告警与面板按此派生百分比 -->
+        <div v-if="ollamaAccountMode === 'ollama_credits'" class="mt-3">
+          <label class="input-label">{{ t('admin.accounts.ollamaCloud.accountMode.monthlyCreditUsd') }}</label>
+          <input
+            v-model="ollamaMonthlyCreditUsdInput"
+            type="number"
+            min="0"
+            step="any"
+            class="input"
+            :placeholder="t('admin.accounts.ollamaCloud.accountMode.monthlyCreditUsdPlaceholder')"
+            data-testid="ollama-monthly-credit-usd"
+          />
+          <div class="mt-2 flex gap-2">
+            <button
+              type="button"
+              class="rounded-md border border-gray-200 px-3 py-1 text-xs font-medium text-gray-600 transition-all hover:border-stone-400 hover:text-stone-600 dark:border-dark-600 dark:text-gray-400 dark:hover:border-stone-500 dark:hover:text-stone-300"
+              data-testid="ollama-credit-preset-60"
+              @click="ollamaMonthlyCreditUsdInput = '60'"
+            >
+              60
+            </button>
+            <button
+              type="button"
+              class="rounded-md border border-gray-200 px-3 py-1 text-xs font-medium text-gray-600 transition-all hover:border-stone-400 hover:text-stone-600 dark:border-dark-600 dark:text-gray-400 dark:hover:border-stone-500 dark:hover:text-stone-300"
+              data-testid="ollama-credit-preset-300"
+              @click="ollamaMonthlyCreditUsdInput = '300'"
+            >
+              300
+            </button>
+          </div>
         </div>
       </div>
 
@@ -4510,6 +4611,7 @@ import {
   normalizeCnProtocols,
   isHeaderOverrideCapable,
   isMultiProtocolApiKeyPlatform,
+  parseOllamaMonthlyCreditUsd,
   providerAccountModes,
   providerModeLabel,
   providerNativeProtocols,
@@ -4522,6 +4624,7 @@ import {
   type CnNativeApiProtocol,
   type CnProviderPlatform,
   type HeaderOverrideRow,
+  type OllamaCloudAccountMode,
   type OpenCodeAccountMode,
   type OpenCodeGoProtocolRule
 } from '@/components/account/credentialsBuilder'
@@ -4615,8 +4718,7 @@ const apiKeyHint = computed(() => {
 // Base URL / API Key 占位符：国产供应商随账号类型变化。
 const apiKeyBaseUrlPlaceholder = computed(() => {
   if (isMultiProtocolPlatform.value) {
-    const mode = form.platform === 'opencode_go' ? openCodeAccountMode.value : accountMode.value
-    return defaultCNBaseUrl(form.platform, mode, apiProtocol.value) || 'https://api.example.com'
+    return defaultCNBaseUrl(form.platform, currentOpenCodeOrCNMode(), apiProtocol.value) || 'https://api.example.com'
   }
   switch (form.platform) {
     case 'openai':
@@ -4757,6 +4859,10 @@ watch(upstreamBillingAutoProbeEnabled, (enabled) => {
 // 多协议供应商（国产厂商与走通用表单的供应商）的接入模式；OpenCode 用 openCodeAccountMode。
 const accountMode = ref<string>('payg')
 const openCodeAccountMode = ref<OpenCodeAccountMode>('zen')
+// Ollama Cloud 双额度模式：legacy（5h/7d 滚动窗口）/ credits（月度美元信用池）。
+const ollamaAccountMode = ref<OllamaCloudAccountMode>('ollama_legacy')
+// credits 模式的月度信用额度录入（USD）；提交时解析，仅 credits 模式写入凭据。
+const ollamaMonthlyCreditUsdInput = ref('60')
 // API 协议决定转发端点与格式：cc=现有转换链，anthropic=原生直通（Claude Code），
 // responses=deepseek / kimi 原生 Responses 端点（Codex）。与账号类型正交。
 // 保留 apiProtocol 供 opencode_go 单选与旧逻辑使用；国产供应商改用下面的多选状态。
@@ -4799,6 +4905,16 @@ const isMultiProtocolPlatform = computed(() => isMultiProtocolApiKeyPlatform(for
 const isOpenAIProtocolSelectPlatform = computed(
   () => form.platform === 'openai' && accountCategory.value === 'apikey'
 )
+// 有专属界面的多协议供应商：国产厂商、OpenCode 与 Ollama Cloud（双额度模式 + 月度信用额度）。
+function hasDedicatedMultiProtocolForm(platform: string): boolean {
+  return isCNProviderPlatform(platform) || platform === 'opencode_go' || platform === 'ollama_cloud'
+}
+// FORK-ANCHOR: create-ag-hub-uses-cn-form (二开：聚合中转沿用国产供应商的复选表单，不走通用表单)
+// 前端没有专属界面、走通用表单的多协议供应商：模式、协议、默认端点
+// 与分流规则全部来自平台清单中的 profile。
+const isGenericMultiProtocolPlatform = computed(
+  () => isMultiProtocolPlatform.value && !hasDedicatedMultiProtocolForm(form.platform) && form.platform !== 'ag_hub'
+)
 // FORK-ANCHOR: create-ag-hub-multi-protocol (二开：聚合中转与国产供应商共用复选表单)
 const isProtocolMultiselectPlatform = computed(
   () => isCNPlatform.value || isOpenAIProtocolSelectPlatform.value || form.platform === 'ag_hub'
@@ -4808,23 +4924,9 @@ const isProtocolMultiselectPlatform = computed(
 const isSharedEndpointPlatform = computed(
   () => form.platform === 'ag_hub' || isOpenAIProtocolSelectPlatform.value
 )
-// FORK-ANCHOR: create-ag-hub-uses-cn-form (二开：聚合中转沿用国产供应商的复选表单，不走通用表单)
-const isGenericMultiProtocolPlatform = computed(
-  () =>
-    isMultiProtocolPlatform.value &&
-    !isCNPlatform.value &&
-    !isOpenCodeGoPlatform.value &&
-    form.platform !== 'ag_hub'
-)
 // FORK-ANCHOR: create-ag-hub-excluded-from-extras (二开：聚合中转已有专属按钮，不再由清单兜底渲染)
 const extraMultiProtocolPlatforms = computed(() =>
-  listPlatforms().filter(
-    spec =>
-      !!spec.multi_protocol &&
-      !isCNProviderPlatform(spec.id) &&
-      spec.id !== 'opencode_go' &&
-      spec.id !== 'ag_hub'
-  )
+  listPlatforms().filter(spec => !!spec.multi_protocol && !hasDedicatedMultiProtocolForm(spec.id) && spec.id !== 'ag_hub')
 )
 // 账号级自动停调阈值覆盖（创建时可选）：写入 credentials.account_scheduling_threshold。
 // 仅对后端白名单平台显示；关闭/留空 = 跟随系统平台阈值。
@@ -4846,12 +4948,14 @@ const submitsViaGenericApiKeyPath = computed(
 const supportsCreateSchedulingThresholdOverride = computed(
   () =>
     (SCHEDULING_THRESHOLD_PLATFORMS as readonly string[]).includes(form.platform) &&
-    submitsViaGenericApiKeyPath.value
+    submitsViaGenericApiKeyPath.value &&
+    !(form.platform === 'ollama_cloud' && ollamaAccountMode.value === 'ollama_credits')
 )
 const genericAccountModes = computed(() => providerAccountModes(form.platform))
 // 按模型分流的供应商（OpenCode 等）：adaptive 账号携带 protocol_rules。
 const routesByModel = computed(() => providerRoutesByModel(form.platform))
 function currentOpenCodeOrCNMode(): string {
+  if (form.platform === 'ollama_cloud') return ollamaAccountMode.value
   return isOpenCodeGoPlatform.value ? openCodeAccountMode.value : accountMode.value
 }
 // CnBaseUrlPresets 的 platform prop 是平台字面量联合类型，模板里不能写
@@ -4988,6 +5092,8 @@ const cnAccentActiveClass = computed(() => {
       return 'border-rose-500 bg-rose-50 dark:bg-rose-900/20'
     case 'opencode_go':
       return 'border-amber-500 bg-amber-50 dark:bg-amber-900/20'
+    case 'ollama_cloud':
+      return 'border-stone-500 bg-stone-50 dark:bg-stone-900/20'
     default:
       return 'border-primary-500 bg-primary-50 dark:bg-primary-900/20'
   }
@@ -5004,6 +5110,8 @@ const cnAccentIconClass = computed(() => {
       return 'bg-rose-500 text-white'
     case 'opencode_go':
       return 'bg-amber-500 text-white'
+    case 'ollama_cloud':
+      return 'bg-stone-500 text-white'
     default:
       return 'bg-primary-500 text-white'
   }
@@ -5049,6 +5157,19 @@ function selectAgHubPlatform() {
   accountMode.value = resolveProviderAccountMode('ag_hub', undefined)
   resetAdaptiveBaseUrls('ag_hub', accountMode.value)
   apiKeyBaseUrl.value = adaptiveBaseUrls.value[fallbackProtocol.value as CnNativeApiProtocol] || ''
+}
+// 切换到 Ollama Cloud：强制 apikey 类型，账号模式回落 legacy，协议回落 adaptive，
+// 端点重置为平台默认（两种额度模式共用端点）。
+function selectOllamaCloudPlatform() {
+  form.platform = 'ollama_cloud'
+  form.type = 'apikey'
+  accountCategory.value = 'apikey'
+  apiProtocol.value = 'adaptive'
+  ollamaAccountMode.value = 'ollama_legacy'
+  apiKeyBaseUrl.value = defaultCNBaseUrl('ollama_cloud', ollamaAccountMode.value, 'adaptive')
+  resetAdaptiveBaseUrls('ollama_cloud', ollamaAccountMode.value)
+  modelRestrictionMode.value = 'whitelist'
+  allowedModels.value = [...getModelsByPlatform('ollama_cloud')]
 }
 function selectGenericMultiProtocolPlatform(platform: string) {
   form.platform = platform
@@ -5787,7 +5908,7 @@ watch(
     balanceProbeEnabled.value = newPlatform === 'kimi' || newPlatform === 'deepseek'
     // Reset base URL based on platform
     if (isMultiProtocolApiKeyPlatform(newPlatform)) {
-      const mode = newPlatform === 'opencode_go' ? openCodeAccountMode.value : accountMode.value
+      const mode = currentOpenCodeOrCNMode()
       // FORK-ANCHOR: create-cn-platform-watch-reset (切换平台时重置端点与协议勾选默认值)
       resetAdaptiveBaseUrls(newPlatform, mode)
       apiKeyBaseUrl.value = newPlatform === 'opencode_go'
@@ -5815,6 +5936,12 @@ watch(
       // Grok 等平台会把模式切到映射；TypeSafe 只用白名单写入 jev-latest。
       modelRestrictionMode.value = 'whitelist'
       allowedModels.value = ['jev-latest']
+    }
+    if (newPlatform === 'ollama_cloud') {
+      // Ollama Cloud 后端保存期门禁拒绝空映射且无白名单的账号（防静默零计费），
+      // 默认预填平台已定价模型白名单，使默认建号路径直接满足保存期门禁。
+      modelRestrictionMode.value = 'whitelist'
+      allowedModels.value = [...getModelsByPlatform('ollama_cloud')]
     }
     // Antigravity: 默认使用映射模式并填充默认映射
     if (newPlatform === 'antigravity') {
@@ -6285,6 +6412,8 @@ const resetForm = () => {
   addMethod.value = 'oauth'
   accountMode.value = 'payg'
   openCodeAccountMode.value = 'zen'
+  ollamaAccountMode.value = 'ollama_legacy'
+  ollamaMonthlyCreditUsdInput.value = '60'
   apiProtocol.value = 'adaptive'
   openCodeGoProtocolRules.value = cloneOpenCodeGoProtocolRules(defaultOpenCodeProtocolRules('zen'))
   adaptiveBaseUrls.value = { chat_completions: '', anthropic: '', responses: '' }
@@ -6838,11 +6967,20 @@ const handleSubmit = async () => {
     credentials.tier_id = geminiTierAIStudio.value
   }
 
-  // 国产供应商：账号模式 + 协议 + 对应端点写入凭据；后端按 account_mode 路由
-  // 额度/余额探测，按 api_protocol 路由转发端点与格式。注意 CN apikey 走本函数
-  // 的通用路径（直接 doCreateAccount），不经过 createAccountAndFinish。
+  // 多协议 API Key 供应商：账号模式 + 协议 + 对应端点写入凭据；后端按 account_mode 路由
+  // 额度/余额探测，按 api_protocol 路由转发端点与格式。注意这些 apikey 平台走本函数的
+  // 通用路径（直接 doCreateAccount），不经过 createAccountAndFinish。
   if (isMultiProtocolApiKeyPlatform(form.platform)) {
-    credentials.account_mode = form.platform === 'opencode_go' ? openCodeAccountMode.value : accountMode.value
+    credentials.account_mode = currentOpenCodeOrCNMode()
+    if (form.platform === 'ollama_cloud' && ollamaAccountMode.value === 'ollama_credits') {
+      // Ollama Cloud credits 模式需同时录入月度信用额度（USD）作为分母。
+      const monthlyCreditUsd = parseOllamaMonthlyCreditUsd(ollamaMonthlyCreditUsdInput.value)
+      if (monthlyCreditUsd === null) {
+        appStore.showError(t('admin.accounts.ollamaCloud.accountMode.monthlyCreditUsdInvalid'))
+        return
+      }
+      credentials.monthly_credit_usd = monthlyCreditUsd
+    }
     credentials.api_protocol = apiProtocol.value
     // FORK-ANCHOR: create-cn-protocol-credentials (按字段契约写入 api_protocols/fallback_protocol/api_base_urls/base_url)
     if (isCNPlatform.value || form.platform === 'ag_hub') {
@@ -6876,10 +7014,7 @@ const handleSubmit = async () => {
           apiKeyBaseUrl.value.trim()
       credentials.api_protocol = legacyProtocolFromSelection(selectedProtocols, selectedFallback)
     } else if (apiProtocol.value === 'adaptive') {
-      const defaults = defaultCNAdaptiveBaseUrls(
-        form.platform,
-        form.platform === 'opencode_go' ? openCodeAccountMode.value : accountMode.value
-      )
+      const defaults = defaultCNAdaptiveBaseUrls(form.platform, currentOpenCodeOrCNMode())
       const protocolBaseUrls: Record<string, string> = {}
       // FORK-ANCHOR: create-generic-endpoint-protocol-filter (二开：通用表单只写该供应商 profile 里确实存在的协议端点)
       for (const protocol of providerNativeProtocols(form.platform, currentOpenCodeOrCNMode())) {

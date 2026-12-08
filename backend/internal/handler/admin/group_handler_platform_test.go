@@ -12,9 +12,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// 回归分组平台枚举:kimi/zhipu/deepseek/opencode_go 必须能通过 Create/Update 的
-// binding 校验（历史 bug:调度/路由链路已支持这些平台,但 oneof 白名单漏加,
-// 导致平台分组无法创建、账号"无可用分组"）;非法值仍须被拒。
+// 回归分组平台枚举:kimi/zhipu/deepseek/opencode_go/ollama_cloud 必须能通过
+// Create/Update 的 binding 校验（历史 bug:调度/路由链路已支持这些平台,但 oneof
+// 白名单漏加,导致平台分组无法创建、账号"无可用分组"）;非法值仍须被拒。
 func bindGroupPlatformJSON(t *testing.T, target any, body string) error {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
@@ -29,7 +29,7 @@ func TestGroupPlatformBinding_AllowedPlatforms(t *testing.T) {
 		"anthropic", "openai", "gemini", "antigravity", "grok",
 		"kimi", "zhipu", "deepseek", "minimax", "opencode_go", "composite",
 		"typesafe",
-		"command_code", "cline",
+		"command_code", "cline", "ollama_cloud",
 		"ag_hub", // FORK-ANCHOR: ag-hub-group-binding-test (二开：聚合中转应通过分组平台校验)
 	}
 	for _, platform := range allowed {
@@ -76,7 +76,7 @@ func TestGroupPlatformBinding_RejectsInvalidPlatforms(t *testing.T) {
 
 func TestCompositeRouteTargetPlatform_AllowsConcreteProviders(t *testing.T) {
 	// FORK-ANCHOR: ag-hub-composite-target-test (二开：聚合中转应通过组合路由目标平台校验)
-	for _, platform := range []string{"kimi", "zhipu", "deepseek", "minimax", "opencode_go", "typesafe", "command_code", "cline", "ag_hub"} {
+	for _, platform := range []string{"kimi", "zhipu", "deepseek", "minimax", "opencode_go", "typesafe", "command_code", "cline", "ollama_cloud", "ag_hub"} {
 		var req CompositeRouteRequest
 		body := fmt.Sprintf(`{"public_model":"m","target_platform":%q}`, platform)
 		require.NoError(t, bindGroupPlatformJSON(t, &req, body))

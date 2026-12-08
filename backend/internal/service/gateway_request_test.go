@@ -1682,6 +1682,51 @@ func TestNormalizeGLMOpenAIReasoningEffort(t *testing.T) {
 			wantUnchanged: true,
 		},
 		{
+			name:          "glm 5.3-flash native low unchanged",
+			model:         "glm-5.3-flash",
+			input:         `{"model":"glm-5.3-flash","reasoning_effort":"low","messages":[]}`,
+			wantApplied:   false,
+			wantUnchanged: true,
+		},
+		{
+			name:          "glm 5.3-flashx native low unchanged",
+			model:         "glm-5.3-flashx",
+			input:         `{"model":"glm-5.3-flashx","reasoning_effort":"low","messages":[]}`,
+			wantApplied:   false,
+			wantUnchanged: true,
+		},
+		{
+			name:          "glm 5.4 native low unchanged",
+			model:         "glm-5.4",
+			input:         `{"model":"glm-5.4","reasoning_effort":"low","messages":[]}`,
+			wantApplied:   false,
+			wantUnchanged: true,
+		},
+		{
+			name:        "glm 5.4 uppercase LOW normalizes to low",
+			model:       "GLM-5.4",
+			input:       `{"model":"glm-5.4","reasoning_effort":"LOW","messages":[]}`,
+			wantApplied: true,
+			wantPath:    "reasoning_effort",
+			wantValue:   "low",
+		},
+		{
+			name:        "glm 5.4 medium maps to high",
+			model:       "glm-5.4",
+			input:       `{"model":"glm-5.4","reasoning_effort":"medium","messages":[]}`,
+			wantApplied: true,
+			wantPath:    "reasoning_effort",
+			wantValue:   "high",
+		},
+		{
+			name:        "glm 5.4 xhigh maps to max",
+			model:       "glm-5.4",
+			input:       `{"model":"glm-5.4","reasoning_effort":"xhigh","messages":[]}`,
+			wantApplied: true,
+			wantPath:    "reasoning_effort",
+			wantValue:   "max",
+		},
+		{
 			name:          "native max unchanged",
 			model:         "glm-5.2",
 			input:         `{"model":"glm-5.2","reasoning_effort":"max","messages":[]}`,
@@ -1724,7 +1769,7 @@ func TestNormalizeGLMOpenAIReasoningEffort(t *testing.T) {
 	}
 }
 
-// FORK-ANCHOR: glm-thinking-budget-map (二开：glm-5.3 系按 budget_tokens 映射 effort)
+// FORK-ANCHOR: glm-thinking-budget-map (二开：glm-5.3 系按 budget_tokens 映射 effort；budget 用例表)
 func TestNormalizeGLM53AnthropicThinkingMapsBudgetTokens(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -1780,4 +1825,84 @@ func TestNormalizeMiniMaxM31Thinking(t *testing.T) {
 func TestDefaultEffortForMiniMaxM31(t *testing.T) {
 	require.Equal(t, "max", *DefaultEffortForThinkingEnabled("MiniMax-M3.1-Flash-Preview"))
 	require.Equal(t, "high", *DefaultEffortForThinkingEnabled("MiniMax-M3"))
+}
+
+// FORK-ANCHOR: glm-thinking-budget-map (二开：glm-5.3/5.4 系按 budget_tokens 映射三档 effort；模型覆盖用例表)
+func TestNormalizeGLM53AnthropicThinking(t *testing.T) {
+	tests := []struct {
+		name         string
+		model        string
+		input        string
+		wantApplied  bool
+		wantEffort   string
+		wantThinking string
+	}{
+		{
+			name:         "glm 5.3 disabled thinking maps to enabled low",
+			model:        "glm-5.3",
+			input:        `{"model":"glm-5.3","thinking":{"type":"disabled"},"messages":[]}`,
+			wantApplied:  true,
+			wantThinking: "enabled",
+			wantEffort:   "low",
+		},
+		{
+			name:         "glm 5.3-flash explicit low preserves low",
+			model:        "glm-5.3-flash",
+			input:        `{"model":"glm-5.3-flash","output_config":{"effort":"low"},"messages":[]}`,
+			wantApplied:  true,
+			wantThinking: "enabled",
+			wantEffort:   "low",
+		},
+		{
+			name:         "glm 5.3-flashx disabled thinking maps to enabled low",
+			model:        "glm-5.3-flashx",
+			input:        `{"model":"glm-5.3-flashx","thinking":{"type":"disabled"},"messages":[]}`,
+			wantApplied:  true,
+			wantThinking: "enabled",
+			wantEffort:   "low",
+		},
+		{
+			name:         "glm 5.4 disabled thinking maps to enabled low",
+			model:        "glm-5.4",
+			input:        `{"model":"glm-5.4","thinking":{"type":"disabled"},"messages":[]}`,
+			wantApplied:  true,
+			wantThinking: "enabled",
+			wantEffort:   "low",
+		},
+		{
+			name:         "glm 5.4 medium maps to enabled high",
+			model:        "glm-5.4",
+			input:        `{"model":"glm-5.4","output_config":{"effort":"medium"},"messages":[]}`,
+			wantApplied:  true,
+			wantThinking: "enabled",
+			wantEffort:   "high",
+		},
+		{
+			name:         "glm 5.4 xhigh maps to enabled max",
+			model:        "glm-5.4",
+			input:        `{"model":"glm-5.4","output_config":{"effort":"xhigh"},"messages":[]}`,
+			wantApplied:  true,
+			wantThinking: "enabled",
+			wantEffort:   "max",
+		},
+		{
+			name:        "glm 5.2 untouched",
+			model:       "glm-5.2",
+			input:       `{"model":"glm-5.2","thinking":{"type":"disabled"},"messages":[]}`,
+			wantApplied: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, applied := NormalizeGLM53AnthropicThinking([]byte(tt.input), tt.model)
+			require.Equal(t, tt.wantApplied, applied)
+			if !tt.wantApplied {
+				require.Equal(t, tt.input, string(got))
+				return
+			}
+			require.Equal(t, tt.wantThinking, gjson.GetBytes(got, "thinking.type").String())
+			require.Equal(t, tt.wantEffort, gjson.GetBytes(got, "output_config.effort").String())
+		})
+	}
 }

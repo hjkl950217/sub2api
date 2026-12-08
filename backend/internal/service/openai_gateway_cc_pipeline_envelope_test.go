@@ -46,7 +46,7 @@ func TestReadCCUpstreamJSONResponse_UnwrapsDataEnvelope(t *testing.T) {
 	c, _ := newCCEnvelopeTestContext()
 	s := &OpenAIGatewayService{}
 
-	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, newCCEnvelopeUpstreamResponse(clineEnvelopedChatCompletion), writeOpenAIResponsesFallbackError)
+	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, newCCEnvelopeUpstreamResponse(clineEnvelopedChatCompletion), nil, "", writeOpenAIResponsesFallbackError)
 	require.NoError(t, err)
 	require.Len(t, ccResp.Choices, 1)
 	require.Equal(t, "gen_01", ccResp.ID)
@@ -60,7 +60,7 @@ func TestReadCCUpstreamJSONResponse_PlainResponseUnchanged(t *testing.T) {
 	c, _ := newCCEnvelopeTestContext()
 	s := &OpenAIGatewayService{}
 
-	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, newCCEnvelopeUpstreamResponse(plainChatCompletion), writeOpenAIResponsesFallbackError)
+	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, newCCEnvelopeUpstreamResponse(plainChatCompletion), nil, "", writeOpenAIResponsesFallbackError)
 	require.NoError(t, err)
 	require.Len(t, ccResp.Choices, 1)
 	require.Equal(t, "chatcmpl-1", ccResp.ID)

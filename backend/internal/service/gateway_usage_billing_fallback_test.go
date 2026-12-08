@@ -92,6 +92,6 @@ func TestRecordUsageBillingModelPrefersRequestedExplicitPrice(t *testing.T) {
 		ChannelMappedModel: "z-ai/glm-5.3-flash",
 	}
 
-	got := svc.recordUsageBillingModel(context.Background(), apiKey, result, fields)
+	got := svc.recordUsageBillingModel(context.Background(), apiKey, nil, result, fields)
 	require.Equal(t, "glm-5.3-flash", got)
 }

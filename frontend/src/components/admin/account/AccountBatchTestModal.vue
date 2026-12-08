@@ -933,14 +933,12 @@ const handleEvent = (event: {
       }
       break
     // FORK-ANCHOR: batch-test-compress-report-capture (二开：按单账号同样的规则判定压缩测试结论)
-    // 协议矩阵下 success 是「至少一个协议通过」，有协议失败就不能下「上游支持 zstd」的结论。
+    // 只要有协议在压缩状态下跑通就说明上游能接收 zstd；单个协议失败常是端点不存在，
+    // 与压缩无关，不否定结论。全部失败时 event.success 本身为 false，会走关掉的分支。
     case 'test_complete': {
       const attempts = Array.isArray(event.request_compression?.attempts) ? event.request_compression.attempts : []
       if (attempts.length > 0) {
-        const protocolFailure = row.protocols.some(
-          (result) => result.protocol !== NETWORK_PING_PROTOCOL && result.success === false
-        )
-        if (event.success === true && !protocolFailure) {
+        if (event.success === true) {
           row.requestZstd = true
         } else if (event.success === false) {
           row.requestZstd = false

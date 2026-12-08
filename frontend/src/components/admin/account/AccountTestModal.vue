@@ -1935,10 +1935,10 @@ const reportRequestCompression = (report: RequestCompressionReport) => {
       'text-cyan-300'
     )
   }
-  // 协议矩阵下 test_complete 的 success 是「至少一个协议通过」；只要有一个协议失败，
-  // 就不能下「上游能接收 zstd」的结论，否则会按错的结论去开压缩。
-  const protocolFailure = protocolResults.value.some((result) => result.success === false)
-  if (status.value === 'success' && !protocolFailure) {
+  // 协议矩阵下 test_complete 的 success 是「至少一个协议通过」。只要有协议在压缩状态下
+  // 跑通，就证明上游能接收 zstd；别的协议失败可能压根是端点不存在（如 no native Responses
+  // endpoint），与压缩无关，不能因此否定压缩结论。全部协议都失败时走下面的 error 分支。
+  if (status.value === 'success') {
     requestZstdOk.value = true
     addLine(
       report.account_enabled

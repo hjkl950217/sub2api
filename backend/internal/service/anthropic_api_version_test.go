@@ -90,8 +90,19 @@ func TestAnthropicAPIVersionRequestBuilders(t *testing.T) {
 		}
 	}
 
-	// Shared Anthropic builders also serve other providers; their default stays unchanged.
-	a := &Account{Platform: PlatformDeepseek, Type: AccountTypeAPIKey}
+	// 非 anthropic 平台账号必须自带 base_url：缺 base_url 时不允许回落到
+	// api.anthropic.com（会把第三方 key 发到官方域名），构建请求直接报错。
+	noBase := &Account{Platform: PlatformDeepseek, Type: AccountTypeAPIKey}
+	_, _, err := svc.buildUpstreamRequest(ctx, nil, noBase, body, "test-key", "apikey", "deepseek-chat", false, false)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "cannot default to api.anthropic.com")
+
+	// 配上 base_url 后，共享的 Anthropic 构建器默认 anthropic-version 保持不变。
+	a := &Account{
+		Platform:    PlatformDeepseek,
+		Type:        AccountTypeAPIKey,
+		Credentials: map[string]any{"base_url": DefaultDeepseekAnthropicBaseURL},
+	}
 	r, _, err := svc.buildUpstreamRequest(ctx, nil, a, body, "test-key", "apikey", "deepseek-chat", false, false)
 	require.NoError(t, err)
 	defer r.Body.Close()

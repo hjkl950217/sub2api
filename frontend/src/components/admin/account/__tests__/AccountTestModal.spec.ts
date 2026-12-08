@@ -840,6 +840,20 @@ describe('AccountTestModal', () => {
       return wrapper
     }
 
+    it('部分协议失败仍按成功协议回写压缩结论', async () => {
+      // anthropic 端点不存在会红叉，但 chat/responses 是在压缩状态下跑通的，
+      // 说明上游能接收 zstd，「更新协议」应当把压缩结论写回。
+      const wrapper = await runCompressedTest([
+        'data: {"type":"protocol_result","protocol":"chat_completions","protocol_ok":true,"text":"ok"}\n',
+        'data: {"type":"protocol_result","protocol":"anthropic","protocol_ok":false,"error":"provider has no native Anthropic endpoint"}\n',
+        'data: {"type":"protocol_result","protocol":"responses","protocol_ok":true,"text":"ok"}\n',
+        'data: {"type":"test_complete","success":true,"request_compression":{"account_enabled":false,"attempts":[{"host":"relay.example","raw_bytes":812,"wire_bytes":640}]}}\n'
+      ])
+
+      expect((wrapper.vm as any).requestZstdOk).toBe(true)
+      expect(wrapper.text()).toContain('admin.accounts.requestZstd.supported')
+    })
+
     it('勾选后请求带 compress_request_body，通过时提示可以打开开关', async () => {
       const wrapper = await runCompressedTest([
         'data: {"type":"test_start","model":"deepseek-v4.1-flash"}\n',
