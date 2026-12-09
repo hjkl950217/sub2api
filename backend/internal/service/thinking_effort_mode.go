@@ -38,13 +38,14 @@ type requestedThinkingEffortContextKey struct{}
 
 // WithRequestedThinkingEffort 记录客户端在原始请求里要的档位，供出站改写使用。
 // 入站 body 经转换后就取不到原始档位了，因此在入口处先存进 ctx。
+// 没有可记录的档位时原样返回入参（可能为 nil），调用方后续的 nil 判断仍然成立。
 func WithRequestedThinkingEffort(ctx context.Context, effort string) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	effort = canonicalReasoningEffort(effort)
 	if effort == "" {
 		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	return context.WithValue(ctx, requestedThinkingEffortContextKey{}, effort)
 }
