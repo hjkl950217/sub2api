@@ -364,6 +364,9 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 	accounts := admin.Group("/accounts")
 	{
 		accounts.GET("", h.Admin.Account.List)
+		// FORK-ANCHOR: account-concurrency-batch-route (二开：账号管理页「监控使用」轻量并发轮询接口，
+		// 静态段须注册在 /:id 之前)
+		accounts.GET("/concurrency", h.Admin.Account.GetConcurrencyBatch)
 		accounts.GET("/upstream-billing-rates", h.Admin.Account.GetUpstreamBillingRates)
 		accounts.GET("/upstream-billing-probe/settings", h.Admin.Account.GetUpstreamBillingProbeSettings)
 		accounts.PUT("/upstream-billing-probe/settings", h.Admin.Account.UpdateUpstreamBillingProbeSettings)

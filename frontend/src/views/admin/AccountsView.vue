@@ -18,46 +18,69 @@
             @create="showCreate = true"
           >
             <template #after>
-              <!-- Auto Refresh Dropdown -->
-              <div class="relative" ref="autoRefreshDropdownRef">
+              <!-- FORK-ANCHOR: monitor-usage-refresh-button (二开：自动刷新/监控使用两段式按钮。
+                   主按钮点击直接开关刷新；小箭头开下拉只选档。监控档走轻量并发接口只更新容量徽章，
+                   不整页重载列表（整页 reload 要查 PostgreSQL 含窗口费用聚合，1s 太重）) -->
+              <div class="relative flex" ref="autoRefreshDropdownRef">
+                <button
+                  @click="toggleRefreshMainButton"
+                  class="btn btn-secondary rounded-r-none px-2 md:px-3"
+                  :title="refreshButtonTitle"
+                >
+                  <Icon name="refresh" size="sm" :class="[refreshRunning ? 'animate-spin' : '']" />
+                  <span class="hidden md:inline">{{ refreshButtonLabel }}</span>
+                </button>
                 <button
                   @click="
                     showAutoRefreshDropdown = !showAutoRefreshDropdown;
                     showAccountToolsDropdown = false
                   "
-                  class="btn btn-secondary px-2 md:px-3"
+                  class="btn btn-secondary rounded-l-none border-l border-gray-300 px-1 dark:border-dark-600"
                   :title="t('admin.accounts.autoRefresh')"
+                  :aria-expanded="showAutoRefreshDropdown"
                 >
-                  <Icon name="refresh" size="sm" :class="[autoRefreshEnabled ? 'animate-spin' : '']" />
-                  <span class="hidden md:inline">
-                    {{
-                      autoRefreshEnabled
-                        ? t('admin.accounts.autoRefreshCountdown', { seconds: autoRefreshCountdown })
-                        : t('admin.accounts.autoRefresh')
-                    }}
-                  </span>
+                  <Icon name="chevronDown" size="xs" />
                 </button>
                 <div
                   v-if="showAutoRefreshDropdown"
-                  class="absolute right-0 z-50 mt-2 w-56 origin-top-right rounded-lg border border-gray-200 bg-white shadow-lg dark:border-dark-700 dark:bg-dark-800"
+                  class="absolute right-0 z-50 mt-9 w-60 origin-top-right rounded-lg border border-gray-200 bg-white shadow-lg dark:border-dark-700 dark:bg-dark-800"
                 >
                   <div class="p-2">
-                    <button
-                      @click="setAutoRefreshEnabled(!autoRefreshEnabled)"
-                      class="flex w-full items-center justify-between rounded-md px-3 py-2 text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-dark-700"
-                    >
-                      <span>{{ t('admin.accounts.enableAutoRefresh') }}</span>
-                      <Icon v-if="autoRefreshEnabled" name="check" size="sm" class="text-primary-500" />
-                    </button>
-                    <div class="my-1 border-t border-gray-100 dark:border-dark-700"></div>
+                    <!-- 自动刷新档 -->
+                    <div class="px-3 pb-1 pt-1 text-[11px] font-medium uppercase text-gray-400">
+                      {{ t('admin.accounts.autoRefresh') }}
+                    </div>
                     <button
                       v-for="sec in autoRefreshIntervals"
-                      :key="sec"
-                      @click="setAutoRefreshInterval(sec)"
+                      :key="'ar' + sec"
+                      @click="selectRefreshMode('auto', sec)"
                       class="flex w-full items-center justify-between rounded-md px-3 py-2 text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-dark-700"
                     >
                       <span>{{ autoRefreshIntervalLabel(sec) }}</span>
-                      <Icon v-if="autoRefreshIntervalSeconds === sec" name="check" size="sm" class="text-primary-500" />
+                      <Icon
+                        v-if="refreshMode === 'auto' && refreshIntervalSeconds === sec"
+                        name="check"
+                        size="sm"
+                        class="text-primary-500"
+                      />
+                    </button>
+                    <!-- 监控使用档 -->
+                    <div class="mt-1 border-t border-gray-100 px-3 pb-1 pt-2 text-[11px] font-medium uppercase text-gray-400 dark:border-dark-700">
+                      {{ t('admin.accounts.monitorUsage') }}
+                    </div>
+                    <button
+                      v-for="sec in monitorUsageIntervals"
+                      :key="'mu' + sec"
+                      @click="selectRefreshMode('monitor', sec)"
+                      class="flex w-full items-center justify-between rounded-md px-3 py-2 text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-dark-700"
+                    >
+                      <span>{{ monitorUsageIntervalLabel(sec) }}</span>
+                      <Icon
+                        v-if="refreshMode === 'monitor' && refreshIntervalSeconds === sec"
+                        name="check"
+                        size="sm"
+                        class="text-primary-500"
+                      />
                     </button>
                   </div>
                 </div>
@@ -791,14 +814,28 @@ const showAutoRefreshDropdown = ref(false)
 const autoRefreshDropdownRef = ref<HTMLElement | null>(null)
 const AUTO_REFRESH_STORAGE_KEY = 'account-auto-refresh'
 const autoRefreshIntervals = [5, 10, 15, 30] as const
+// FORK-ANCHOR: monitor-usage-state (二开：监控使用模式状态。
+// 两种模式共用一个计时器：auto=整页增量刷新（5/10/15/30s），
+// monitor=轻量并发轮询（1/3s，只更新容量徽章的 current_concurrency，不打 PostgreSQL）)
+const monitorUsageIntervals = [1, 3] as const
+type RefreshMode = 'auto' | 'monitor'
+const refreshMode = ref<RefreshMode>('auto')
 const autoRefreshEnabled = ref(false)
 const autoRefreshIntervalSeconds = ref<(typeof autoRefreshIntervals)[number]>(30)
+const monitorUsageSeconds = ref<(typeof monitorUsageIntervals)[number]>(1)
+const refreshIntervalSeconds = computed<number>(() =>
+  refreshMode.value === 'monitor'
+    ? monitorUsageSeconds.value
+    : autoRefreshIntervalSeconds.value
+)
 const autoRefreshCountdown = ref(0)
 const autoRefreshETag = ref<string | null>(null)
 const autoRefreshFetching = ref(false)
 const AUTO_REFRESH_SILENT_WINDOW_MS = 15000
 const autoRefreshSilentUntil = ref(0)
 const hasPendingListSync = ref(false)
+const monitorUsageFetching = ref(false)
+const refreshRunning = computed(() => autoRefreshEnabled.value && autoRefreshCountdown.value > 0)
 const todayStatsByAccountId = ref<Record<string, WindowStats>>({})
 const todayStatsLoading = ref(false)
 const todayStatsError = ref<string | null>(null)
@@ -1094,12 +1131,22 @@ const loadSavedAutoRefresh = () => {
   try {
     const saved = localStorage.getItem(AUTO_REFRESH_STORAGE_KEY)
     if (!saved) return
-    const parsed = JSON.parse(saved) as { enabled?: boolean; interval_seconds?: number }
+    const parsed = JSON.parse(saved) as {
+      enabled?: boolean
+      interval_seconds?: number
+      mode?: 'auto' | 'monitor'
+      monitor_seconds?: number
+    }
     autoRefreshEnabled.value = parsed.enabled === true
     const interval = Number(parsed.interval_seconds)
     if (autoRefreshIntervals.includes(interval as any)) {
       autoRefreshIntervalSeconds.value = interval as any
     }
+    const monitorSeconds = Number(parsed.monitor_seconds)
+    if (monitorUsageIntervals.includes(monitorSeconds as any)) {
+      monitorUsageSeconds.value = monitorSeconds as any
+    }
+    refreshMode.value = parsed.mode === 'monitor' ? 'monitor' : 'auto'
   } catch (e) {
     console.error('Failed to load saved auto refresh settings:', e)
   }
@@ -1111,7 +1158,10 @@ const saveAutoRefreshToStorage = () => {
       AUTO_REFRESH_STORAGE_KEY,
       JSON.stringify({
         enabled: autoRefreshEnabled.value,
-        interval_seconds: autoRefreshIntervalSeconds.value
+        interval_seconds: autoRefreshIntervalSeconds.value,
+        // FORK-ANCHOR: monitor-usage-persist (二开：监控档位随 localStorage 持久化)
+        mode: refreshMode.value,
+        monitor_seconds: monitorUsageSeconds.value
       })
     )
   } catch (e) {
@@ -1128,7 +1178,7 @@ const setAutoRefreshEnabled = (enabled: boolean) => {
   autoRefreshEnabled.value = enabled
   saveAutoRefreshToStorage()
   if (enabled) {
-    autoRefreshCountdown.value = autoRefreshIntervalSeconds.value
+    autoRefreshCountdown.value = refreshIntervalSeconds.value
     resumeAutoRefresh()
   } else {
     pauseAutoRefresh()
@@ -1136,13 +1186,57 @@ const setAutoRefreshEnabled = (enabled: boolean) => {
   }
 }
 
-const setAutoRefreshInterval = (seconds: (typeof autoRefreshIntervals)[number]) => {
-  autoRefreshIntervalSeconds.value = seconds
+// FORK-ANCHOR: monitor-usage-select (二开：下拉里统一选档。选中即开：
+// auto 档照旧整页增量刷新；monitor 档调轻量并发接口只更新容量徽章。
+// 选中后立即关下拉，否则开着的下拉会一直挡住刷新计时器)
+const selectRefreshMode = (mode: RefreshMode, seconds: number) => {
+  showAutoRefreshDropdown.value = false
+  refreshMode.value = mode
+  if (mode === 'auto' && autoRefreshIntervals.includes(seconds as any)) {
+    autoRefreshIntervalSeconds.value = seconds as any
+  }
+  if (mode === 'monitor' && monitorUsageIntervals.includes(seconds as any)) {
+    monitorUsageSeconds.value = seconds as any
+  }
   saveAutoRefreshToStorage()
-  if (autoRefreshEnabled.value) {
-    autoRefreshCountdown.value = seconds
+  if (!autoRefreshEnabled.value) {
+    setAutoRefreshEnabled(true)
+  } else {
+    autoRefreshCountdown.value = refreshIntervalSeconds.value
   }
 }
+
+// 主按钮：开启状态下直接停；关闭状态下按当前档位开启
+const toggleRefreshMainButton = () => {
+  showAutoRefreshDropdown.value = false
+  setAutoRefreshEnabled(!autoRefreshEnabled.value)
+}
+
+const monitorUsageIntervalLabel = (sec: number) => {
+  if (sec === 1) return t('admin.accounts.monitorUsage1s')
+  if (sec === 3) return t('admin.accounts.monitorUsage3s')
+  return `${sec}s`
+}
+
+const refreshButtonLabel = computed(() => {
+  if (!autoRefreshEnabled.value) {
+    return refreshMode.value === 'monitor'
+      ? t('admin.accounts.monitorUsage')
+      : t('admin.accounts.autoRefresh')
+  }
+  return refreshMode.value === 'monitor'
+    ? t('admin.accounts.monitorUsageCountdown', { seconds: autoRefreshCountdown.value })
+    : t('admin.accounts.autoRefreshCountdown', { seconds: autoRefreshCountdown.value })
+})
+
+const refreshButtonTitle = computed(() => {
+  const label = refreshMode.value === 'monitor'
+    ? t('admin.accounts.monitorUsage')
+    : t('admin.accounts.autoRefresh')
+  return autoRefreshEnabled.value
+    ? refreshButtonLabel.value
+    : label
+})
 
 const toggleColumn = (key: string) => {
   const wasHidden = hiddenColumns.has(key)
@@ -1594,7 +1688,7 @@ const isAnyModalOpen = computed(() => {
 
 const enterAutoRefreshSilentWindow = () => {
   autoRefreshSilentUntil.value = Date.now() + AUTO_REFRESH_SILENT_WINDOW_MS
-  autoRefreshCountdown.value = autoRefreshIntervalSeconds.value
+  autoRefreshCountdown.value = refreshIntervalSeconds.value
 }
 
 const inAutoRefreshSilentWindow = () => {
@@ -1729,7 +1823,7 @@ const refreshCurrentPage = (manual: boolean): Promise<void> => {
     } finally {
       if (current()) {
         autoRefreshFetching.value = false
-        autoRefreshCountdown.value = autoRefreshIntervalSeconds.value
+        autoRefreshCountdown.value = refreshIntervalSeconds.value
       }
     }
   })().finally(() => {
@@ -1740,6 +1834,37 @@ const refreshCurrentPage = (manual: boolean): Promise<void> => {
 }
 const refreshAccountsIncrementally = () => refreshCurrentPage(false)
 const handleManualRefresh = () => refreshCurrentPage(true)
+
+// FORK-ANCHOR: monitor-usage-fetch (二开：监控模式轻量刷新。
+// 只调 /admin/accounts/concurrency（一次 Redis pipeline），把结果 merge 进
+// 当前页各行的 current_concurrency，容量徽章随 AccountCapacityCell 响应式更新。
+// 不碰 ETag、不查 PostgreSQL、不刷新今日统计与额度)
+let monitorUsageRequestSeq = 0
+const refreshConcurrencyOnly = async () => {
+  const seq = ++monitorUsageRequestSeq
+  if (monitorUsageFetching.value) return
+  const ids = accounts.value.map(account => account.id)
+  if (ids.length === 0) return
+  monitorUsageFetching.value = true
+  try {
+    const counts = await adminAPI.accounts.getConcurrencyBatch(ids)
+    if (seq !== monitorUsageRequestSeq) return
+    if (accounts.value.length === 0) return
+    const nextRows = accounts.value.map(row => {
+      const count = counts[String(row.id)]
+      if (count == null || count === row.current_concurrency) return row
+      return { ...row, current_concurrency: count }
+    })
+    accounts.value = nextRows
+  } catch (error) {
+    // 静默失败：保留上一次徽章数据，避免 1s 轮询刷错误提示
+    console.error('Monitor usage refresh failed:', error)
+  } finally {
+    if (seq === monitorUsageRequestSeq) {
+      monitorUsageFetching.value = false
+    }
+  }
+}
 
 const loadUpstreamBillingProbeGlobalState = async () => {
   try {
@@ -1807,7 +1932,8 @@ const { pause: pauseAutoRefresh, resume: resumeAutoRefresh } = useIntervalFn(
   async () => {
     if (!autoRefreshEnabled.value) return
     if (document.hidden) return
-    if (loading.value || autoRefreshFetching.value) return
+    if (refreshMode.value === 'auto' && (loading.value || autoRefreshFetching.value)) return
+    if (refreshMode.value === 'monitor' && monitorUsageFetching.value) return
     if (isAnyModalOpen.value) return
     if (menu.show || showAccountToolsDropdown.value || showAutoRefreshDropdown.value) return
     if (inAutoRefreshSilentWindow()) {
@@ -1819,8 +1945,13 @@ const { pause: pauseAutoRefresh, resume: resumeAutoRefresh } = useIntervalFn(
     }
 
     if (autoRefreshCountdown.value <= 0) {
-      autoRefreshCountdown.value = autoRefreshIntervalSeconds.value
-      await refreshAccountsIncrementally()
+      autoRefreshCountdown.value = refreshIntervalSeconds.value
+      // FORK-ANCHOR: monitor-usage-tick (二开：监控档走轻量并发刷新，auto 档照旧整页增量刷新)
+      if (refreshMode.value === 'monitor') {
+        void refreshConcurrencyOnly()
+      } else {
+        await refreshAccountsIncrementally()
+      }
       return
     }
 
@@ -2856,7 +2987,7 @@ onMounted(async () => {
   document.addEventListener('click', handleClickOutside)
 
   if (autoRefreshEnabled.value) {
-    autoRefreshCountdown.value = autoRefreshIntervalSeconds.value
+    autoRefreshCountdown.value = refreshIntervalSeconds.value
     resumeAutoRefresh()
   } else {
     pauseAutoRefresh()

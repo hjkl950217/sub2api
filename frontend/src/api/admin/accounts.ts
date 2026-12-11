@@ -193,6 +193,15 @@ export async function revealBalanceProbeCookie(id: number): Promise<string> {
   return data?.balance_probe_cookie ?? ''
 }
 
+// FORK-ANCHOR: account-concurrency-batch-api (二开：账号管理页「监控使用」轻量轮询接口。
+// 只取各账号实时并发数，供 1s/3s 监控档只更新容量徽章、不整页重载列表)
+export async function getConcurrencyBatch(ids: number[]): Promise<Record<string, number>> {
+  const { data } = await apiClient.get<{ concurrency: Record<string, number> }>('/admin/accounts/concurrency', {
+    params: { ids: ids.join(',') }
+  })
+  return data?.concurrency ?? {}
+}
+
 /**
  * Create new account
  * @param accountData - Account data
@@ -1399,6 +1408,8 @@ export const accountsAPI = {
   revealApiKey,
   // FORK-ANCHOR: account-reveal-balance-cookie-api-export (二开：导出余额探测 Cookie 明文接口)
   revealBalanceProbeCookie,
+  // FORK-ANCHOR: account-concurrency-batch-api-export (二开：导出监控使用轻量并发接口)
+  getConcurrencyBatch,
   create,
   duplicate,
   update,

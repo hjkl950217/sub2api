@@ -1,0 +1,238 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { defineComponent } from 'vue'
+
+import AccountsView from '../AccountsView.vue'
+import type { Account } from '@/types'
+
+const {
+  getBatchUsage,
+  getUsage,
+  listAccounts,
+  listWithEtag,
+  getById,
+  getBatchTodayStats,
+  getUpstreamBillingProbeSettings,
+  getAllProxies,
+  getAllGroups,
+  getConcurrencyBatch,
+  showError,
+  showWarning
+} = vi.hoisted(() => ({
+  getBatchUsage: vi.fn(),
+  getUsage: vi.fn(),
+  listAccounts: vi.fn(),
+  listWithEtag: vi.fn(),
+  getById: vi.fn(),
+  getBatchTodayStats: vi.fn(),
+  getUpstreamBillingProbeSettings: vi.fn(),
+  getAllProxies: vi.fn(),
+  getAllGroups: vi.fn(),
+  getConcurrencyBatch: vi.fn(),
+  showError: vi.fn(),
+  showWarning: vi.fn()
+}))
+
+vi.mock('@/api/admin', () => ({
+  adminAPI: {
+    accounts: {
+      getBatchUsage,
+      getUsage,
+      list: listAccounts,
+      getById,
+      listWithEtag,
+      getBatchTodayStats,
+      getUpstreamBillingProbeSettings,
+      getConcurrencyBatch,
+      delete: vi.fn(),
+      batchClearError: vi.fn(),
+      batchRefresh: vi.fn(),
+      toggleSchedulable: vi.fn(),
+      refreshCredentials: vi.fn(),
+      previewUpstreamGroup: vi.fn(),
+      update: vi.fn()
+    },
+    proxies: { getAllWithCount: getAllProxies },
+    groups: { getAll: getAllGroups }
+  }
+}))
+
+vi.mock('@/stores/app', () => ({
+  useAppStore: () => ({ showError, showWarning, showSuccess: vi.fn(), showInfo: vi.fn() })
+}))
+
+vi.mock('@/stores/auth', () => ({
+  useAuthStore: () => ({ token: 'test-token', isSimpleMode: false })
+}))
+
+vi.mock('vue-i18n', async () => {
+  const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
+  return { ...actual, useI18n: () => ({ t: (key: string) => key }) }
+})
+
+const DataTableStub = defineComponent({
+  props: { data: { type: Array, default: () => [] }, loading: Boolean },
+  template: `
+    <div>
+      <template v-if="!loading"><div v-for="row in data" :key="row.id" :data-account-name="row.name">
+        <slot name="cell-name" :row="row" :value="row.name" />
+      </div></template>
+    </div>
+  `
+})
+
+function mountView() {
+  return mount(AccountsView, {
+    attachTo: document.body,
+    global: {
+      stubs: {
+        AppLayout: { template: '<div><slot /></div>' },
+        TablePageLayout: { template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>' },
+        DataTable: DataTableStub,
+        AccountTableActions: { template: `<div><slot name="after" /></div>` },
+        AccountTableFilters: true,
+        AccountBulkActionsBar: true,
+        Pagination: true,
+        ConfirmDialog: true,
+        AccountActionMenu: true,
+        ImportDataModal: true,
+        ReAuthAccountModal: true,
+        AccountTestModal: true,
+        AccountStatsModal: true,
+        ScheduledTestsPanel: true,
+        SyncFromCrsModal: true,
+        TempUnschedStatusModal: true,
+        ErrorPassthroughRulesModal: true,
+        TLSFingerprintProfilesModal: true,
+        CreateAccountModal: true,
+        EditAccountModal: true,
+        BulkEditAccountModal: true,
+        PlatformTypeBadge: true,
+        AccountCapacityCell: true,
+        AccountStatusIndicator: true,
+        AccountTodayStatsCell: true,
+        AccountGroupsCell: true,
+        AccountUsageCell: true,
+        UpstreamBillingRateCell: true,
+        HelpTooltip: true,
+        Icon: true,
+        Teleport: true
+      }
+    }
+  })
+}
+
+const listRow: Account = {
+  id: 42,
+  name: 'monitored row',
+  platform: 'openai',
+  type: 'oauth',
+  status: 'active',
+  schedulable: true,
+  concurrency: 5,
+  priority: 1,
+  group_ids: [7],
+  extra: {},
+  credentials: {},
+  created_at: '2026-12-01T00:00:00Z',
+  updated_at: '2026-12-01T00:00:00Z'
+} as unknown as Account
+
+const STORAGE_KEY = 'account-auto-refresh'
+
+// FORK-ANCHOR: monitor-usage-spec (二开：监控使用按钮行为单测)
+describe('admin AccountsView monitor usage', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    // jsdom 默认 document.hidden=true，会挡住刷新计时器
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false })
+    getUsage.mockReset().mockResolvedValue({ source: 'active', updated_at: 'fresh' })
+    listAccounts.mockReset().mockResolvedValue({ items: [listRow], total: 1, page: 1, page_size: 20, pages: 1 })
+    listWithEtag.mockReset().mockResolvedValue({ notModified: true, etag: 'etag', data: null })
+    getById.mockReset()
+    getBatchTodayStats.mockReset().mockResolvedValue({ stats: {} })
+    getBatchUsage.mockReset().mockResolvedValue({ usage: {}, errors: {} })
+    getUpstreamBillingProbeSettings.mockReset().mockResolvedValue({ enabled: true })
+    getAllProxies.mockReset().mockResolvedValue([])
+    getAllGroups.mockReset().mockResolvedValue([{ id: 7, name: 'codex', platform: 'openai' }])
+    getConcurrencyBatch.mockReset().mockResolvedValue({ '42': 2 })
+    showError.mockReset()
+    showWarning.mockReset()
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  const openDropdown = async (wrapper: ReturnType<typeof mountView>) => {
+    const chevron = wrapper.findAll('button').find(button => button.findComponent({ name: 'Icon' }).exists() && button.attributes('title') === 'admin.accounts.autoRefresh')
+    // 找小箭头按钮：class 含 rounded-l-none
+    const arrow = wrapper.findAll('button').find(button => button.classes().some(cls => cls.includes('rounded-l-none')))
+    expect(arrow).toBeTruthy()
+    await arrow!.trigger('click')
+    await flushPromises()
+  }
+
+  it('persists monitor mode and interval to localStorage on selection', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    await openDropdown(wrapper)
+    const monitorButton = wrapper.findAll('button').find(button => button.text().includes('admin.accounts.monitorUsage1s'))
+    expect(monitorButton).toBeTruthy()
+    await monitorButton!.trigger('click')
+    await flushPromises()
+
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')
+    expect(saved.enabled).toBe(true)
+    expect(saved.mode).toBe('monitor')
+    expect(saved.monitor_seconds).toBe(1)
+
+    wrapper.unmount()
+  })
+
+  it('monitor tick calls the lightweight concurrency endpoint and updates rows without a list reload', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    listWithEtag.mockClear()
+
+    await openDropdown(wrapper)
+    const monitorButton = wrapper.findAll('button').find(button => button.text().includes('admin.accounts.monitorUsage1s'))
+    await monitorButton!.trigger('click')
+    await flushPromises()
+    getConcurrencyBatch.mockClear()
+
+    // 触发多个监控 tick（1s 档）：倒计时从 1 归零后发起一次轻量刷新
+    await vi.advanceTimersByTimeAsync(2500)
+    await flushPromises()
+
+    expect(getConcurrencyBatch).toHaveBeenCalled()
+    expect(getConcurrencyBatch.mock.calls[0][0]).toEqual([42])
+    // 监控 tick 不允许触发整页列表重载
+    expect(listWithEtag).not.toHaveBeenCalled()
+
+    wrapper.unmount()
+  })
+
+  it('main button toggle starts and stops the shared timer', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    // 选中监控档后主按钮开启
+    await openDropdown(wrapper)
+    const monitorButton = wrapper.findAll('button').find(button => button.text().includes('admin.accounts.monitorUsage3s'))
+    await monitorButton!.trigger('click')
+    await flushPromises()
+
+    // 主按钮再次点击 = 停止
+    const mainButton = wrapper.findAll('button').find(button => button.classes().some(cls => cls.includes('rounded-r-none')))
+    await mainButton!.trigger('click')
+    await flushPromises()
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')
+    expect(saved.enabled).toBe(false)
+
+    wrapper.unmount()
+  })
+})

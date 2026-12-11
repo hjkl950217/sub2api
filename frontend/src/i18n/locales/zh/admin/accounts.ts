@@ -4,6 +4,12 @@ export default {
       description: '管理 AI 平台账号和 Cookie',
       createAccount: '添加账号',
       autoRefresh: '自动刷新',
+      // FORK-ANCHOR: monitor-usage-i18n (二开：「监控使用」按钮文案)
+      monitorUsage: '监控使用',
+      autoMonitor: '自动监控',
+      monitorUsage1s: '监控使用 - 1秒',
+      monitorUsage3s: '监控使用 - 3秒',
+      monitorUsageCountdown: '自动监控：{seconds}s',
       enableAutoRefresh: '启用自动刷新',
       refreshInterval5s: '5 秒',
       refreshInterval10s: '10 秒',

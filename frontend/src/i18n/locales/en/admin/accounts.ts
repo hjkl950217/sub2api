@@ -4,6 +4,12 @@ export default {
       description: 'Manage AI platform accounts and credentials',
       createAccount: 'Create Account',
       autoRefresh: 'Auto Refresh',
+      // FORK-ANCHOR: monitor-usage-i18n (二开：「监控使用」按钮文案)
+      monitorUsage: 'Monitor Usage',
+      autoMonitor: 'Auto Monitor',
+      monitorUsage1s: 'Monitor usage - 1s',
+      monitorUsage3s: 'Monitor usage - 3s',
+      monitorUsageCountdown: 'Monitoring: {seconds}s',
       enableAutoRefresh: 'Enable auto refresh',
       refreshInterval5s: '5 seconds',
       refreshInterval10s: '10 seconds',

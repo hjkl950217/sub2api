@@ -980,6 +980,50 @@ func (h *AccountHandler) GetByID(c *gin.Context) {
 	response.Success(c, result)
 }
 
+// FORK-ANCHOR: account-concurrency-batch-handler (二开：账号管理页「监控使用」轻量轮询接口。
+// 只打一次 Redis pipeline 返回各账号实时并发数，与列表接口的 current_concurrency 同源同语义；
+// 监控模式 1s/3s 轮询不整页重载列表（整页 reload 每次要查 PostgreSQL 含窗口费用聚合，太重）。)
+// GET /api/v1/admin/accounts/concurrency?ids=1,2,3
+func (h *AccountHandler) GetConcurrencyBatch(c *gin.Context) {
+	rawIDs := strings.TrimSpace(c.Query("ids"))
+	if rawIDs == "" {
+		response.BadRequest(c, "ids is required")
+		return
+	}
+	parts := strings.Split(rawIDs, ",")
+	accountIDs := make([]int64, 0, len(parts))
+	for _, part := range parts {
+		id, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64)
+		if err != nil || id <= 0 {
+			response.BadRequest(c, "Invalid account ID")
+			return
+		}
+		accountIDs = append(accountIDs, id)
+		if len(accountIDs) >= 1000 {
+			break
+		}
+	}
+	if len(accountIDs) == 0 {
+		response.BadRequest(c, "ids is required")
+		return
+	}
+
+	if h.concurrencyService == nil {
+		response.Success(c, gin.H{"concurrency": map[string]int{}})
+		return
+	}
+	counts, err := h.concurrencyService.GetAccountConcurrencyBatch(c.Request.Context(), accountIDs)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	out := make(map[string]int, len(counts))
+	for id, count := range counts {
+		out[strconv.FormatInt(id, 10)] = count
+	}
+	response.Success(c, gin.H{"concurrency": out})
+}
+
 // FORK-ANCHOR: account-reveal-api-key-handler (二开：编辑账号弹窗的「眼睛」按钮查看 API Key 明文。
 // 上游 GET /accounts/:id 经 dto.RedactCredentials 剥掉 api_key，前端拿不到原文，故单开此入口。
 // 只回 api_key 一个键，其余敏感凭证（token / 私钥 / service_account_json 等）不外带。)
