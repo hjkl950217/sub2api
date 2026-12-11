@@ -138,6 +138,12 @@ const listRow: Account = {
   updated_at: '2026-12-01T00:00:00Z'
 } as unknown as Account
 
+const idleListRow: Account = {
+  ...listRow,
+  id: 43,
+  name: 'idle row'
+}
+
 const STORAGE_KEY = 'account-auto-refresh'
 
 // FORK-ANCHOR: monitor-usage-spec (二开：监控使用按钮行为单测)
@@ -175,7 +181,7 @@ describe('admin AccountsView monitor usage', () => {
     await flushPromises()
   }
 
-  it('persists monitor mode and interval to localStorage on selection', async () => {
+  it('selects monitor mode without enabling refresh', async () => {
     const wrapper = mountView()
     await flushPromises()
 
@@ -186,51 +192,199 @@ describe('admin AccountsView monitor usage', () => {
     await flushPromises()
 
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')
-    expect(saved.enabled).toBe(true)
+    expect(saved.enabled).toBe(false)
     expect(saved.mode).toBe('monitor')
     expect(saved.monitor_seconds).toBe(1)
+    expect(getConcurrencyBatch).not.toHaveBeenCalled()
 
     wrapper.unmount()
   })
 
-  it('monitor tick calls the lightweight concurrency endpoint and updates rows without a list reload', async () => {
+  it('uses a fixed mode label while refresh is enabled', async () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ enabled: true, mode: 'monitor', monitor_seconds: 1 }))
+    const wrapper = mountView()
+    await flushPromises()
+
+    const mainButton = wrapper.findAll('button').find(button => button.classes().some(cls => cls.includes('rounded-r-none')))
+    expect(mainButton?.text()).toContain('admin.accounts.autoMonitor')
+    expect(mainButton?.text()).not.toContain('admin.accounts.monitorUsageCountdown')
+    wrapper.unmount()
+
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ enabled: true, mode: 'auto', interval_seconds: 5 }))
+    const autoWrapper = mountView()
+    await flushPromises()
+    const autoButton = autoWrapper.findAll('button').find(button => button.classes().some(cls => cls.includes('rounded-r-none')))
+    expect(autoButton?.text()).toContain('admin.accounts.autoRefresh')
+    expect(autoButton?.text()).not.toContain('admin.accounts.autoRefreshCountdown')
+
+    autoWrapper.unmount()
+  })
+
+  it('monitor mode fetches immediately and displays only accounts in use', async () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ enabled: false, mode: 'monitor', monitor_seconds: 1 }))
+    listAccounts.mockResolvedValue({ items: [listRow, idleListRow], total: 2, page: 1, page_size: 20, pages: 1 })
+    getConcurrencyBatch.mockResolvedValue({ '42': 2, '43': 0 })
+
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.find('[data-account-name="monitored row"]').exists()).toBe(true)
+    expect(wrapper.find('[data-account-name="idle row"]').exists()).toBe(true)
+
+    const mainButton = wrapper.findAll('button').find(button => button.classes().some(cls => cls.includes('rounded-r-none')))
+    expect(mainButton?.text()).toContain('admin.accounts.autoMonitor')
+    await mainButton!.trigger('click')
+    await flushPromises()
+
+    expect(getConcurrencyBatch).toHaveBeenCalledWith([42, 43])
+    expect(wrapper.find('[data-account-name="monitored row"]').exists()).toBe(true)
+    expect(wrapper.find('[data-account-name="idle row"]').exists()).toBe(false)
+    expect(mainButton?.text()).toContain('admin.accounts.autoMonitor')
+    expect(mainButton?.text()).not.toContain('admin.accounts.monitorUsageCountdown')
+
+    wrapper.unmount()
+  })
+
+  it('monitor tick refreshes only concurrency data without reloading the account list', async () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ enabled: false, mode: 'monitor', monitor_seconds: 1 }))
     const wrapper = mountView()
     await flushPromises()
     listWithEtag.mockClear()
 
-    await openDropdown(wrapper)
-    const monitorButton = wrapper.findAll('button').find(button => button.text().includes('admin.accounts.monitorUsage1s'))
-    await monitorButton!.trigger('click')
+    const mainButton = wrapper.findAll('button').find(button => button.classes().some(cls => cls.includes('rounded-r-none')))
+    await mainButton!.trigger('click')
     await flushPromises()
+    expect(getConcurrencyBatch).toHaveBeenCalledWith([42])
     getConcurrencyBatch.mockClear()
 
-    // 触发多个监控 tick（1s 档）：倒计时从 1 归零后发起一次轻量刷新
+    // 触发 1s 监控档的后续轮询
     await vi.advanceTimersByTimeAsync(2500)
     await flushPromises()
 
     expect(getConcurrencyBatch).toHaveBeenCalled()
     expect(getConcurrencyBatch.mock.calls[0][0]).toEqual([42])
-    // 监控 tick 不允许触发整页列表重载
     expect(listWithEtag).not.toHaveBeenCalled()
 
     wrapper.unmount()
   })
 
-  it('main button toggle starts and stops the shared timer', async () => {
+  it('uses a fixed mode label while refresh is enabled', async () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ enabled: true, mode: 'monitor', monitor_seconds: 1 }))
     const wrapper = mountView()
     await flushPromises()
 
-    // 选中监控档后主按钮开启
+    const mainButton = wrapper.findAll('button').find(button => button.classes().some(cls => cls.includes('rounded-r-none')))
+    expect(mainButton?.text()).toContain('admin.accounts.autoMonitor')
+    expect(mainButton?.text()).not.toContain('admin.accounts.monitorUsageCountdown')
+    wrapper.unmount()
+
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ enabled: true, mode: 'auto', interval_seconds: 5 }))
+    const autoWrapper = mountView()
+    await flushPromises()
+    const autoButton = autoWrapper.findAll('button').find(button => button.classes().some(cls => cls.includes('rounded-r-none')))
+    expect(autoButton?.text()).toContain('admin.accounts.autoRefresh')
+    expect(autoButton?.text()).not.toContain('admin.accounts.autoRefreshCountdown')
+    autoWrapper.unmount()
+  })
+
+  it('monitor mode fetches immediately and displays only accounts in use', async () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ enabled: false, mode: 'monitor', monitor_seconds: 1 }))
+    listAccounts.mockResolvedValue({ items: [listRow, idleListRow], total: 2, page: 1, page_size: 20, pages: 1 })
+    getConcurrencyBatch.mockResolvedValue({ '42': 2, '43': 0 })
+
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.find('[data-account-name="monitored row"]').exists()).toBe(true)
+    expect(wrapper.find('[data-account-name="idle row"]').exists()).toBe(true)
+
+    const mainButton = wrapper.findAll('button').find(button => button.classes().some(cls => cls.includes('rounded-r-none')))
+    expect(mainButton?.text()).toContain('admin.accounts.autoMonitor')
+    await mainButton!.trigger('click')
+    await flushPromises()
+
+    expect(getConcurrencyBatch).toHaveBeenCalledWith([42, 43])
+    expect(wrapper.find('[data-account-name="monitored row"]').exists()).toBe(true)
+    expect(wrapper.find('[data-account-name="idle row"]').exists()).toBe(false)
+    expect(mainButton?.text()).toContain('admin.accounts.autoMonitor')
+    expect(mainButton?.text()).not.toContain('admin.accounts.monitorUsageCountdown')
+    wrapper.unmount()
+  })
+
+  it('applies an in-flight response when the next monitor tick occurs', async () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ enabled: false, mode: 'monitor', monitor_seconds: 1 }))
+    listAccounts.mockResolvedValue({ items: [listRow, idleListRow], total: 2, page: 1, page_size: 20, pages: 1 })
+    let resolveCounts!: (counts: Record<string, number>) => void
+    getConcurrencyBatch.mockImplementation(() => new Promise(resolve => {
+      resolveCounts = resolve
+    }))
+
+    const wrapper = mountView()
+    await flushPromises()
+    const mainButton = wrapper.findAll('button').find(button => button.classes().some(cls => cls.includes('rounded-r-none')))
+    await mainButton!.trigger('click')
+    await flushPromises()
+    expect(getConcurrencyBatch).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(2500)
+    await flushPromises()
+    expect(getConcurrencyBatch).toHaveBeenCalledTimes(1)
+
+    resolveCounts({ '42': 2, '43': 0 })
+    await flushPromises()
+    expect(wrapper.find('[data-account-name="monitored row"]').exists()).toBe(true)
+    expect(wrapper.find('[data-account-name="idle row"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('keeps the in-flight response when monitoring is toggled during a request', async () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ enabled: false, mode: 'monitor', monitor_seconds: 1 }))
+    listAccounts.mockResolvedValue({ items: [listRow, idleListRow], total: 2, page: 1, page_size: 20, pages: 1 })
+    let resolveCounts!: (counts: Record<string, number>) => void
+    getConcurrencyBatch.mockImplementation(() => new Promise(resolve => {
+      resolveCounts = resolve
+    }))
+
+    const wrapper = mountView()
+    await flushPromises()
+    const mainButton = wrapper.findAll('button').find(button => button.classes().some(cls => cls.includes('rounded-r-none')))
+    await mainButton!.trigger('click')
+    await flushPromises()
+    expect(getConcurrencyBatch).toHaveBeenCalledTimes(1)
+
+    await mainButton!.trigger('click')
+    await mainButton!.trigger('click')
+    await flushPromises()
+    resolveCounts({ '42': 2, '43': 0 })
+    await flushPromises()
+
+    expect(wrapper.find('[data-account-name="monitored row"]').exists()).toBe(true)
+    expect(wrapper.find('[data-account-name="idle row"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('main button toggles refresh while interval selection does not', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
     await openDropdown(wrapper)
     const monitorButton = wrapper.findAll('button').find(button => button.text().includes('admin.accounts.monitorUsage3s'))
     await monitorButton!.trigger('click')
     await flushPromises()
 
-    // 主按钮再次点击 = 停止
+    let saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')
+    expect(saved.enabled).toBe(false)
+    expect(saved.mode).toBe('monitor')
+    expect(getConcurrencyBatch).not.toHaveBeenCalled()
+
     const mainButton = wrapper.findAll('button').find(button => button.classes().some(cls => cls.includes('rounded-r-none')))
     await mainButton!.trigger('click')
     await flushPromises()
-    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')
+    saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')
+    expect(saved.enabled).toBe(true)
+
+    await mainButton!.trigger('click')
+    await flushPromises()
+    saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')
     expect(saved.enabled).toBe(false)
 
     wrapper.unmount()

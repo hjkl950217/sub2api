@@ -222,7 +222,7 @@
         <DataTable
           ref="dataTableRef"
           :columns="cols"
-          :data="accounts"
+          :data="displayedAccounts"
           :loading="loading && accounts.length === 0"
           row-key="id"
           :server-side-sort="true"
@@ -836,6 +836,10 @@ const autoRefreshSilentUntil = ref(0)
 const hasPendingListSync = ref(false)
 const monitorUsageFetching = ref(false)
 const refreshRunning = computed(() => autoRefreshEnabled.value && autoRefreshCountdown.value > 0)
+const displayedAccounts = computed(() => {
+  if (!autoRefreshEnabled.value || refreshMode.value !== 'monitor') return accounts.value
+  return accounts.value.filter(account => (account.current_concurrency ?? 0) > 0)
+})
 const todayStatsByAccountId = ref<Record<string, WindowStats>>({})
 const todayStatsLoading = ref(false)
 const todayStatsError = ref<string | null>(null)
@@ -1180,15 +1184,17 @@ const setAutoRefreshEnabled = (enabled: boolean) => {
   if (enabled) {
     autoRefreshCountdown.value = refreshIntervalSeconds.value
     resumeAutoRefresh()
+    if (refreshMode.value === 'monitor') {
+      void refreshConcurrencyOnly()
+    }
   } else {
     pauseAutoRefresh()
     autoRefreshCountdown.value = 0
   }
 }
 
-// FORK-ANCHOR: monitor-usage-select (二开：下拉里统一选档。选中即开：
-// auto 档照旧整页增量刷新；monitor 档调轻量并发接口只更新容量徽章。
-// 选中后立即关下拉，否则开着的下拉会一直挡住刷新计时器)
+// FORK-ANCHOR: monitor-usage-select (二开：下拉只设置模式和档位，不自动启停。
+// auto 档照旧整页增量刷新；monitor 档调轻量并发接口只更新容量徽章)
 const selectRefreshMode = (mode: RefreshMode, seconds: number) => {
   showAutoRefreshDropdown.value = false
   refreshMode.value = mode
@@ -1199,10 +1205,11 @@ const selectRefreshMode = (mode: RefreshMode, seconds: number) => {
     monitorUsageSeconds.value = seconds as any
   }
   saveAutoRefreshToStorage()
-  if (!autoRefreshEnabled.value) {
-    setAutoRefreshEnabled(true)
-  } else {
+  if (autoRefreshEnabled.value) {
     autoRefreshCountdown.value = refreshIntervalSeconds.value
+    if (mode === 'monitor') {
+      void refreshConcurrencyOnly()
+    }
   }
 }
 
@@ -1218,25 +1225,12 @@ const monitorUsageIntervalLabel = (sec: number) => {
   return `${sec}s`
 }
 
-const refreshButtonLabel = computed(() => {
-  if (!autoRefreshEnabled.value) {
-    return refreshMode.value === 'monitor'
-      ? t('admin.accounts.monitorUsage')
-      : t('admin.accounts.autoRefresh')
-  }
-  return refreshMode.value === 'monitor'
-    ? t('admin.accounts.monitorUsageCountdown', { seconds: autoRefreshCountdown.value })
-    : t('admin.accounts.autoRefreshCountdown', { seconds: autoRefreshCountdown.value })
-})
+const refreshButtonLabel = computed(() => refreshMode.value === 'monitor'
+  ? t('admin.accounts.autoMonitor')
+  : t('admin.accounts.autoRefresh')
+)
 
-const refreshButtonTitle = computed(() => {
-  const label = refreshMode.value === 'monitor'
-    ? t('admin.accounts.monitorUsage')
-    : t('admin.accounts.autoRefresh')
-  return autoRefreshEnabled.value
-    ? refreshButtonLabel.value
-    : label
-})
+const refreshButtonTitle = computed(() => refreshButtonLabel.value)
 
 const toggleColumn = (key: string) => {
   const wasHidden = hiddenColumns.has(key)
@@ -1841,8 +1835,8 @@ const handleManualRefresh = () => refreshCurrentPage(true)
 // 不碰 ETag、不查 PostgreSQL、不刷新今日统计与额度)
 let monitorUsageRequestSeq = 0
 const refreshConcurrencyOnly = async () => {
-  const seq = ++monitorUsageRequestSeq
   if (monitorUsageFetching.value) return
+  const seq = ++monitorUsageRequestSeq
   const ids = accounts.value.map(account => account.id)
   if (ids.length === 0) return
   monitorUsageFetching.value = true
