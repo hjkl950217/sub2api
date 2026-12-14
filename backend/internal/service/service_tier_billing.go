@@ -63,11 +63,15 @@ func serviceTierCostRank(tier string) (rank int, known bool) {
 // ResolveOpenAIServiceTierBilling applies the response-tier contract for the
 // selected credential. Public OpenAI API responses declare the actual tier and
 // may lower billing. The private ChatGPT Codex endpoint does not: it commonly
-// reports default for effective Fast turns, so OAuth-like credentials retain
-// the final outbound tier while still exposing the observed value.
+// reports default for effective Fast/Ultrafast turns, so OAuth-like credentials
+// — and OpenAI API-key credentials explicitly configured for Codex relays via
+// accounts.extra.openai_ignore_default_service_tier_downgrade — retain the
+// final outbound tier while still exposing the observed value.
 func ResolveOpenAIServiceTierBilling(account *Account, requested, observed string) ServiceTierBillingResolution {
+	// FORK-ANCHOR: trust-upstream-billing-tier (二开：链式 sub2api 场景按账号凭据信任上游档位)
 	if account != nil && codexOAuthResponseTierIsNonAuthoritative(observed) &&
-		(account.IsOpenAIOAuthLike() || account.TrustsUpstreamBillingTier()) {
+		(account.IsOpenAIOAuthLike() || account.TrustsUpstreamBillingTier() ||
+			account.IgnoresOpenAIDefaultServiceTierDowngrade()) {
 		return ServiceTierBillingResolution{
 			Requested: normalizeBillingServiceTier(requested),
 			Observed:  normalizeBillingServiceTier(observed),

@@ -178,6 +178,14 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
 		// 上游此处整段返回，会丢掉上面追加的别名键；跳过重复的 modelKey，只拼 family 键。
 		return append(keys, antigravityModelRateLimitKeys(a, modelKey)[1:]...)
 	case PlatformOpenAI:
+		// Cooldowns written by Responses forwarding use the model sent upstream.
+		// Keep the mapped key for cooldowns already stored under that name.
+		if limits, _ := a.Extra[modelRateLimitsKey].(map[string]any); len(limits) > 0 {
+			upstreamModel := canonicalOpenAIAccountSchedulingModel(a, requestedModel)
+			if upstreamModel != "" && upstreamModel != modelKey {
+				keys = append(keys, upstreamModel)
+			}
+		}
 		if openAIImageGenerationRateLimitApplies(ctx, requestedModel, modelKey) && modelKey != openAIImageGenerationRateLimitKey {
 			keys = append(keys, openAIImageGenerationRateLimitKey)
 		}
@@ -196,6 +204,12 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
 // modelRateLimitAliasKeys 返回与本次请求指向同一上游模型、但可能被写入侧当作
 // 冷却 key 的其他模型名：请求原文，以及账号 model_mapping 里映射到同一目标的其他键。
 // 通配符 pattern 无法反查，跳过。
+//
+// openai 平台只补请求原文：该平台的上游模型名由 modelRateLimitKeysForRequest 里的
+// canonicalOpenAIAccountSchedulingModel 单独补（它认得直通模式与 openai/ 前缀），
+// 再按映射反查会把「上游实际发的是另一个模型」的请求一并封掉——例如映射表里
+// gpt-6.2-sol 映射到自身、gpt-6.2-astra 映射到 gpt-6.2-sol 时，astra 的冷却会连带
+// 封掉直通模式下真正发 gpt-6.2-sol 的请求。
 func (a *Account) modelRateLimitAliasKeys(requestedModel, modelKey string) []string {
 	if a == nil {
 		return nil
@@ -214,6 +228,9 @@ func (a *Account) modelRateLimitAliasKeys(requestedModel, modelKey string) []str
 		aliases = append(aliases, model)
 	}
 	add(requestedModel)
+	if a.Platform == PlatformOpenAI {
+		return aliases
+	}
 	rawMapping, _ := a.Credentials["model_mapping"].(map[string]any)
 	for pattern, target := range rawMapping {
 		mapped, _ := target.(string)
