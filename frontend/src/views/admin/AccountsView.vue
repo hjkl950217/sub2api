@@ -816,8 +816,8 @@ const AUTO_REFRESH_STORAGE_KEY = 'account-auto-refresh'
 const autoRefreshIntervals = [5, 10, 15, 30] as const
 // FORK-ANCHOR: monitor-usage-state (二开：监控使用模式状态。
 // 两种模式共用一个计时器：auto=整页增量刷新（5/10/15/30s），
-// monitor=轻量并发轮询（1/3s，只更新容量徽章的 current_concurrency，不打 PostgreSQL）)
-const monitorUsageIntervals = [1, 3] as const
+// monitor=轻量并发轮询（1/5/10/30s，只更新容量徽章的 current_concurrency，不打 PostgreSQL）)
+const monitorUsageIntervals = [1, 5, 10, 30] as const
 type RefreshMode = 'auto' | 'monitor'
 const refreshMode = ref<RefreshMode>('auto')
 const autoRefreshEnabled = ref(false)
@@ -1193,7 +1193,8 @@ const setAutoRefreshEnabled = (enabled: boolean) => {
   }
 }
 
-// FORK-ANCHOR: monitor-usage-select (二开：下拉只设置模式和档位，不自动启停。
+// FORK-ANCHOR: monitor-usage-select (二开：下拉只设置模式和档位，不自动启停；
+// 刷新已开启时改条件立即生效：重置计时并马上按新模式取一次数据。
 // auto 档照旧整页增量刷新；monitor 档调轻量并发接口只更新容量徽章)
 const selectRefreshMode = (mode: RefreshMode, seconds: number) => {
   showAutoRefreshDropdown.value = false
@@ -1209,6 +1210,8 @@ const selectRefreshMode = (mode: RefreshMode, seconds: number) => {
     autoRefreshCountdown.value = refreshIntervalSeconds.value
     if (mode === 'monitor') {
       void refreshConcurrencyOnly()
+    } else {
+      void refreshAccountsIncrementally()
     }
   }
 }
@@ -1221,12 +1224,14 @@ const toggleRefreshMainButton = () => {
 
 const monitorUsageIntervalLabel = (sec: number) => {
   if (sec === 1) return t('admin.accounts.monitorUsage1s')
-  if (sec === 3) return t('admin.accounts.monitorUsage3s')
+  if (sec === 5) return t('admin.accounts.monitorUsage5s')
+  if (sec === 10) return t('admin.accounts.monitorUsage10s')
+  if (sec === 30) return t('admin.accounts.monitorUsage30s')
   return `${sec}s`
 }
 
 const refreshButtonLabel = computed(() => refreshMode.value === 'monitor'
-  ? t('admin.accounts.autoMonitor')
+  ? t('admin.accounts.monitorUsage')
   : t('admin.accounts.autoRefresh')
 )
 
@@ -1938,14 +1943,19 @@ const { pause: pauseAutoRefresh, resume: resumeAutoRefresh } = useIntervalFn(
       return
     }
 
+    // FORK-ANCHOR: monitor-usage-tick (二开：监控档按档位精确计时（1/5/10/30 秒各一次轮询），
+    // 走到 0 才取数；auto 档保留上游的倒计时递减语义不变)
+    if (refreshMode.value === 'monitor') {
+      autoRefreshCountdown.value -= 1
+      if (autoRefreshCountdown.value > 0) return
+      autoRefreshCountdown.value = refreshIntervalSeconds.value
+      void refreshConcurrencyOnly()
+      return
+    }
+
     if (autoRefreshCountdown.value <= 0) {
       autoRefreshCountdown.value = refreshIntervalSeconds.value
-      // FORK-ANCHOR: monitor-usage-tick (二开：监控档走轻量并发刷新，auto 档照旧整页增量刷新)
-      if (refreshMode.value === 'monitor') {
-        void refreshConcurrencyOnly()
-      } else {
-        await refreshAccountsIncrementally()
-      }
+      await refreshAccountsIncrementally()
       return
     }
 

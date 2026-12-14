@@ -4,6 +4,8 @@ import { defineComponent } from 'vue'
 
 import AccountsView from '../AccountsView.vue'
 import type { Account } from '@/types'
+import zhAccountMessages from '@/i18n/locales/zh/admin/accounts'
+import enAccountMessages from '@/i18n/locales/en/admin/accounts'
 
 const {
   getBatchUsage,
@@ -206,7 +208,7 @@ describe('admin AccountsView monitor usage', () => {
     await flushPromises()
 
     const mainButton = wrapper.findAll('button').find(button => button.classes().some(cls => cls.includes('rounded-r-none')))
-    expect(mainButton?.text()).toContain('admin.accounts.autoMonitor')
+    expect(mainButton?.text()).toContain('admin.accounts.monitorUsage')
     expect(mainButton?.text()).not.toContain('admin.accounts.monitorUsageCountdown')
     wrapper.unmount()
 
@@ -231,14 +233,14 @@ describe('admin AccountsView monitor usage', () => {
     expect(wrapper.find('[data-account-name="idle row"]').exists()).toBe(true)
 
     const mainButton = wrapper.findAll('button').find(button => button.classes().some(cls => cls.includes('rounded-r-none')))
-    expect(mainButton?.text()).toContain('admin.accounts.autoMonitor')
+    expect(mainButton?.text()).toContain('admin.accounts.monitorUsage')
     await mainButton!.trigger('click')
     await flushPromises()
 
     expect(getConcurrencyBatch).toHaveBeenCalledWith([42, 43])
     expect(wrapper.find('[data-account-name="monitored row"]').exists()).toBe(true)
     expect(wrapper.find('[data-account-name="idle row"]').exists()).toBe(false)
-    expect(mainButton?.text()).toContain('admin.accounts.autoMonitor')
+    expect(mainButton?.text()).toContain('admin.accounts.monitorUsage')
     expect(mainButton?.text()).not.toContain('admin.accounts.monitorUsageCountdown')
 
     wrapper.unmount()
@@ -273,7 +275,7 @@ describe('admin AccountsView monitor usage', () => {
     await flushPromises()
 
     const mainButton = wrapper.findAll('button').find(button => button.classes().some(cls => cls.includes('rounded-r-none')))
-    expect(mainButton?.text()).toContain('admin.accounts.autoMonitor')
+    expect(mainButton?.text()).toContain('admin.accounts.monitorUsage')
     expect(mainButton?.text()).not.toContain('admin.accounts.monitorUsageCountdown')
     wrapper.unmount()
 
@@ -297,14 +299,14 @@ describe('admin AccountsView monitor usage', () => {
     expect(wrapper.find('[data-account-name="idle row"]').exists()).toBe(true)
 
     const mainButton = wrapper.findAll('button').find(button => button.classes().some(cls => cls.includes('rounded-r-none')))
-    expect(mainButton?.text()).toContain('admin.accounts.autoMonitor')
+    expect(mainButton?.text()).toContain('admin.accounts.monitorUsage')
     await mainButton!.trigger('click')
     await flushPromises()
 
     expect(getConcurrencyBatch).toHaveBeenCalledWith([42, 43])
     expect(wrapper.find('[data-account-name="monitored row"]').exists()).toBe(true)
     expect(wrapper.find('[data-account-name="idle row"]').exists()).toBe(false)
-    expect(mainButton?.text()).toContain('admin.accounts.autoMonitor')
+    expect(mainButton?.text()).toContain('admin.accounts.monitorUsage')
     expect(mainButton?.text()).not.toContain('admin.accounts.monitorUsageCountdown')
     wrapper.unmount()
   })
@@ -367,7 +369,7 @@ describe('admin AccountsView monitor usage', () => {
     await flushPromises()
 
     await openDropdown(wrapper)
-    const monitorButton = wrapper.findAll('button').find(button => button.text().includes('admin.accounts.monitorUsage3s'))
+    const monitorButton = wrapper.findAll('button').find(button => button.text().includes('admin.accounts.monitorUsage5s'))
     await monitorButton!.trigger('click')
     await flushPromises()
 
@@ -386,6 +388,103 @@ describe('admin AccountsView monitor usage', () => {
     await flushPromises()
     saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')
     expect(saved.enabled).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('polls once per second on the 1s monitor tier', async () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ enabled: true, mode: 'monitor', monitor_seconds: 1 }))
+    const wrapper = mountView()
+    await flushPromises()
+    getConcurrencyBatch.mockClear()
+
+    await vi.advanceTimersByTimeAsync(3000)
+    await flushPromises()
+
+    expect(getConcurrencyBatch).toHaveBeenCalledTimes(3)
+
+    wrapper.unmount()
+  })
+
+  it('labels auto intervals with a mode prefix and offers 1/5/10/30 second monitoring', () => {
+    const zh = zhAccountMessages.accounts
+    expect([zh.refreshInterval5s, zh.refreshInterval10s, zh.refreshInterval15s, zh.refreshInterval30s])
+      .toEqual(['自动刷新 - 5秒', '自动刷新 - 10秒', '自动刷新 - 15秒', '自动刷新 - 30秒'])
+    expect([zh.monitorUsage1s, zh.monitorUsage5s, zh.monitorUsage10s, zh.monitorUsage30s])
+      .toEqual(['监控使用 - 1秒', '监控使用 - 5秒', '监控使用 - 10秒', '监控使用 - 30秒'])
+
+    const en = enAccountMessages.accounts
+    expect([en.refreshInterval5s, en.refreshInterval10s, en.refreshInterval15s, en.refreshInterval30s])
+      .toEqual(['Auto refresh - 5s', 'Auto refresh - 10s', 'Auto refresh - 15s', 'Auto refresh - 30s'])
+    expect([en.monitorUsage1s, en.monitorUsage5s, en.monitorUsage10s, en.monitorUsage30s])
+      .toEqual(['Monitor usage - 1s', 'Monitor usage - 5s', 'Monitor usage - 10s', 'Monitor usage - 30s'])
+  })
+
+  it('switching the monitor interval while active applies the new tier at once', async () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ enabled: true, mode: 'monitor', monitor_seconds: 1 }))
+    const wrapper = mountView()
+    await flushPromises()
+    getConcurrencyBatch.mockClear()
+
+    await openDropdown(wrapper)
+    const fiveSecondButton = wrapper.findAll('button').find(button => button.text().includes('admin.accounts.monitorUsage5s'))
+    expect(fiveSecondButton).toBeTruthy()
+    await fiveSecondButton!.trigger('click')
+    await flushPromises()
+
+    expect(getConcurrencyBatch).toHaveBeenCalledTimes(1)
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')
+    expect(saved.enabled).toBe(true)
+    expect(saved.mode).toBe('monitor')
+    expect(saved.monitor_seconds).toBe(5)
+
+    getConcurrencyBatch.mockClear()
+    await vi.advanceTimersByTimeAsync(2000)
+    await flushPromises()
+    expect(getConcurrencyBatch).not.toHaveBeenCalled()
+
+    wrapper.unmount()
+  })
+
+  it('switching from monitor to auto while active refreshes the list at once', async () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ enabled: true, mode: 'monitor', monitor_seconds: 1 }))
+    const wrapper = mountView()
+    await flushPromises()
+    listWithEtag.mockClear()
+
+    await openDropdown(wrapper)
+    const autoButton = wrapper.findAll('button').find(button => button.text().includes('admin.accounts.refreshInterval5s'))
+    await autoButton!.trigger('click')
+    await flushPromises()
+
+    expect(listWithEtag).toHaveBeenCalled()
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')
+    expect(saved.enabled).toBe(true)
+    expect(saved.mode).toBe('auto')
+    expect(saved.interval_seconds).toBe(5)
+
+    wrapper.unmount()
+  })
+
+  it('switching from auto to monitor while active filters idle accounts at once', async () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ enabled: true, mode: 'auto', interval_seconds: 5 }))
+    listAccounts.mockResolvedValue({ items: [listRow, idleListRow], total: 2, page: 1, page_size: 20, pages: 1 })
+    getConcurrencyBatch.mockResolvedValue({ '42': 2 })
+
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.find('[data-account-name="idle row"]').exists()).toBe(true)
+
+    await openDropdown(wrapper)
+    const monitorButton = wrapper.findAll('button').find(button => button.text().includes('admin.accounts.monitorUsage1s'))
+    await monitorButton!.trigger('click')
+    await flushPromises()
+
+    expect(getConcurrencyBatch).toHaveBeenCalledWith([42, 43])
+    expect(wrapper.find('[data-account-name="idle row"]').exists()).toBe(false)
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')
+    expect(saved.enabled).toBe(true)
+    expect(saved.mode).toBe('monitor')
 
     wrapper.unmount()
   })
