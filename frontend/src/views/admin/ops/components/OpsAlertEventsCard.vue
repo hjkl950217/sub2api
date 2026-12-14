@@ -9,6 +9,7 @@ import Icon from '@/components/icons/Icon.vue'
 import { opsAPI, type AlertEventsQuery } from '@/api/admin/ops'
 import type { AlertEvent } from '../types'
 import { formatDateTime } from '../utils/opsFormatters'
+import { platformLabel } from '@/utils/platformColors'
 
 const { t } = useI18n()
 const appStore = useAppStore()
@@ -501,7 +502,8 @@ const empty = computed(() => events.value.length === 0 && !loading.value)
                 </div>
               </td>
               <td class="whitespace-nowrap px-4 py-3 text-xs text-gray-600 dark:text-gray-300">
-                {{ getDimensionString(row, 'platform') || '-' }}
+                <!-- FORK-ANCHOR: ops-alert-events-platform-column-display-name (二开：平台列走 platformLabel；649 行 platform=<id> 是与后端对应的关联串，保留原值) -->
+                {{ getDimensionString(row, 'platform') ? platformLabel(getDimensionString(row, 'platform')) : '-' }}
               </td>
               <td class="whitespace-nowrap px-4 py-3 text-xs text-gray-600 dark:text-gray-300">
                 <span class="font-mono">#{{ row.rule_id }}</span>

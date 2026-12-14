@@ -119,7 +119,8 @@ const platformRows = computed((): SummaryRow[] => {
 
     return {
       key: platform,
-      name: platform.toUpperCase(),
+      // FORK-ANCHOR: ops-concurrency-platform-row-display-name (二开：平台维度行名走 platformLabel，不再露 AG_HUB 这类原始 id)
+      name: platformLabel(platform).toUpperCase(),
       total_accounts: totalAccounts,
       available_accounts: availableAccounts,
       rate_limited_accounts: safeNumber(avail.rate_limit_count),

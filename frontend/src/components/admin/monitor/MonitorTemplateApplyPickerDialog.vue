@@ -55,7 +55,8 @@
             @click.stop="toggle(m.id)"
           />
           <span class="font-medium text-gray-900 dark:text-white">{{ m.name }}</span>
-          <span class="text-xs text-gray-400">{{ m.provider }}</span>
+          <!-- FORK-ANCHOR: monitor-template-picker-provider-display-name (二开：平台走 providerLabel 显示名) -->
+          <span class="text-xs text-gray-400">{{ providerLabel(m.provider) }}</span>
           <span v-if="m.provider === 'openai'" class="text-xs text-gray-400">{{ m.api_mode }}</span>
           <span
             v-if="!m.enabled"
@@ -91,6 +92,7 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { extractApiErrorMessage } from '@/utils/apiError'
+import { useChannelMonitorFormat } from '@/composables/useChannelMonitorFormat'
 import { adminAPI } from '@/api/admin'
 import type { AssociatedMonitorBrief } from '@/api/admin/channelMonitorTemplate'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -108,6 +110,7 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const appStore = useAppStore()
+const { providerLabel } = useChannelMonitorFormat()
 
 const loading = ref(false)
 const submitting = ref(false)

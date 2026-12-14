@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 )
 
 const (
@@ -413,6 +415,8 @@ func (s *BalanceNotifyService) sendBalanceLowEmails(parent context.Context, reci
 
 // sendQuotaAlertEmails sends quota alert notification to admin emails.
 func (s *BalanceNotifyService) sendQuotaAlertEmails(parent context.Context, adminEmails []string, accountID int64, accountName, platform string, dim quotaDim, used float64, siteName string) {
+	// FORK-ANCHOR: quota-alert-email-platform-display-name (二开：邮件里的平台走显示名，未登记平台回落原始 id)
+	platform = platformDisplayNameForEmail(platform)
 	dimLabel := quotaDimLabels[dim.name]
 	if dimLabel == "" {
 		dimLabel = dim.name
@@ -477,6 +481,15 @@ func (s *BalanceNotifyService) sendQuotaAlertEmails(parent context.Context, admi
 // sanitizeEmailHeader removes CR/LF characters to prevent SMTP header injection.
 func sanitizeEmailHeader(s string) string {
 	return strings.NewReplacer("\r", "", "\n", "").Replace(s)
+}
+
+// platformDisplayNameForEmail returns the registered display name for a platform id;
+// unregistered ids fall back to the id itself. FORK-ANCHOR: quota-alert-email-platform-display-name
+func platformDisplayNameForEmail(id string) string {
+	if spec, ok := domain.LookupPlatform(strings.TrimSpace(id)); ok {
+		return spec.DisplayName
+	}
+	return id
 }
 
 // balanceLowEmailTemplate is the HTML template for balance low notifications.

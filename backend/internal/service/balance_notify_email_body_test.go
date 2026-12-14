@@ -145,3 +145,13 @@ func TestBuildQuotaAlertEmailBody_NoCSSFormatError(t *testing.T) {
 		strings.Contains(body, "0%") && strings.Contains(body, "100%"),
 		"CSS gradient percentages not rendered; got: %s", body)
 }
+
+// FORK-ANCHOR: quota-alert-email-platform-display-name-test (二开：邮件平台显示名转换的单测)
+func TestPlatformDisplayNameForEmail(t *testing.T) {
+	require.Equal(t, "Anthropic", platformDisplayNameForEmail("anthropic"))
+	require.Equal(t, "OpenAI", platformDisplayNameForEmail(" openai "))
+	require.Equal(t, "聚合中转", platformDisplayNameForEmail("ag_hub"))
+	// 未登记 id 原样返回，空串也原样返回
+	require.Equal(t, "some_unknown_platform", platformDisplayNameForEmail("some_unknown_platform"))
+	require.Equal(t, "", platformDisplayNameForEmail(""))
+}

@@ -71,6 +71,7 @@ func TestBuildDetailedAccountSchedulingThresholdReason_IncludesReadableFields(t 
 	require.Equal(t, float64(92.5), payload["used_percent"])
 	require.Equal(t, float64(until.Unix()), payload["until_unix"])
 	require.Equal(t, float64(now.Unix()), payload["triggered_at_unix"])
-	require.Contains(t, payload["error_message"], "openai scheduling threshold reached")
+	// FORK-ANCHOR: scheduling-threshold-reason-platform-display-name-test (二开：文案用显示名，payload.platform 仍是原始 id)
+	require.Contains(t, payload["error_message"], "OpenAI scheduling threshold reached")
 	require.Contains(t, payload["error_message"], "92.5% used >= 90%")
 }

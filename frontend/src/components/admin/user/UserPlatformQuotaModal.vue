@@ -256,7 +256,8 @@ async function onSave() {
     for (const win of ['daily', 'weekly', 'monthly'] as const) {
       const v = row[`${win}_limit_usd` as const]
       if (typeof v === 'number' && (!Number.isFinite(v) || v < 0)) {
-        invalid.push(`${row.platform}.${win}`)
+        // FORK-ANCHOR: user-platform-quota-invalid-field-display-name (二开：报错里的平台段走显示名)
+        invalid.push(`${platformLabel(row.platform)}.${win}`)
       }
     }
   }
@@ -296,7 +297,8 @@ async function onReset(platform: PlatformQuotaPlatform, quotaWindow: PlatformQuo
   if (!props.user) return
   const windowLabel = t(`admin.users.platformQuota.window${quotaWindow.charAt(0).toUpperCase() + quotaWindow.slice(1)}`)
   const confirmed = window.confirm(
-    t('admin.users.platformQuota.reset.confirm', { platform, window: windowLabel })
+    // FORK-ANCHOR: user-platform-quota-reset-confirm-display-name (二开：确认文案里的平台走显示名)
+    t('admin.users.platformQuota.reset.confirm', { platform: platformLabel(platform), window: windowLabel })
   )
   if (!confirmed) return
   const key = `${platform}.${quotaWindow}`
@@ -305,7 +307,8 @@ async function onReset(platform: PlatformQuotaPlatform, quotaWindow: PlatformQuo
     const data = await adminAPI.users.resetPlatformQuotaWindow(props.user.id, platform, quotaWindow)
     quotas.value = normalize(data.platform_quotas || [])
     savedConfigured.value = configuredPlatforms(data.platform_quotas || [])
-    appStore.showSuccess(t('admin.users.platformQuota.reset.success', { platform, window: windowLabel }))
+    // FORK-ANCHOR: user-platform-quota-reset-success-display-name (二开：成功提示里的平台走显示名)
+    appStore.showSuccess(t('admin.users.platformQuota.reset.success', { platform: platformLabel(platform), window: windowLabel }))
   } catch (e: any) {
     appStore.showError(e?.response?.data?.message || t('admin.users.platformQuota.reset.failed'))
   } finally {

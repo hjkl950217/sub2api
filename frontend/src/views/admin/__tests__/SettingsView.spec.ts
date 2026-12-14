@@ -2027,12 +2027,13 @@ describe("admin SettingsView platform quota matrix", () => {
     expect(getSettings).toHaveBeenCalled();
 
     const html = wrapper.html();
-    // 表格行的平台字段：font-mono 渲染纯英文 platform key
-    expect(html).toContain("anthropic");
-    expect(html).toContain("openai");
-    expect(html).toContain("gemini");
-    expect(html).toContain("antigravity");
-    expect(html).toContain("typesafe");
+    // FORK-ANCHOR: platform-quota-table-display-name-spec (二开：表格行显示 display_name，不再露原始 id)
+    // 表格行的平台字段：渲染平台清单的 display_name
+    expect(html).toContain("Anthropic");
+    expect(html).toContain("OpenAI");
+    expect(html).toContain("Gemini");
+    expect(html).toContain("Antigravity");
+    expect(html).toContain("TypeSafe / Jev");
   });
 
   it("保存时 updateSettings payload 应包含嵌套 default_platform_quotas 对象（含全平台）", async () => {
@@ -2145,10 +2146,11 @@ describe("admin SettingsView platform quota matrix", () => {
     await openUsersTab(wrapper);
 
     // 找到 anthropic daily 输入框并清空（模拟用户删除值）
+    // FORK-ANCHOR: platform-quota-table-display-name-spec (二开：行内是 display_name，按显示名定位)
     const inputs = wrapper.findAll('input[type="number"]');
     const anthropicDailyInput = inputs.find((i) => {
       const parent = i.element.closest("tr");
-      return parent?.textContent?.includes("anthropic");
+      return parent?.textContent?.includes("Anthropic");
     });
 
     if (anthropicDailyInput) {

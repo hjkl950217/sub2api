@@ -151,7 +151,8 @@ function ruleSummary(rule: AccessRule): string {
   const selectedGroups = rule.all_groups ? t('adminAccessKeys.allGroupsSummary') : rule.group_ids.map(id => groups.value.find(group => group.id === id)?.name || t('adminAccessKeys.groupFallback', { id })).join(t('adminAccessKeys.listSeparator')) || t('adminAccessKeys.noGroups')
   const groupLabel = selectedGroups + (rule.include_ungrouped ? t('adminAccessKeys.ungroupedSummary') : '')
   const types = rule.account_types.join(t('adminAccessKeys.listSeparator')) || t('adminAccessKeys.noAccountTypes')
-  const platforms = rule.platforms.join(t('adminAccessKeys.listSeparator')) || t('adminAccessKeys.anyPlatform')
+  // FORK-ANCHOR: admin-access-key-rule-summary-platform-display-name (二开：摘要里的平台走显示名，与编辑态选项一致)
+  const platforms = rule.platforms.map(v => t('admin.accounts.platforms.' + v, CONCRETE_PLATFORM_OPTIONS.find(o => o.value === v)?.label ?? v)).join(t('adminAccessKeys.listSeparator')) || t('adminAccessKeys.anyPlatform')
   return t('adminAccessKeys.ruleSummary', { groups: groupLabel, types, platforms, count: rule.permissions.length })
 }
 function emptyRule(): AccessRule { return { permissions: [], group_ids: [], all_groups: false, include_ungrouped: false, account_types: [], platforms: [] } }

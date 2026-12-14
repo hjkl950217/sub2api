@@ -579,7 +579,8 @@ const hasDimensionFilter = computed(
 const platformOptions = computed(() =>
   (dimensions.value.platforms || []).map((item) => ({
     value: item.value,
-    label: item.label,
+    // FORK-ANCHOR: channel-status-v2-platform-filter-display-name (二开：后端平台维度的 label 就是原始 id，这里换显示名)
+    label: platformLabel(item.value),
   }))
 )
 const selectedPlatforms = computed(() => new Set(filter.value.platforms))

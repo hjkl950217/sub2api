@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 )
 
 const AccountSchedulingThresholdReasonSource = "account_scheduling_threshold"
@@ -122,6 +124,10 @@ func buildAccountSchedulingThresholdErrorMessage(input AccountSchedulingThreshol
 	platform := strings.TrimSpace(input.Platform)
 	if platform == "" {
 		platform = "account"
+	}
+	// FORK-ANCHOR: scheduling-threshold-reason-platform-display-name (二开：停调原因文案里的平台走显示名，payload 的 platform 字段仍是原始 id)
+	if spec, ok := domain.LookupPlatform(platform); ok {
+		platform = spec.DisplayName
 	}
 
 	target := strings.TrimSpace(input.Window)

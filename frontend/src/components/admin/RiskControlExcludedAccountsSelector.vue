@@ -70,7 +70,8 @@
                   v-if="item.platform"
                   class="shrink-0 rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-600 dark:bg-dark-800 dark:text-gray-300"
                 >
-                  {{ item.platform }}
+                  <!-- FORK-ANCHOR: excluded-accounts-search-platform-display-name (二开：搜索结果的平台徽章显示显示名) -->
+                  {{ platformLabel(item.platform) }}
                 </span>
                 <span
                   v-if="item.type"
@@ -138,7 +139,8 @@
             v-if="account.platform"
             class="shrink-0 rounded bg-white px-1.5 py-0.5 text-[11px] text-gray-500 dark:bg-dark-700 dark:text-gray-300"
           >
-            {{ account.platform }}
+            <!-- FORK-ANCHOR: excluded-accounts-chip-platform-display-name (二开：已选账号 chip 的平台徽章显示显示名) -->
+            {{ platformLabel(account.platform) }}
           </span>
           <span
             v-if="account.type"
@@ -169,6 +171,7 @@ import type { ContentModerationExcludedAccount } from '@/api/admin/riskControl'
 import Icon from '@/components/icons/Icon.vue'
 import { useAppStore } from '@/stores/app'
 import { extractApiErrorMessage } from '@/utils/apiError'
+import { platformLabel } from '@/utils/platformColors'
 
 const props = defineProps<{
   modelValue: ContentModerationExcludedAccount[]

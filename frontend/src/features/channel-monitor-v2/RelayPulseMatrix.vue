@@ -177,6 +177,7 @@ import type {
 } from '@/api/channelMonitorV2'
 import EmptyState from '@/components/common/EmptyState.vue'
 import Icon from '@/components/icons/Icon.vue'
+import { platformLabel } from '@/utils/platformColors'
 import {
   formatLatencyPrivacy,
   formatMonitorMs,
@@ -348,7 +349,8 @@ function cellClass(health: MonitorHealth, requestCount: number): string {
 }
 
 function rowLabel(row: MonitorMatrixRow): string {
-  const parts = [row.platform]
+  // FORK-ANCHOR: relay-pulse-matrix-row-label-display-name (二开：行标签平台段走 platformLabel；rowKey 仍用原始 id)
+  const parts = [platformLabel(row.platform)]
   if (row.group_name || row.group_id) parts.push(row.group_name || `#${row.group_id}`)
   if (row.model) parts.push(row.model === '__other__' ? t('channelMonitorV2.otherModels') : row.model)
   return parts.join(' / ')

@@ -342,7 +342,8 @@
                     <td class="whitespace-nowrap px-5 py-4 text-sm text-gray-700 dark:text-gray-300">{{ row.api_key_name || '-' }}</td>
                     <td class="whitespace-nowrap px-5 py-4 text-sm text-gray-700 dark:text-gray-300">
                       <div>{{ row.endpoint || '-' }}</div>
-                      <div class="text-xs text-gray-400">{{ row.provider || '-' }} / {{ row.model || '-' }}</div>
+                      <!-- FORK-ANCHOR: risk-control-log-provider-display-name (二开：平台走 platformLabel 显示名) -->
+                      <div class="text-xs text-gray-400">{{ row.provider ? platformLabel(row.provider) : '-' }} / {{ row.model || '-' }}</div>
                     </td>
                     <td class="whitespace-nowrap px-5 py-4">
                       <span class="inline-flex rounded-md px-2 py-1 text-xs font-medium" :class="resultBadgeClass(row)">
@@ -1159,7 +1160,8 @@
               <div>
                 <p class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('admin.riskControl.inputDetailContent') }}</p>
                 <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                  {{ inputDetailRow.endpoint || '-' }} · {{ inputDetailRow.provider || '-' }} / {{ inputDetailRow.model || '-' }}
+                  <!-- FORK-ANCHOR: risk-control-input-detail-provider-display-name (二开：平台走 platformLabel 显示名) -->
+                  {{ inputDetailRow.endpoint || '-' }} · {{ inputDetailRow.provider ? platformLabel(inputDetailRow.provider) : '-' }} / {{ inputDetailRow.model || '-' }}
                 </p>
               </div>
               <span v-if="inputDetailRow.group_name" class="inline-flex rounded-md bg-sky-50 px-2.5 py-1 text-xs font-medium text-sky-700 dark:bg-sky-900/20 dark:text-sky-300">

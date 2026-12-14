@@ -105,12 +105,18 @@ describe('RiskControlExcludedAccountsSelector', () => {
 
     const option12 = wrapper.get('[data-test="excluded-account-option-12"]')
     expect(option12.text()).toContain('Claude-OAuth-Pro')
+    // FORK-ANCHOR: excluded-accounts-search-platform-display-name-spec (二开：平台徽章显示 display_name 的单测)
+    expect(option12.text()).toContain('Anthropic')
+    expect(option12.text()).not.toContain('anthropic')
     expect(option12.text()).toContain('OAuth')
     await option12.trigger('click')
     await flushPromises()
 
     expect(currentModel).toEqual([candidates[0]])
-    expect(wrapper.get('[data-test="excluded-account-chip-12"]').text()).toContain('Claude-OAuth-Pro')
+    const chip12 = wrapper.get('[data-test="excluded-account-chip-12"]')
+    expect(chip12.text()).toContain('Claude-OAuth-Pro')
+    expect(chip12.text()).toContain('Anthropic')
+    expect(chip12.text()).not.toContain('anthropic')
 
     const option35 = wrapper.get('[data-test="excluded-account-option-35"]')
     expect(option35.text()).toContain('API Key')
