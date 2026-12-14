@@ -65,7 +65,9 @@ jobs:
           cache-dependency-path: backend/go.sum
       - name: Verify Go version
         run: |
-          go version | grep -q 'go1.27.4'
+          # 这个 job 是二开从上游 test job 拆出来的，上游没有对应行；
+          # 上游抬 backend/go.mod 的 go 指令时这里不会跟着变，合并后要手动对齐。
+          go version | grep -q 'go1.27.5'
       # FORK-ANCHOR: ci-integration-exclude-service（service 包没有 integration 文件，原命令会把它的 454 个无 tag 单测重跑一遍，约 200s）
       - name: Integration tests
         working-directory: backend
