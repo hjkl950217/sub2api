@@ -12,7 +12,7 @@ ARG NODE_IMAGE=node:22-alpine
 # 版本钉死（长空 2026-10-15 定）：上游升版时手动改，保证同一提交产出同一镜像。
 # 必须放在第一个 FROM 之前（全局 ARG）；写在 FROM 之后会变成前一阶段的局部 ARG，
 # lm-detector 阶段的 ARG 取不到值，npm 会把 "lmfpd@" 解析成 latest。
-ARG FINGERPRINT_CLI_VERSION=0.0.1794963170343
+ARG FINGERPRINT_CLI_VERSION=0.0.1797262339407
 
 FROM ${POSTGRES_IMAGE} AS pg-client
 
