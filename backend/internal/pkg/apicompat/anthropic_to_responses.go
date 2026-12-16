@@ -28,6 +28,10 @@ func AnthropicToResponsesWithMinOutputTokens(req *AnthropicRequest, minOutputTok
 type AnthropicToResponsesOptions struct {
 	MinOutputTokens                int
 	DeferReasoningEffortValidation bool
+	// FORK-ANCHOR: anthropic-stop-sequences-responses-mapping
+	// MapStopSequencesToStop 为 true 时把 stop_sequences 映射到 Responses 的 stop
+	// 字段。Responses 协议本身没有 stop，只有支持该字段的上游才应打开。
+	MapStopSequencesToStop bool
 }
 
 func AnthropicToResponsesWithOptions(req *AnthropicRequest, options AnthropicToResponsesOptions) (*ResponsesRequest, error) {
@@ -65,6 +69,25 @@ func AnthropicToResponsesWithOptions(req *AnthropicRequest, options AnthropicToR
 	storeFalse := false
 	out.Store = &storeFalse
 	out.Text = &ResponsesText{Verbosity: "medium"}
+
+	// FORK-ANCHOR: anthropic-stop-sequences-responses-mapping
+	// 开关由调用方按账号上游支持度决定，默认关闭；空串不写，过滤后为空也不写。
+	if options.MapStopSequencesToStop && len(req.StopSeqs) > 0 {
+		stops := make([]string, 0, len(req.StopSeqs))
+		for _, seq := range req.StopSeqs {
+			if seq == "" {
+				continue
+			}
+			stops = append(stops, seq)
+		}
+		if len(stops) > 0 {
+			stopJSON, err := json.Marshal(stops)
+			if err != nil {
+				return nil, fmt.Errorf("marshal stop_sequences: %w", err)
+			}
+			out.Stop = stopJSON
+		}
+	}
 
 	if req.MaxTokens > 0 {
 		v := req.MaxTokens

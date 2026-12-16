@@ -21,6 +21,17 @@ import (
 	"go.uber.org/zap"
 )
 
+// FORK-ANCHOR: anthropic-stop-sequences-responses-mapping
+// shouldMapAnthropicStopSequencesToResponses 判断该账号能否把 Anthropic stop_sequences
+// 映射成 Responses 的 stop 字段：Codex/ChatGPT internal 上游的剥离清单不含 stop，
+// 发出去会原样透传并 400；grok 平台会剥掉或拒绝 stop。其余（含国产 openai 协议上游）打开。
+func shouldMapAnthropicStopSequencesToResponses(account *Account) bool {
+	if account == nil {
+		return false
+	}
+	return !account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok
+}
+
 // ForwardAsAnthropic accepts an Anthropic Messages request body, converts it
 // to OpenAI Responses API format, forwards to the OpenAI upstream, and converts
 // the response back to Anthropic Messages format. This enables Claude Code
@@ -163,6 +174,8 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	responsesReq, err := apicompat.AnthropicToResponsesWithOptions(&anthropicReq, apicompat.AnthropicToResponsesOptions{
 		MinOutputTokens:                configuredMinOutputTokens(s.cfg),
 		DeferReasoningEffortValidation: true,
+		// FORK-ANCHOR: anthropic-stop-sequences-responses-mapping
+		MapStopSequencesToStop: shouldMapAnthropicStopSequencesToResponses(account),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("convert anthropic to responses: %w", err)
