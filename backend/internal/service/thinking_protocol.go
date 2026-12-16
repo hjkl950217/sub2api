@@ -1,6 +1,10 @@
 package service
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+)
 
 // ThinkingProtocol 描述上游对 thinking block 的处理契约。
 // 不同上游对历史 thinking block 的语义要求是相反的：
@@ -25,6 +29,24 @@ const (
 	// 所有历史 thinking block 必须原样回传，预过滤会破坏契约。
 	ThinkingProtocolPassbackRequired
 )
+
+// FORK-ANCHOR: thinking-protocol-prefix-normalization (二开：thinking 协议判定入口与 normalizeEffortModelID 同源剥离 provider/区域前缀)
+// normalizeThinkingProtocolModelID 做与 claude.normalizeEffortModelID 同源的前缀归一：
+// 小写、去首尾空白，剥掉 `models/`、任意 `/` 之前的部分（再剥一次 `models/`）及区域前缀，
+// 使 `anthropic/claude-opus-5.5`、`models/deepseek-v4` 这类带前缀的映射模型与裸 ID 判定一致。
+// 只做前缀剥离，不剥 `-thinking` 后缀：Qwen 规则依赖该后缀判定 passback-required。
+func normalizeThinkingProtocolModelID(modelID string) string {
+	id := strings.ToLower(strings.TrimSpace(modelID))
+	id = strings.TrimPrefix(id, "models/")
+	if slash := strings.IndexByte(id, '/'); slash >= 0 {
+		id = strings.TrimPrefix(strings.TrimSpace(id[slash+1:]), "models/")
+	}
+	for _, prefix := range []string{"us.", "eu.", "apac.", "jp.", "au.", "us-gov.", "global."} {
+		id = strings.TrimPrefix(id, prefix)
+	}
+	id = strings.TrimPrefix(id, "anthropic.")
+	return id
+}
 
 // ResolveThinkingProtocol 根据「作为 thinking block 处理参考的模型 ID」推断 thinking 协议族。
 //
@@ -54,7 +76,8 @@ func ResolveThinkingProtocol(modelID string) ThinkingProtocol {
 	if modelID == "" {
 		return ThinkingProtocolUnknown
 	}
-	id := strings.ToLower(modelID)
+	// FORK-ANCHOR: thinking-protocol-prefix-normalization-entry (二开：ResolveThinkingProtocol 先剥离 provider/区域前缀再匹配)
+	id := normalizeThinkingProtocolModelID(modelID)
 
 	// Passback-required 优先匹配（特定厂商前缀），避免误判 claude-* 时也命中。
 	// kimi-k3* 已由 kimi- 前缀覆盖；Kimi Code endpoint 的 bare model ID（k3 / k3-256k）
@@ -114,4 +137,15 @@ func ShouldRectifyThinkingSignatureError(modelID string) bool {
 // 一律返回原 body 不变形——避免在不熟悉的上游上做出可能破坏契约的猜测。
 func ShouldApplyRetryFilters(modelID string) bool {
 	return ResolveThinkingProtocol(modelID) == ThinkingProtocolAnthropicStrict
+}
+
+// isValidThinkingSignature 判断 thinking 块的 signature 能否通过校验签名的
+// 上游。空签名、dummy 占位签名和网关注入的合成签名（syntheticThinkingSignature）
+// 都不是上游签发的真签名，回放到 anthropic-strict 上游会被拒，必须视同无效。
+//
+// FORK-ANCHOR: synthetic-thinking-signature-request-strip (二开：合成 thinking 签名在请求侧视同无效)
+func isValidThinkingSignature(signature string) bool {
+	return signature != "" &&
+		signature != antigravity.DummyThoughtSignature &&
+		signature != syntheticThinkingSignature
 }

@@ -265,6 +265,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 	if c.GetBool(deepseekNoopFinalizerContextKey) {
 		finalizeDeepSeekNoopResponse(ccResp)
 	}
+	// FORK-ANCHOR: cc-anthropic-bridge-thinking-signature-backfill-service-nonstream（二开：空签名 thinking 块在 apicompat 桥内补合成签名，本层透传）
 	anthropicResp := apicompat.ChatCompletionsResponseToAnthropic(ccResp, compositeClientModel(c.Request.Context(), originalModel))
 	// FORK-ANCHOR: messages-cc-empty-completion-nonstream（二开：非流式分支，上游 200 但正文为空
 	// 同样按上游异常处理并换号；判据见 chatAnthropicResponseHasContent 上方注释）
@@ -328,6 +329,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 		}
 		emptyBodyDetector.ObserveChatChunk(*chunk)
 		// CC chunk → Anthropic events (direct, single state machine)
+		// FORK-ANCHOR: cc-anthropic-bridge-thinking-signature-backfill-service-stream（二开：流式 thinking 块在桥内关闭时补 signature_delta，本层原样写出）
 		anthropicEvents := apicompat.ChatCompletionsChunkToAnthropicEvents(chunk, anthropicState)
 		if clientDisconnected {
 			return

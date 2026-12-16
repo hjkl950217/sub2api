@@ -7,6 +7,12 @@ import (
 	"time"
 )
 
+// FORK-ANCHOR: responses-anthropic-bridge-thinking-signature-backfill-const (二开：Responses 桥空 thinking 签名补合成值)
+//
+// 与 service.syntheticThinkingSignature 同值；apicompat 包不能 import service，
+// 两处常量必须保持一致（值一旦发布不要改）。
+const responsesBridgeSyntheticThinkingSignature = "sub2api-native-thought-v1"
+
 // ---------------------------------------------------------------------------
 // Non-streaming: ResponsesResponse → AnthropicResponse
 // ---------------------------------------------------------------------------
@@ -33,10 +39,15 @@ func ResponsesToAnthropic(resp *ResponsesResponse, model string) *AnthropicRespo
 			// Code / multi-turn clients can send it back. Signature-only
 			// thinking blocks are valid when the model omits a visible summary.
 			if reasoningText != "" || strings.TrimSpace(item.EncryptedContent) != "" {
+				// FORK-ANCHOR: responses-anthropic-bridge-thinking-signature-backfill-nonstream (二开：上游不给 encrypted_content 时补合成签名，避免严格客户端把空签名 thinking 回放改标成 text)
+				signature := item.EncryptedContent
+				if strings.TrimSpace(signature) == "" {
+					signature = responsesBridgeSyntheticThinkingSignature
+				}
 				blocks = append(blocks, AnthropicContentBlock{
 					Type:      "thinking",
 					Thinking:  reasoningText,
-					Signature: item.EncryptedContent,
+					Signature: signature,
 				})
 			}
 		case "message":
@@ -860,19 +871,24 @@ func closeCurrentBlock(state *ResponsesEventToAnthropicState) []AnthropicStreamE
 	}
 	idx := state.ContentBlockIndex
 	var events []AnthropicStreamEvent
-	// Emit signature_delta before stop so Claude clients retain encrypted
-	// reasoning for the next turn (required for Grok multi-turn cache).
 	if state.CurrentBlockType == "thinking" {
-		if sig := strings.TrimSpace(state.PendingThinkingSignature); sig != "" {
-			events = append(events, AnthropicStreamEvent{
-				Type:  "content_block_delta",
-				Index: &idx,
-				Delta: &AnthropicDelta{
-					Type:      "signature_delta",
-					Signature: sig,
-				},
-			})
+		// FORK-ANCHOR: responses-anthropic-bridge-thinking-signature-backfill-stream (二开：thinking 块关闭时无真签名则补发合成签名 signature_delta)
+		// Emit signature_delta before stop so Claude clients retain encrypted
+		// reasoning for the next turn (required for Grok multi-turn cache).
+		// 国产上游不返回 encrypted_content 时用合成签名占位，避免严格客户端
+		// 因空签名把 thinking 块回放改标成 text。
+		sig := strings.TrimSpace(state.PendingThinkingSignature)
+		if sig == "" {
+			sig = responsesBridgeSyntheticThinkingSignature
 		}
+		events = append(events, AnthropicStreamEvent{
+			Type:  "content_block_delta",
+			Index: &idx,
+			Delta: &AnthropicDelta{
+				Type:      "signature_delta",
+				Signature: sig,
+			},
+		})
 		state.PendingThinkingSignature = ""
 	}
 	state.ContentBlockOpen = false

@@ -3,6 +3,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -471,4 +472,253 @@ func TestNativeAnthropicPassthroughLeavesOtherThinkingUntouched(t *testing.T) {
 			require.JSONEq(t, tt.body, string(upstream.lastBody))
 		})
 	}
+}
+
+// ---------------------------------------------------------------------------
+// FORK-ANCHOR: native-anthropic-thinking-signature-backfill 单测
+// 国产上游不签名 thinking 块，严格客户端（dsh pi-ai）回放空签名时改标 text 造成
+// 泄露；直通响应给无签名 thinking 块补合成签名。以下覆盖状态机与两个 handler。
+// ---------------------------------------------------------------------------
+
+func nativeAnthropicThinkingSigSSEBody(blocks ...string) *http.Response {
+	sse := "event: message_start\n" +
+		"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"k3\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"
+	for _, block := range blocks {
+		sse += block + "\n"
+	}
+	sse += "event: message_delta\n" +
+		"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" +
+		"event: message_stop\n" +
+		"data: {\"type\":\"message_stop\"}\n\n"
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(sse)),
+	}
+}
+
+func TestNativeAnthropicThinkingSigGuard(t *testing.T) {
+	tests := []struct {
+		name      string
+		payloads  []string
+		wantIndex int
+		wantNeed  bool
+	}{
+		{
+			name: "unsigned thinking block needs backfill",
+			payloads: []string{
+				`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hi"}}`,
+				`{"type":"content_block_stop","index":0}`,
+			},
+			wantIndex: 0,
+			wantNeed:  true,
+		},
+		{
+			name: "signature_delta suppresses backfill",
+			payloads: []string{
+				`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"real-sig"}}`,
+				`{"type":"content_block_stop","index":0}`,
+			},
+			wantIndex: 0,
+			wantNeed:  false,
+		},
+		{
+			name: "signature in content_block_start suppresses backfill",
+			payloads: []string{
+				`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"hi","signature":"real-sig"}}`,
+				`{"type":"content_block_stop","index":0}`,
+			},
+			wantIndex: 0,
+			wantNeed:  false,
+		},
+		{
+			name: "text block untouched",
+			payloads: []string{
+				`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`,
+				`{"type":"content_block_stop","index":0}`,
+			},
+			wantIndex: 0,
+			wantNeed:  false,
+		},
+		{
+			name: "redacted thinking untouched",
+			payloads: []string{
+				`{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"xxx"}}`,
+				`{"type":"content_block_stop","index":0}`,
+			},
+			wantIndex: 0,
+			wantNeed:  false,
+		},
+		{
+			name: "interleaved thinking blocks each need backfill",
+			payloads: []string{
+				`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"a"}}`,
+				`{"type":"content_block_stop","index":0}`,
+				`{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+				`{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"b"}}`,
+				`{"type":"content_block_stop","index":1}`,
+				`{"type":"content_block_start","index":2,"content_block":{"type":"thinking","thinking":"","signature":""}}`,
+				`{"type":"content_block_delta","index":2,"delta":{"type":"signature_delta","signature":"s"}}`,
+				`{"type":"content_block_stop","index":2}`,
+			},
+			wantIndex: 0,
+			wantNeed:  true,
+		},
+		{
+			name:     "unrelated payloads skipped",
+			payloads: []string{`{"type":"message_start"}`, `{"type":"message_stop"}`, `[DONE]`},
+			wantNeed: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var guard nativeAnthropicThinkingSigGuard
+			gotIndex, gotNeed := 0, false
+			for _, payload := range tt.payloads {
+				if idx, need := guard.observeData(payload); need {
+					gotIndex, gotNeed = idx, true
+				}
+			}
+			require.Equal(t, tt.wantNeed, gotNeed)
+			if tt.wantNeed {
+				require.Equal(t, tt.wantIndex, gotIndex)
+			}
+		})
+	}
+}
+
+func TestFillNativeAnthropicThinkingSignatures(t *testing.T) {
+	tests := []struct {
+		name       string
+		body       string
+		want       string
+		skipJSONEq bool
+	}{
+		{
+			name: "empty signature filled",
+			body: `{"content":[{"type":"thinking","thinking":"a","signature":""},{"type":"text","text":"b"}]}`,
+			want: `{"content":[{"type":"thinking","thinking":"a","signature":"` + nativeAnthropicSyntheticThinkingSignature + `"},{"type":"text","text":"b"}]}`,
+		},
+		{
+			name: "missing signature filled",
+			body: `{"content":[{"type":"thinking","thinking":"a"}]}`,
+			want: `{"content":[{"type":"thinking","thinking":"a","signature":"` + nativeAnthropicSyntheticThinkingSignature + `"}]}`,
+		},
+		{
+			name: "real signature preserved",
+			body: `{"content":[{"type":"thinking","thinking":"a","signature":"real"}]}`,
+			want: `{"content":[{"type":"thinking","thinking":"a","signature":"real"}]}`,
+		},
+		{
+			name: "redacted thinking untouched",
+			body: `{"content":[{"type":"redacted_thinking","data":"x"}]}`,
+			want: `{"content":[{"type":"redacted_thinking","data":"x"}]}`,
+		},
+		{
+			name:       "invalid json returned as-is",
+			body:       `{not json`,
+			want:       `{not json`,
+			skipJSONEq: true,
+		},
+		{
+			name: "no content array returned as-is",
+			body: `{"id":"msg_1"}`,
+			want: `{"id":"msg_1"}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := fillNativeAnthropicThinkingSignatures([]byte(tt.body))
+			if tt.skipJSONEq {
+				require.Equal(t, tt.want, string(got))
+				return
+			}
+			require.JSONEq(t, tt.want, string(got))
+		})
+	}
+}
+
+func TestNativeAnthropicPassthroughBackfillsStreamSignature(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"model":"k3","max_tokens":32,"stream":true,` +
+		`"thinking":{"type":"enabled","budget_tokens":1024},` +
+		`"messages":[{"role":"user","content":"hi"}]}`)
+	upstream := &httpUpstreamRecorder{resp: nativeAnthropicThinkingSigSSEBody(
+		"event: content_block_start\n"+
+			"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n",
+		"event: content_block_delta\n"+
+			"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hello\"}}\n",
+		"event: content_block_stop\n"+
+			"data: {\"type\":\"content_block_stop\",\"index\":0}\n",
+	)}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	_, err := svc.ForwardAsAnthropic(context.Background(), c, nativeAnthropicTestAccount(), body, "", "")
+	require.NoError(t, err)
+
+	out := recorder.Body.String()
+	// 合成签名必须出现在 stop 之前
+	stopIdx := strings.Index(out, "\"type\":\"content_block_stop\"")
+	sigIdx := strings.Index(out, nativeAnthropicSyntheticThinkingSignature)
+	require.NotEqual(t, -1, sigIdx, "合成签名未注入")
+	require.NotEqual(t, -1, stopIdx, "stop 事件缺失")
+	require.Less(t, sigIdx, stopIdx, "合成签名必须在 content_block_stop 之前")
+	// 合成事件本身是合法 SSE：index 与 stop 的块一致
+	require.Contains(t, out, "\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\""+nativeAnthropicSyntheticThinkingSignature+"\"}")
+}
+
+func TestNativeAnthropicPassthroughKeepsRealStreamSignature(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"model":"k3","max_tokens":32,"stream":true,` +
+		`"messages":[{"role":"user","content":"hi"}]}`)
+	upstream := &httpUpstreamRecorder{resp: nativeAnthropicThinkingSigSSEBody(
+		"event: content_block_start\n"+
+			"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n",
+		"event: content_block_delta\n"+
+			"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"real-sig\"}}\n",
+		"event: content_block_stop\n"+
+			"data: {\"type\":\"content_block_stop\",\"index\":0}\n",
+	)}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	_, err := svc.ForwardAsAnthropic(context.Background(), c, nativeAnthropicTestAccount(), body, "", "")
+	require.NoError(t, err)
+	require.NotContains(t, recorder.Body.String(), nativeAnthropicSyntheticThinkingSignature)
+	require.Contains(t, recorder.Body.String(), "real-sig")
+}
+
+func TestNativeAnthropicPassthroughBackfillsBufferedSignature(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"model":"k3","max_tokens":32,"stream":false,` +
+		`"thinking":{"type":"enabled","budget_tokens":1024},` +
+		`"messages":[{"role":"user","content":"hi"}]}`)
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body: io.NopCloser(strings.NewReader(
+			`{"id":"msg_1","type":"message","role":"assistant","model":"k3",` +
+				`"content":[{"type":"thinking","thinking":"a","signature":""},{"type":"text","text":"b"}],` +
+				`"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)),
+	}}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	_, err := svc.ForwardAsAnthropic(context.Background(), c, nativeAnthropicTestAccount(), body, "", "")
+	require.NoError(t, err)
+	require.Contains(t, recorder.Body.String(), `"signature":"`+nativeAnthropicSyntheticThinkingSignature+`"`)
 }

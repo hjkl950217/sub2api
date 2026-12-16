@@ -68,7 +68,12 @@ func TestResponsesReasoningContentFallback(t *testing.T) {
 			anthropic := ResponsesToAnthropic(&resp, "reasoning-model")
 			if tt.want != "" || tt.signature != "" {
 				require.Len(t, anthropic.Content, 2)
-				require.Equal(t, AnthropicContentBlock{Type: "thinking", Thinking: tt.want, Signature: tt.signature}, anthropic.Content[0])
+				// FORK-ANCHOR: responses-anthropic-bridge-thinking-signature-backfill-test-expect (二开：非流式空密文 thinking 块补合成签名，更新既有期望)
+				wantSignature := tt.signature
+				if wantSignature == "" {
+					wantSignature = responsesBridgeSyntheticThinkingSignature
+				}
+				require.Equal(t, AnthropicContentBlock{Type: "thinking", Thinking: tt.want, Signature: wantSignature}, anthropic.Content[0])
 			} else {
 				require.Len(t, anthropic.Content, 1)
 			}

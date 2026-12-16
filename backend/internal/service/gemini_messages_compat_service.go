@@ -745,7 +745,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		}
 
 		// Special-case: signature/thought_signature validation errors are not transient, but may be fixed by
-		// downgrading Claude thinking/tool history to plain text (conservative two-stage retry).
+		// downgrading Claude thinking history to plain text (conservative two-stage retry).
 		if resp.StatusCode == http.StatusBadRequest && signatureRetryStage < 2 {
 			respBody := s.readUpstreamErrorBody(resp)
 			_ = resp.Body.Close()
@@ -792,7 +792,9 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 					stageName = "thinking-only"
 					signatureRetryStage = 1
 				default:
-					// Stage 2: additionally downgrade tool_use/tool_result blocks to text
+					// Stage 2：原为「额外把 tool_use/tool_result 降级为纯文本」，该工具降级已被
+					// #8881 移除；FilterSignatureSensitiveBlocksForRetry 现在只做 thinking 块与
+					// 思考控制字段的剥离，不再改写工具块。
 					strippedClaudeBody = FilterSignatureSensitiveBlocksForRetry(retrySourceBody, originalModel)
 					stageName = "thinking+tools"
 					signatureRetryStage = 2

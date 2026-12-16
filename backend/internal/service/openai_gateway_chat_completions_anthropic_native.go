@@ -101,6 +101,12 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 	// 与 /v1/messages 直通路径相同的 pre-filter。
 	anthropicBody = StripEmptyTextBlocks(anthropicBody)
 	anthropicBody = FilterWebSearchHistoryBlocks(anthropicBody, upstreamModel)
+	// FORK-ANCHOR: deepseek-anthropic-thinking-repair-responses-cc-native (二开：DeepSeek thinking 模式工具续接历史补位 thinking 块)
+	// thinking 模式下 DeepSeek 要求工具续接请求回传历史 thinking 块；缺失时上游
+	// 会 400。仅对 DeepSeek 官方账号、thinking 启用时生效，与 /v1/messages 直通一致。
+	if shouldRepairDeepSeekAnthropicThinking(account, anthropicBody) {
+		anthropicBody = ensureDeepSeekAnthropicThinkingBlocks(anthropicBody)
+	}
 	// CC 客户端不带 cache_control，且 CC→Responses→Anthropic 转换也不会补断点，
 	// 与 Anthropic 平台的 gateway_forward_as_chat_completions.go 一样注入随对话
 	// 前进的断点，否则上游每轮只有 cache_read，新增长的内容永远不写缓存。
@@ -254,17 +260,8 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 			finalResp.Content = append(finalResp.Content, *event.ContentBlock)
 		}
 		if event.Type == "content_block_delta" && event.Delta != nil && finalResp != nil && event.Index != nil {
-			idx := *event.Index
-			if idx >= 0 && idx < len(finalResp.Content) {
-				switch event.Delta.Type {
-				case "text_delta":
-					finalResp.Content[idx].Text += event.Delta.Text
-				case "thinking_delta":
-					finalResp.Content[idx].Thinking += event.Delta.Thinking
-				case "input_json_delta":
-					finalResp.Content[idx].Input = appendRawJSON(finalResp.Content[idx].Input, event.Delta.PartialJSON)
-				}
-			}
+			// FORK-ANCHOR: cc-anthropic-buffered-signature-delta (二开：CC 缓冲路径补齐 signature_delta，与 responses 路径一致)
+			applyAnthropicBufferedContentDelta(finalResp, &event)
 		}
 	}
 

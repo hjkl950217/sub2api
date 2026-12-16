@@ -105,6 +105,53 @@ func TestShouldRectifyThinkingSignatureError(t *testing.T) {
 	}
 }
 
+// FORK-ANCHOR: thinking-protocol-prefix-normalization-tests (二开：带 provider/区域前缀模型的 thinking 协议判定单测)
+func TestResolveThinkingProtocolProviderPrefixNormalization(t *testing.T) {
+	tests := []struct {
+		name    string
+		modelID string
+		want    ThinkingProtocol
+	}{
+		// 带 provider 前缀的 strict 模型不再误判 unknown
+		{"provider prefix claude dotted version", "anthropic/claude-opus-5.5", ThinkingProtocolAnthropicStrict},
+		{"models prefix claude", "models/claude-sonnet-4-5", ThinkingProtocolAnthropicStrict},
+		{"bedrock regional prefix claude", "us.anthropic.claude-sonnet-4-5-20250929", ThinkingProtocolAnthropicStrict},
+		{"provider prefix short opus", "anthropic/opus-4-5", ThinkingProtocolAnthropicStrict},
+		// 带 provider 前缀的 passback 模型
+		{"models prefix deepseek", "models/deepseek-v4", ThinkingProtocolPassbackRequired},
+		{"provider prefix deepseek", "openrouter/deepseek-v4-pro", ThinkingProtocolPassbackRequired},
+		{"provider prefix kimi", "kimi/kimi-k2-thinking", ThinkingProtocolPassbackRequired},
+		{"provider prefix qwen thinking keeps suffix", "dashscope/qwen3-235b-a22b-thinking-2507", ThinkingProtocolPassbackRequired},
+		// 裸模型 ID 行为不变
+		{"bare claude", "claude-sonnet-4-5", ThinkingProtocolAnthropicStrict},
+		{"bare deepseek", "deepseek-v4-pro", ThinkingProtocolPassbackRequired},
+		// 真正未知的模型仍判 unknown
+		{"unknown bare", "foo-bar", ThinkingProtocolUnknown},
+		{"unknown prefixed", "openai/foo-bar", ThinkingProtocolUnknown},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ResolveThinkingProtocol(tt.modelID)
+			if got != tt.want {
+				t.Errorf("ResolveThinkingProtocol(%q) = %v, want %v", tt.modelID, got, tt.want)
+			}
+		})
+	}
+
+	if !ShouldPreFilterThinkingBlocks("anthropic/claude-opus-5.5") {
+		t.Error("prefixed strict model must enable thinking block pre-filter")
+	}
+	if ShouldPreFilterThinkingBlocks("models/deepseek-v4") {
+		t.Error("prefixed passback model must not enable thinking block pre-filter")
+	}
+	if !ShouldRectifyThinkingSignatureError("anthropic/claude-opus-5.5") {
+		t.Error("prefixed strict model must trigger signature-error rectification")
+	}
+	if ShouldRectifyThinkingSignatureError("models/deepseek-v4") {
+		t.Error("prefixed passback model must not trigger signature-error rectification")
+	}
+}
+
 // ShouldApplyRetryFilters 与 ShouldPreFilterThinkingBlocks 必须语义一致：
 // 仅 anthropic-strict 走变形，避免预过滤跳过但 retry 路径反而剥离的语义裂缝。
 func TestShouldApplyRetryFiltersMirrorsPreFilter(t *testing.T) {

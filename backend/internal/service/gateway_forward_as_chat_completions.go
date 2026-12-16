@@ -306,6 +306,31 @@ func extractCCReasoningEffortFromBody(body []byte, modelCandidates ...string) *s
 	return &normalized
 }
 
+// FORK-ANCHOR: cc-anthropic-buffered-signature-delta (二开：CC 缓冲非流式 delta 组装补齐 signature_delta)
+// applyAnthropicBufferedContentDelta 把单个 content_block_delta 累加到正在组装的
+// Anthropic 响应。signature_delta 必须累加进 thinking 块的 Signature：Claude 5.5 系
+// 模型靠它让 AnthropicToResponsesResponse 组出 encrypted_content 信封，与流式分支及
+// responses 非流式路径保持一致。
+func applyAnthropicBufferedContentDelta(finalResp *apicompat.AnthropicResponse, event *apicompat.AnthropicStreamEvent) {
+	if finalResp == nil || event == nil || event.Delta == nil || event.Index == nil {
+		return
+	}
+	idx := *event.Index
+	if idx < 0 || idx >= len(finalResp.Content) {
+		return
+	}
+	switch event.Delta.Type {
+	case "text_delta":
+		finalResp.Content[idx].Text += event.Delta.Text
+	case "thinking_delta":
+		finalResp.Content[idx].Thinking += event.Delta.Thinking
+	case "signature_delta":
+		finalResp.Content[idx].Signature += event.Delta.Signature
+	case "input_json_delta":
+		finalResp.Content[idx].Input = appendRawJSON(finalResp.Content[idx].Input, event.Delta.PartialJSON)
+	}
+}
+
 // handleCCBufferedFromAnthropic reads Anthropic SSE events, assembles the full
 // response, then converts Anthropic → Responses → Chat Completions.
 func (s *GatewayService) handleCCBufferedFromAnthropic(
@@ -381,17 +406,8 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 			finalResp.Content = append(finalResp.Content, *event.ContentBlock)
 		}
 		if event.Type == "content_block_delta" && event.Delta != nil && finalResp != nil && event.Index != nil {
-			idx := *event.Index
-			if idx >= 0 && idx < len(finalResp.Content) {
-				switch event.Delta.Type {
-				case "text_delta":
-					finalResp.Content[idx].Text += event.Delta.Text
-				case "thinking_delta":
-					finalResp.Content[idx].Thinking += event.Delta.Thinking
-				case "input_json_delta":
-					finalResp.Content[idx].Input = appendRawJSON(finalResp.Content[idx].Input, event.Delta.PartialJSON)
-				}
-			}
+			// FORK-ANCHOR: cc-anthropic-buffered-signature-delta (二开：CC 缓冲路径补齐 signature_delta，与 responses 路径一致)
+			applyAnthropicBufferedContentDelta(finalResp, &event)
 		}
 	}
 

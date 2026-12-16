@@ -29,6 +29,138 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+// FORK-ANCHOR: native-anthropic-thinking-signature-backfill（二开：空签名 thinking 块补合成签名）
+//
+// 国产上游（kimi/zhipu/deepseek/minimax 及聚合中转）的 Anthropic 兼容端点不实现
+// Anthropic 的 thinking 签名机制，返回的 thinking 块 signature 为空串且不发
+// signature_delta。严格校验签名的客户端（如 dsh 的 pi-ai anthropic-messages
+// 适配器，allowEmptySignature 默认 false）回放历史时会把空签名 thinking 块改标成
+// text 块，模型看到自己上一轮的推理出现在正文里就会继续模仿，形成思考块泄露。
+//
+// 本锚点在直通响应里给「整块都没有签名」的 thinking 块补一个带标记前缀的合成
+// 签名：流式在 content_block_stop 前补发 signature_delta，非流式直接填 signature
+// 字段。只补空、绝不覆盖上游已有的真签名；redacted_thinking 不参与；空正文的
+// thinking 块也不补（避免造出尾部空 thinking 块）。
+// 合成值与请求侧剔除标记见 synthetic_thinking_signature.go 的
+// syntheticThinkingSignature（跨包共享，apicompat 的转换链同样引用）。
+const nativeAnthropicSyntheticThinkingSignature = syntheticThinkingSignature
+
+// nativeAnthropicThinkingSigGuard 跟踪直通流式响应里 thinking 块的签名状态。
+// Anthropic 的内容块顺序出现（同一时刻只有一个打开的块），因此只需三个字段，
+// 不需要按 index 建 map。
+type nativeAnthropicThinkingSigGuard struct {
+	open    bool // 当前是否有 thinking 块打开
+	signed  bool // 该块是否已收到真签名（content_block_start 自带或 signature_delta）
+	hasText bool // 该块是否收到过非空 thinking_delta（空块不补签，避免造尾部空 thinking）
+	index   int  // 该块的 index
+}
+
+// observeData 喂入一条 SSE data 行的 JSON 载荷，更新签名状态。
+// 返回 (index, true) 表示该载荷是关闭一个「无签名 thinking 块」的
+// content_block_stop，调用方必须在写出该 stop 行之前补发合成 signature_delta。
+// 非 thinking 相关载荷走子串预筛直接跳过，不产生 JSON 解析开销。
+func (g *nativeAnthropicThinkingSigGuard) observeData(payload string) (int, bool) {
+	if !strings.Contains(payload, "thinking") &&
+		!strings.Contains(payload, "signature_delta") &&
+		!strings.Contains(payload, "content_block_stop") {
+		return 0, false
+	}
+	var probe struct {
+		Type         string `json:"type"`
+		Index        int    `json:"index"`
+		ContentBlock struct {
+			Type      string `json:"type"`
+			Signature string `json:"signature"`
+		} `json:"content_block"`
+		Delta struct {
+			Type     string `json:"type"`
+			Thinking string `json:"thinking"`
+		} `json:"delta"`
+	}
+	if err := json.Unmarshal([]byte(payload), &probe); err != nil {
+		return 0, false
+	}
+	switch probe.Type {
+	case "content_block_start":
+		if probe.ContentBlock.Type == "thinking" {
+			g.open = true
+			g.index = probe.Index
+			g.signed = strings.TrimSpace(probe.ContentBlock.Signature) != ""
+			g.hasText = false
+		} else {
+			// 其它类型的块开始：若上一个 thinking 块没有正常 stop（畸形流），
+			// 放弃补签，保持保守。
+			g.open = false
+		}
+	case "content_block_delta":
+		if g.open {
+			switch probe.Delta.Type {
+			case "signature_delta":
+				g.signed = true
+			case "thinking_delta":
+				if probe.Delta.Thinking != "" {
+					g.hasText = true
+				}
+			}
+		}
+	case "content_block_stop":
+		if g.open {
+			g.open = false
+			// 只给有正文的块补签：空 thinking 块补签会造出尾部空 thinking，
+			// 部分客户端把最后一个块当结果，会得到空结果。
+			if !g.signed && g.hasText {
+				return g.index, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// nativeAnthropicSyntheticSigSSE 构造补发合成签名用的 SSE 事件对。
+func nativeAnthropicSyntheticSigSSE(index int) string {
+	return "event: content_block_delta\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":" + fmt.Sprintf("%d", index) +
+		",\"delta\":{\"type\":\"signature_delta\",\"signature\":\"" + nativeAnthropicSyntheticThinkingSignature + "\"}}\n\n"
+}
+
+// fillNativeAnthropicThinkingSignatures 给非流式 Anthropic 响应里签名为空的
+// thinking 块填合成签名。只处理顶层 content 数组中 type=="thinking" 的块；
+// redacted_thinking、缺签名的其它块、非法 JSON 一律原样返回。
+func fillNativeAnthropicThinkingSignatures(body []byte) []byte {
+	if !gjson.ValidBytes(body) {
+		return body
+	}
+	content := gjson.GetBytes(body, "content")
+	if !content.IsArray() {
+		return body
+	}
+	updated := body
+	changed := false
+	for i, block := range content.Array() {
+		if block.Get("type").String() != "thinking" {
+			continue
+		}
+		if strings.TrimSpace(block.Get("signature").String()) != "" {
+			continue
+		}
+		// 只给有正文的块补签：空 thinking 块补签会造出尾部空 thinking，
+		// 部分客户端把最后一个块当结果，会得到空结果。
+		if strings.TrimSpace(block.Get("thinking").String()) == "" {
+			continue
+		}
+		next, err := sjson.SetBytes(updated, "content."+fmt.Sprintf("%d", i)+".signature", nativeAnthropicSyntheticThinkingSignature)
+		if err != nil {
+			return body
+		}
+		updated = next
+		changed = true
+	}
+	if !changed {
+		return body
+	}
+	return updated
+}
+
 // forwardAnthropicViaNativeAnthropicEndpoint 将 Anthropic Messages 请求零转换
 // 直通到国产供应商的原生 Anthropic 端点。仅做模型名映射与少量 body 清洗
 // （空文本块 / web-search 历史块），协议本身不转换。对 DeepSeek 官方账号补齐
@@ -357,6 +489,8 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 		contentType = "application/json"
 	}
 	body = reverseToolNamesIfPresent(c, body)
+	// FORK-ANCHOR: native-anthropic-thinking-signature-backfill（非流式：给空签名 thinking 块补合成签名）
+	body = fillNativeAnthropicThinkingSignatures(body)
 	c.Data(resp.StatusCode, contentType, body)
 
 	return &OpenAIForwardResult{
@@ -426,6 +560,10 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 	var firstTokenMs *int
 	clientDisconnected := false
 	sawTerminalEvent := false
+	// FORK-ANCHOR: native-anthropic-thinking-signature-backfill（流式：空签名 thinking 块在 stop 前补合成签名）
+	var sigGuard nativeAnthropicThinkingSigGuard
+	var syntheticSigIndex int
+	syntheticSigPending := false
 
 	scanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
@@ -567,6 +705,12 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 					firstTokenMs = &ms
 				}
 				parseSSEUsagePassthrough(data, usage)
+				// FORK-ANCHOR: native-anthropic-thinking-signature-backfill
+				// 跟踪 thinking 块签名状态；发现无签名块即将 stop 时记下待补签的 index。
+				if idx, need := sigGuard.observeData(trimmed); need {
+					syntheticSigIndex = idx
+					syntheticSigPending = true
+				}
 			} else {
 				trimmed := strings.TrimSpace(line)
 				if strings.HasPrefix(trimmed, "event:") && anthropicStreamEventIsTerminal(strings.TrimSpace(strings.TrimPrefix(trimmed, "event:")), "") {
@@ -575,6 +719,15 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 			}
 
 			if !clientDisconnected {
+				// FORK-ANCHOR: native-anthropic-thinking-signature-backfill
+				// 合成签名必须插在 stop 行之前，且作为完整 SSE 事件对（含结尾空行）写出。
+				if syntheticSigPending {
+					syntheticSigPending = false
+					if _, err := io.WriteString(w, nativeAnthropicSyntheticSigSSE(syntheticSigIndex)); err != nil {
+						clientDisconnected = true
+						logger.LegacyPrintf("service.gateway", "[CN Anthropic 直通] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
+					}
+				}
 				restored := reverseToolNamesIfPresentString(c, line)
 				if _, err := io.WriteString(w, restored); err != nil {
 					clientDisconnected = true

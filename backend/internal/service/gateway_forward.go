@@ -513,10 +513,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					}
 					logger.LegacyPrintf("service.gateway", "[warn] Account %d: thinking blocks have invalid signature, retrying with filtered blocks", account.ID)
 
-					// Conservative two-stage fallback:
-					// 1) Disable thinking + thinking->text (preserve content)
-					// 2) Only if upstream still errors AND error message points to tool/function signature issues:
-					//    also downgrade tool_use/tool_result blocks to text.
+					// 保守降级：禁用 thinking 并把 thinking 块转成 text（保留内容）。
+					// 原二阶段「tool_use/tool_result 降级为纯文本」已被 #8881 移除，
+					// 这里只保留 thinking 变形，不再改写工具块；工具签名错误时请求直接失败。
 
 					filteredBody := FilterThinkingBlocksForRetry(body, reqModel)
 					retryCtx, releaseRetryCtx := detachStreamUpstreamContext(ctx, reqStream)

@@ -100,6 +100,12 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 	// 与 /v1/messages 直通路径相同的 pre-filter。
 	anthropicBody = StripEmptyTextBlocks(anthropicBody)
 	anthropicBody = FilterWebSearchHistoryBlocks(anthropicBody, upstreamModel)
+	// FORK-ANCHOR: deepseek-anthropic-thinking-repair-responses-cc-native (二开：DeepSeek thinking 模式工具续接历史补位 thinking 块)
+	// thinking 模式下 DeepSeek 要求工具续接请求回传历史 thinking 块；缺失时上游
+	// 会 400。仅对 DeepSeek 官方账号、thinking 启用时生效，与 /v1/messages 直通一致。
+	if shouldRepairDeepSeekAnthropicThinking(account, anthropicBody) {
+		anthropicBody = ensureDeepSeekAnthropicThinkingBlocks(anthropicBody)
+	}
 	// Responses 客户端不带 cache_control：补上随对话前进的断点，否则缓存只会在
 	// 上游 tools 固定前缀上写一次，后续轮次的新增内容永远不写入缓存。
 	anthropicBody = applyResponsesAnthropicCacheBreakpoints(anthropicBody, upstreamModel)

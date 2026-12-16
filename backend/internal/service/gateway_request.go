@@ -14,7 +14,6 @@ import (
 	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/tidwall/gjson"
@@ -1664,7 +1663,8 @@ func thinkingBlocksNeedFiltering(body []byte, alwaysThinking bool) (needs, decid
 					if alwaysThinking && typ == "redacted_thinking" && data.Type == gjson.String && data.Str != "" {
 						return true
 					}
-					if signature.Type == gjson.String && signature.Str != "" && signature.Str != antigravity.DummyThoughtSignature {
+					// FORK-ANCHOR: synthetic-thinking-signature-request-strip (二开：合成签名视同无效，不跳过过滤)
+					if signature.Type == gjson.String && isValidThinkingSignature(signature.Str) {
 						return true
 					}
 				}
@@ -1734,7 +1734,8 @@ func filterThinkingBlocksDecoded(body []byte, alwaysThinking bool) []byte {
 						}
 					}
 					signature, _ := blockMap["signature"].(string)
-					if signature != "" && signature != antigravity.DummyThoughtSignature {
+					// FORK-ANCHOR: synthetic-thinking-signature-request-strip (二开：合成签名视同无效签名，剥掉该块)
+					if isValidThinkingSignature(signature) {
 						newContent = append(newContent, block)
 						continue
 					}

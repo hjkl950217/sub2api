@@ -29,6 +29,12 @@ import (
 // parseAnthropicSystemContentParts, isReasoningModel, mapAnthropicEffortToResponses,
 // normalizeToolParameters) are reused so the conversion semantics stay identical.
 
+// FORK-ANCHOR: cc-anthropic-bridge-thinking-signature-backfill-const（二开：CC 直桥空 thinking 签名补合成值）
+//
+// 与 service.syntheticThinkingSignature 同值；apicompat 包不能 import service，
+// 两处常量必须保持一致（值一旦发布不要改）。
+const ccAnthropicBridgeSyntheticThinkingSignature = "sub2api-native-thought-v1"
+
 // ---------------------------------------------------------------------------
 // Request: AnthropicRequest → ChatCompletionsRequest
 // ---------------------------------------------------------------------------
@@ -456,6 +462,19 @@ func ChatCompletionsResponseToAnthropic(resp *ChatCompletionsResponse, model str
 	return out
 }
 
+// ccAnthropicThinkingSignature 返回 thinking 块应带的签名：已有签名原样保留
+// （只补空、不覆盖）；空正文不补签（避免造出尾部空 thinking）；其余补合成签名，
+// 让严格客户端（如 dsh pi-ai，allowEmptySignature 默认 false）保留 thinking 块回放。
+func ccAnthropicThinkingSignature(existing, thinking string) string {
+	if strings.TrimSpace(existing) != "" {
+		return existing
+	}
+	if strings.TrimSpace(thinking) == "" {
+		return ""
+	}
+	return ccAnthropicBridgeSyntheticThinkingSignature
+}
+
 // chatMessageToAnthropicBlocks converts a Chat Completions message into
 // Anthropic content blocks. Reasoning content → thinking block; text content →
 // text block; tool_calls → tool_use blocks. Mirrors chatMessageToResponsesOutput
@@ -465,9 +484,11 @@ func chatMessageToAnthropicBlocks(message ChatMessage) []AnthropicContentBlock {
 	reasoning := message.reasoningText()
 
 	if reasoning != "" {
+		// FORK-ANCHOR: cc-anthropic-bridge-thinking-signature-backfill-nonstream（二开：空签名 thinking 块补合成签名，避免严格客户端回放改标成 text 造成思考泄露）
 		blocks = append(blocks, AnthropicContentBlock{
-			Type:     "thinking",
-			Thinking: reasoning,
+			Type:      "thinking",
+			Thinking:  reasoning,
+			Signature: ccAnthropicThinkingSignature("", reasoning),
 		})
 	}
 
@@ -578,6 +599,13 @@ type ChatCompletionsToAnthropicStreamState struct {
 	CurrentToolHadDelta bool
 	HasToolCall         bool
 
+	// FORK-ANCHOR: cc-anthropic-bridge-thinking-signature-backfill-stream（二开：跟踪当前 thinking 块签名状态）
+	// CC 上游不发 thinking 签名；关闭 thinking 块时若整块既无签名又收到过非空白正文，
+	// 在 content_block_stop 前补发一条合成 signature_delta（只补空、不覆盖已有签名；
+	// 空正文块不补签，避免造出尾部空 thinking）。
+	currentThinkingSigned  bool
+	currentThinkingHasText bool
+
 	// Tool calls keyed by the upstream tool_call index. Anthropic SSE requires
 	// sequential content_block lifecycles: at most one tool_use block stays open
 	// and streams live deltas, while sibling parallel tool_calls announced
@@ -658,6 +686,9 @@ func ChatCompletionsChunkToAnthropicEvents(
 		reasoning := choice.Delta.reasoningText()
 		if reasoning != nil && *reasoning != "" {
 			events = append(events, ensureCCAnthropicThinkingBlock(state)...)
+			if strings.TrimSpace(*reasoning) != "" {
+				state.currentThinkingHasText = true
+			}
 			events = append(events, ccAnthropicDelta(state, &AnthropicDelta{
 				Type:     "thinking_delta",
 				Thinking: *reasoning,
@@ -760,6 +791,8 @@ func ensureCCAnthropicThinkingBlock(state *ChatCompletionsToAnthropicStreamState
 	idx := state.ContentBlockIndex
 	state.ContentBlockOpen = true
 	state.CurrentBlockType = "thinking"
+	state.currentThinkingSigned = false
+	state.currentThinkingHasText = false
 	events = append(events, AnthropicStreamEvent{
 		Type:  "content_block_start",
 		Index: &idx,
@@ -977,6 +1010,11 @@ func ccAnthropicDelta(state *ChatCompletionsToAnthropicStreamState, delta *Anthr
 	if !state.ContentBlockOpen {
 		return nil
 	}
+	// FORK-ANCHOR: cc-anthropic-bridge-thinking-signature-backfill-stream
+	// 记录当前 thinking 块已带签名（只补空、不覆盖已有签名）。
+	if delta != nil && delta.Type == "signature_delta" && state.CurrentBlockType == "thinking" {
+		state.currentThinkingSigned = true
+	}
 	idx := state.ContentBlockIndex
 	return []AnthropicStreamEvent{{
 		Type:  "content_block_delta",
@@ -1014,6 +1052,19 @@ func closeCCAnthropicBlock(state *ChatCompletionsToAnthropicStreamState) []Anthr
 			},
 		})
 	}
+	// FORK-ANCHOR: cc-anthropic-bridge-thinking-signature-backfill-stream（二开：无签名 thinking 块 stop 前补发合成 signature_delta）
+	// CC 上游不发签名；整块未收到过签名且有过非空白正文时补合成签名，让严格
+	// 客户端保留 thinking 块回放。空正文块不补签，已有签名不覆盖。
+	if state.CurrentBlockType == "thinking" && !state.currentThinkingSigned && state.currentThinkingHasText {
+		events = append(events, AnthropicStreamEvent{
+			Type:  "content_block_delta",
+			Index: &idx,
+			Delta: &AnthropicDelta{
+				Type:      "signature_delta",
+				Signature: ccAnthropicBridgeSyntheticThinkingSignature,
+			},
+		})
+	}
 	if state.CurrentBlockType == "tool_use" && state.activeToolIdx != nil {
 		if tool := state.pendingTools[*state.activeToolIdx]; tool != nil {
 			tool.Closed = true
@@ -1025,6 +1076,8 @@ func closeCCAnthropicBlock(state *ChatCompletionsToAnthropicStreamState) []Anthr
 	state.CurrentBlockType = ""
 	state.CurrentToolName = ""
 	state.CurrentToolHadDelta = false
+	state.currentThinkingSigned = false
+	state.currentThinkingHasText = false
 	return append(events, AnthropicStreamEvent{
 		Type:  "content_block_stop",
 		Index: &idx,

@@ -253,11 +253,12 @@ func chatAssistantToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
 			return nil, err
 		}
 	}
-	if m.ReasoningContent != "" {
+	// FORK-ANCHOR: cc-reasoning-alias-request-read (二开：请求方向 assistant 推理统一走 reasoningText()，兼容 reasoning 别名回传)
+	if msgReasoning := m.reasoningText(); msgReasoning != "" {
 		if reasoning != "" {
-			reasoning = m.ReasoningContent + "\n" + reasoning
+			reasoning = msgReasoning + "\n" + reasoning
 		} else {
-			reasoning = m.ReasoningContent
+			reasoning = msgReasoning
 		}
 	}
 

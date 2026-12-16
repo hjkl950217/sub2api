@@ -70,7 +70,8 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 	for _, block := range resp.Content {
 		switch block.Type {
 		case "thinking", "redacted_thinking":
-			if (claude.IsOpus55(resp.Model) || claude.IsSonnet55(resp.Model) || claude.IsHaiku55(resp.Model) || claude.IsFable52(resp.Model) || claude.IsMythos52(resp.Model)) && (block.Signature != "" || block.Data != "") {
+			// FORK-ANCHOR: thinking-signature-envelope-wide-gating（二开：不再限定 5 个 adaptive 模型，任一模型返回非空签名/密文即封信封）
+			if block.Signature != "" || block.Data != "" {
 				item := ResponsesOutput{Type: "reasoning", ID: generateItemID(), EncryptedContent: encodeAnthropicThinking(block)}
 				if block.Thinking != "" {
 					item.Summary = []ResponsesSummary{{Type: "summary_text", Text: block.Thinking}}
@@ -487,9 +488,10 @@ func ResponsesEventToSSE(evt ResponsesStreamEvent) (string, error) {
 // --- internal handlers ---
 
 func anthToResHandleMessageStart(evt *AnthropicStreamEvent, state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
+	// FORK-ANCHOR: thinking-signature-envelope-wide-gating（二开：信封不再限定 5 个 adaptive 模型，所有模型返回的非空签名都保留）
+	state.PreserveThinkingSignatures = true
 	if evt.Message != nil {
 		state.ResponseID = evt.Message.ID
-		state.PreserveThinkingSignatures = state.PreserveThinkingSignatures || claude.IsOpus55(evt.Message.Model) || claude.IsSonnet55(evt.Message.Model) || claude.IsHaiku55(evt.Message.Model) || claude.IsFable52(evt.Message.Model) || claude.IsMythos52(evt.Message.Model)
 		if state.Model == "" {
 			state.Model = evt.Message.Model
 		}
@@ -663,9 +665,8 @@ func anthToResHandleContentBlockDelta(evt *AnthropicStreamEvent, state *Anthropi
 
 	case "signature_delta":
 		// Keep signatures in the opaque bridge envelope, never in visible text.
-		if state.PreserveThinkingSignatures {
-			state.CurrentThinking.Signature = appendStreamString(&state.currentSignatureBuffer, state.CurrentThinking.Signature, evt.Delta.Signature)
-		}
+		// FORK-ANCHOR: thinking-signature-envelope-wide-gating（二开：不再按模型丢弃签名，空签名 delta 不会改变当前值）
+		state.CurrentThinking.Signature = appendStreamString(&state.currentSignatureBuffer, state.CurrentThinking.Signature, evt.Delta.Signature)
 		return nil
 	}
 
@@ -884,7 +885,8 @@ func closeCurrentResponsesItem(state *AnthropicEventToResponsesState) []Response
 		}
 		item.Arguments = args
 	case "reasoning":
-		if state.PreserveThinkingSignatures && (state.CurrentThinking.Signature != "" || state.CurrentThinking.Data != "") {
+		// FORK-ANCHOR: thinking-signature-envelope-wide-gating（二开：任一模型有非空签名/密文就封信封，空签名块不封信封）
+		if state.CurrentThinking.Signature != "" || state.CurrentThinking.Data != "" {
 			state.CurrentThinking.Thinking = state.CurrentSummary
 			item.EncryptedContent = encodeAnthropicThinking(state.CurrentThinking)
 		}

@@ -29,7 +29,8 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 	isHaiku55 := claude.IsHaiku55(req.Model)
 	isFableOrMythos52 := claude.IsFable52(req.Model) || claude.IsMythos52(req.Model)
 	isAdaptiveModel := isOpus55 || isSonnet55 || isHaiku55 || isFableOrMythos52
-	system, messages, err := convertResponsesInputToAnthropicWithSystem(req.Instructions, req.Input, isAdaptiveModel, opts.MidConversationSystem)
+	// FORK-ANCHOR: thinking-signature-envelope-wide-gating（二开：信封解码不再限定 5 个 adaptive 模型，带 anthropic-thinking-v1: 信封即还原签名 thinking 块）
+	system, messages, err := convertResponsesInputToAnthropicWithSystem(req.Instructions, req.Input, true, opts.MidConversationSystem)
 	if err != nil {
 		return nil, err
 	}
