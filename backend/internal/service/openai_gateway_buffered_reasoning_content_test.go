@@ -62,7 +62,8 @@ data: {"type":"response.completed","response":{"id":"resp_reasoning","model":"re
 				require.EqualValues(t, 10, gjson.GetBytes(body, "usage.completion_tokens_details.reasoning_tokens").Int())
 			} else {
 				require.EqualValues(t, 2, gjson.GetBytes(body, "content.#").Int())
-				require.JSONEq(t, `{"type":"thinking","thinking":"think more","signature":""}`, gjson.GetBytes(body, "content.0").Raw)
+				// FORK-ANCHOR: cc-anthropic-buffered-signature-delta（二开：anthropic 出站缓冲路径对空签名 thinking 补合成签名）
+				require.JSONEq(t, `{"type":"thinking","thinking":"think more","signature":"sub2api-native-thought-v1"}`, gjson.GetBytes(body, "content.0").Raw)
 				require.Equal(t, "answer", gjson.GetBytes(body, "content.1.text").String())
 				require.Equal(t, "end_turn", gjson.GetBytes(body, "stop_reason").String())
 				require.EqualValues(t, 15, gjson.GetBytes(body, "usage.output_tokens").Int())
