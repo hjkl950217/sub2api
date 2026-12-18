@@ -355,6 +355,8 @@ const (
 	ccDuplicatePass
 	ccDuplicateHolding
 	ccDuplicateEqual
+	// FORK-ANCHOR: cc-reasoning-dup-guard-equal-hold（二开：整段匹配后 reasoning 继续增长时保持丢弃，收尾不把已判重复的缓冲当正文吐出）
+	ccDuplicateEqualHold
 )
 
 type ccReasoningDuplicateGuard struct {
@@ -368,8 +370,9 @@ func (g *ccReasoningDuplicateGuard) appendReasoning(text string) {
 		return
 	}
 	_, _ = g.reasoning.WriteString(text)
-	if g.mode == ccDuplicateEqual && g.content.Len() < g.reasoning.Len() {
-		g.mode = ccDuplicateHolding
+	// FORK-ANCHOR: cc-reasoning-dup-guard-equal-hold（二开：Equal 收到更多 reasoning 转 EqualHold）
+	if (g.mode == ccDuplicateEqual || g.mode == ccDuplicateEqualHold) && g.content.Len() < g.reasoning.Len() {
+		g.mode = ccDuplicateEqualHold
 	}
 }
 
@@ -399,6 +402,10 @@ func ccReasoningDupFeed[T any](g *ccReasoningDuplicateGuard, text string, emit f
 		g.content.Reset()
 		g.mode = ccDuplicatePass
 		return emit(held)
+	case ccDuplicateEqualHold:
+		// FORK-ANCHOR: cc-reasoning-dup-guard-equal-hold（二开：EqualHold 下的新正文继续按重复候选比较，只有与 reasoning 不同才放行）
+		_, _ = g.content.WriteString(text)
+		return ccReasoningDupEvaluate(g, emit)
 	}
 	return emit(text)
 }
@@ -407,6 +414,10 @@ func ccReasoningDupEvaluate[T any](g *ccReasoningDuplicateGuard, emit func(strin
 	held := g.content.String()
 	reason := g.reasoning.String()
 	if held == reason {
+		// FORK-ANCHOR: cc-reasoning-dup-guard-equal-hold（二开：EqualHold 下即使内容再次追平也保持丢弃）
+		if g.mode == ccDuplicateEqualHold {
+			return nil
+		}
 		g.mode = ccDuplicateEqual
 		return nil
 	}
@@ -421,7 +432,8 @@ func ccReasoningDupEvaluate[T any](g *ccReasoningDuplicateGuard, emit func(strin
 // ccReasoningDupFlush 在流结束或工具调用前释放比较中的正文；整段完全等于推理时丢弃。
 func ccReasoningDupFlush[T any](g *ccReasoningDuplicateGuard, emit func(string) []T) []T {
 	switch g.mode {
-	case ccDuplicateEqual:
+	// FORK-ANCHOR: cc-reasoning-dup-guard-equal-hold（二开：Equal/EqualHold 收尾均丢弃已判重复缓冲）
+	case ccDuplicateEqual, ccDuplicateEqualHold:
 		g.content.Reset()
 		g.mode = ccDuplicatePass
 		return nil

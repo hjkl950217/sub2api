@@ -186,7 +186,8 @@ func TestChatCompletionsChunkToAnthropicEvents_SyntheticThinkingSignatureBackfil
 		require.Empty(t, signatureDeltas(events), "空白正文 thinking 块不得补签")
 	})
 
-	t.Run("multiple thinking blocks each backfilled at own index", func(t *testing.T) {
+	t.Run("late reasoning after text is dropped", func(t *testing.T) {
+		// FORK-ANCHOR: cc-anthropic-bridge-late-reasoning-drop-test（二开：text 之后的 late reasoning 丢弃，只保留首个 thinking 块）
 		events := collectAnthropicStreamEvents(t, []string{
 			`{"choices":[{"index":0,"delta":{"reasoning_content":"first"}}]}`,
 			`{"choices":[{"index":0,"delta":{"content":"mid"}}]}`,
@@ -197,12 +198,23 @@ func TestChatCompletionsChunkToAnthropicEvents_SyntheticThinkingSignatureBackfil
 
 		assertStrictAnthropicBlockLifecycle(t, events)
 
+		// 仅首个 thinking 块（index 0）被补签；late reasoning 不产出第二个 thinking 块。
 		sigs := signatureDeltas(events)
-		require.Len(t, sigs, 2)
+		require.Len(t, sigs, 1)
 		require.Equal(t, 0, *sigs[0].Index)
-		require.Equal(t, 2, *sigs[1].Index)
-		for _, event := range sigs {
-			require.Equal(t, ccAnthropicBridgeSyntheticThinkingSignature, event.Delta.Signature)
+		require.Equal(t, ccAnthropicBridgeSyntheticThinkingSignature, sigs[0].Delta.Signature)
+
+		var blockTypes []string
+		var text string
+		for _, event := range events {
+			if event.Type == "content_block_start" && event.ContentBlock != nil {
+				blockTypes = append(blockTypes, event.ContentBlock.Type)
+			}
+			if event.Type == "content_block_delta" && event.Delta != nil && event.Delta.Type == "text_delta" {
+				text += event.Delta.Text
+			}
 		}
+		require.Equal(t, []string{"thinking", "text"}, blockTypes)
+		require.Equal(t, "midtail", text)
 	})
 }

@@ -159,6 +159,37 @@ type AnthropicResponse struct {
 	StopReason   *string                 `json:"stop_reason"`
 	StopSequence *string                 `json:"stop_sequence,omitempty"`
 	Usage        AnthropicUsage          `json:"usage"`
+	// FORK-ANCHOR: cc-anthropic-bridge-stop-sequence-present-response（二开：仅 M→C 响应置位并强制输出 stop_sequence 键，其它方向保持原省略形态）
+	StopSequencePresent bool `json:"-"`
+}
+
+// FORK-ANCHOR: cc-anthropic-bridge-stop-sequence-present-response
+// MarshalJSON 在 StopSequencePresent 为 true 时始终输出 stop_sequence（nil 写 null），
+// 其余情况与旧字段序列化完全一致，不影响其它 Anthropic 输出方向。
+func (r AnthropicResponse) MarshalJSON() ([]byte, error) {
+	if r.StopSequencePresent {
+		return json.Marshal(struct {
+			ID           string                  `json:"id"`
+			Type         string                  `json:"type"`
+			Role         string                  `json:"role"`
+			Content      []AnthropicContentBlock `json:"content"`
+			Model        string                  `json:"model"`
+			StopReason   *string                 `json:"stop_reason"`
+			StopSequence *string                 `json:"stop_sequence"`
+			Usage        AnthropicUsage          `json:"usage"`
+		}{
+			ID:           r.ID,
+			Type:         r.Type,
+			Role:         r.Role,
+			Content:      r.Content,
+			Model:        r.Model,
+			StopReason:   r.StopReason,
+			StopSequence: r.StopSequence,
+			Usage:        r.Usage,
+		})
+	}
+	type anthropicResponseAlias AnthropicResponse
+	return json.Marshal(anthropicResponseAlias(r))
 }
 
 // AnthropicStopReasonPtr returns a non-nil pointer to s for final stop reasons.
@@ -338,6 +369,35 @@ type AnthropicDelta struct {
 	// message_delta fields
 	StopReason   string  `json:"stop_reason,omitempty"`
 	StopSequence *string `json:"stop_sequence,omitempty"`
+	// FORK-ANCHOR: cc-anthropic-bridge-stop-sequence-present-delta（二开：仅 M→C message_delta 置位并强制输出 stop_sequence 键）
+	StopSequencePresent bool `json:"-"`
+}
+
+// FORK-ANCHOR: cc-anthropic-bridge-stop-sequence-present-delta
+// MarshalJSON 在 StopSequencePresent 为 true 时始终输出 stop_sequence（nil 写 null），
+// 其余情况与旧字段序列化完全一致，不影响其它 Anthropic 输出方向。
+func (d AnthropicDelta) MarshalJSON() ([]byte, error) {
+	if d.StopSequencePresent {
+		return json.Marshal(struct {
+			Type         string  `json:"type,omitempty"`
+			Text         string  `json:"text,omitempty"`
+			PartialJSON  string  `json:"partial_json,omitempty"`
+			Thinking     string  `json:"thinking,omitempty"`
+			Signature    string  `json:"signature,omitempty"`
+			StopReason   string  `json:"stop_reason,omitempty"`
+			StopSequence *string `json:"stop_sequence"`
+		}{
+			Type:         d.Type,
+			Text:         d.Text,
+			PartialJSON:  d.PartialJSON,
+			Thinking:     d.Thinking,
+			Signature:    d.Signature,
+			StopReason:   d.StopReason,
+			StopSequence: d.StopSequence,
+		})
+	}
+	type anthropicDeltaAlias AnthropicDelta
+	return json.Marshal(anthropicDeltaAlias(d))
 }
 
 // ---------------------------------------------------------------------------
@@ -995,10 +1055,13 @@ type ChatChoice struct {
 
 // ChatUsage holds token counts in Chat Completions format.
 type ChatUsage struct {
-	PromptTokens            int               `json:"prompt_tokens"`
-	CompletionTokens        int               `json:"completion_tokens"`
-	TotalTokens             int               `json:"total_tokens"`
-	PromptTokensDetails     *ChatTokenDetails `json:"prompt_tokens_details,omitempty"`
+	PromptTokens        int               `json:"prompt_tokens"`
+	CompletionTokens    int               `json:"completion_tokens"`
+	TotalTokens         int               `json:"total_tokens"`
+	PromptTokensDetails *ChatTokenDetails `json:"prompt_tokens_details,omitempty"`
+	// FORK-ANCHOR: chat-usage-deepseek-cache-fields（二开：解析 DeepSeek 非标准 prompt_cache_hit_tokens/miss_tokens）
+	PromptCacheHitTokens    *int              `json:"prompt_cache_hit_tokens,omitempty"`
+	PromptCacheMissTokens   *int              `json:"prompt_cache_miss_tokens,omitempty"`
 	CompletionTokensDetails *ChatTokenDetails `json:"completion_tokens_details,omitempty"`
 }
 

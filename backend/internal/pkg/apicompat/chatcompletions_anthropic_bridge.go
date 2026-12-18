@@ -206,36 +206,35 @@ func anthropicUserToChatMessages(raw json.RawMessage) ([]ChatMessage, error) {
 	}
 
 	var out []ChatMessage
-	var toolResultImageParts []ChatContentPart
+	var toolResultMediaParts []ChatContentPart
 
-	// tool_result → "tool" role messages, text extracted; images deferred.
+	// tool_result → "tool" role messages, text extracted; media deferred.
 	for _, b := range blocks {
 		if b.Type != "tool_result" {
 			continue
 		}
-		text, imageParts := convertToolResultOutput(b)
+		// FORK-ANCHOR: cc-anthropic-bridge-tool-result-id-required（二开：tool_result 缺 tool_use_id 直接报错，避免向 Chat 上游发无 tool_call_id 的 role=tool 消息）
+		if strings.TrimSpace(b.ToolUseID) == "" {
+			return nil, fmt.Errorf("tool_result missing tool_use_id")
+		}
+		text, mediaParts := ccAnthropicToolResultContent(b)
 		content, _ := json.Marshal(text)
 		out = append(out, ChatMessage{
 			Role:       "tool",
 			Content:    content,
 			ToolCallID: b.ToolUseID,
 		})
-		for _, ip := range imageParts {
-			toolResultImageParts = append(toolResultImageParts, ChatContentPart{
-				Type:     "image_url",
-				ImageURL: &ChatImageURL{URL: ip.ImageURL},
-			})
-		}
+		toolResultMediaParts = append(toolResultMediaParts, mediaParts...)
 	}
 
-	// Remaining text + image blocks → user message. The double-conversion path
+	// Remaining text + media blocks → user message. The double-conversion path
 	// (responsesContentPartsToChatContent) folds text-only content into a single
-	// string joined with "\n\n" and only uses the parts-array form when an image
-	// is present — strict chat upstreams reject array content — so the direct
+	// string joined with "\n\n" and only uses the parts-array form when a media
+	// part is present — strict chat upstreams reject array content — so the direct
 	// bridge preserves that folding.
 	var textParts []string
 	var parts []ChatContentPart
-	hasImage := false
+	hasMedia := false
 	for _, b := range blocks {
 		switch b.Type {
 		case "text":
@@ -244,21 +243,32 @@ func anthropicUserToChatMessages(raw json.RawMessage) ([]ChatMessage, error) {
 				parts = append(parts, ChatContentPart{Type: "text", Text: b.Text})
 			}
 		case "image":
-			if uri := anthropicImageToDataURI(b.Source); uri != "" {
-				hasImage = true
-				parts = append(parts, ChatContentPart{
-					Type:     "image_url",
-					ImageURL: &ChatImageURL{URL: uri},
-				})
+			// FORK-ANCHOR: cc-anthropic-bridge-image-file-id-source（二开：image source.type=file(file_id) 透传为 image_url.file_id）
+			if part := ccAnthropicImagePart(b.Source); part != nil {
+				hasMedia = true
+				parts = append(parts, *part)
+			} else {
+				textParts = append(textParts, ccAnthropicUnsupportedImageText)
+				parts = append(parts, ChatContentPart{Type: "text", Text: ccAnthropicUnsupportedImageText})
+			}
+		case "document":
+			// FORK-ANCHOR: cc-anthropic-bridge-document-block（二开：document 块转为 Chat file part，保留 base64/file_id 与标题）
+			if part := ccAnthropicDocumentPart(b); part != nil {
+				hasMedia = true
+				parts = append(parts, *part)
+			} else {
+				note := ccAnthropicDocumentFallbackText(b)
+				textParts = append(textParts, note)
+				parts = append(parts, ChatContentPart{Type: "text", Text: note})
 			}
 		}
 	}
-	if len(toolResultImageParts) > 0 {
-		hasImage = true
-		parts = append(parts, toolResultImageParts...)
+	if len(toolResultMediaParts) > 0 {
+		hasMedia = true
+		parts = append(parts, toolResultMediaParts...)
 	}
 
-	if !hasImage {
+	if !hasMedia {
 		if len(textParts) > 0 {
 			content, _ := json.Marshal(strings.Join(textParts, "\n\n"))
 			out = append(out, ChatMessage{Role: "user", Content: content})
@@ -273,6 +283,116 @@ func anthropicUserToChatMessages(raw json.RawMessage) ([]ChatMessage, error) {
 	out = append(out, ChatMessage{Role: "user", Content: content})
 
 	return out, nil
+}
+
+// FORK-ANCHOR: cc-anthropic-bridge-image-file-id-source（二开：CC 直桥 image 源支持 url/base64 与 file(file_id)；不可用时返回 nil 由调用方保留说明文本）
+func ccAnthropicImagePart(src *AnthropicImageSource) *ChatContentPart {
+	if src == nil {
+		return nil
+	}
+	if src.Type == "file" {
+		fileID := strings.TrimSpace(src.FileID)
+		if fileID == "" {
+			return nil
+		}
+		return &ChatContentPart{Type: "image_url", ImageURL: &ChatImageURL{FileID: fileID}}
+	}
+	if uri := anthropicImageToDataURI(src); uri != "" {
+		return &ChatContentPart{Type: "image_url", ImageURL: &ChatImageURL{URL: uri}}
+	}
+	return nil
+}
+
+// FORK-ANCHOR: cc-anthropic-bridge-document-block（二开：CC 直桥 document 块转为 Chat file part，base64 → file_data，file_id → file_id，title → filename）
+func ccAnthropicDocumentPart(b AnthropicContentBlock) *ChatContentPart {
+	if b.Source == nil {
+		return nil
+	}
+	file := &ChatFile{Filename: strings.TrimSpace(b.Title)}
+	switch b.Source.Type {
+	case "base64":
+		if strings.TrimSpace(b.Source.Data) == "" {
+			return nil
+		}
+		mediaType := strings.TrimSpace(b.Source.MediaType)
+		if mediaType == "" {
+			mediaType = "application/octet-stream"
+		}
+		file.FileData = "data:" + mediaType + ";base64," + b.Source.Data
+	case "file":
+		fileID := strings.TrimSpace(b.Source.FileID)
+		if fileID == "" {
+			return nil
+		}
+		file.FileID = fileID
+	default:
+		return nil
+	}
+	return &ChatContentPart{Type: "file", File: file}
+}
+
+const ccAnthropicUnsupportedImageText = "[image: unsupported source]"
+
+// FORK-ANCHOR: cc-anthropic-bridge-document-block（二开：不可转换的 document 保留可读说明文本，不静默丢弃）
+func ccAnthropicDocumentFallbackText(b AnthropicContentBlock) string {
+	if title := strings.TrimSpace(b.Title); title != "" {
+		return "[document: " + title + "]"
+	}
+	if b.Source != nil {
+		if url := strings.TrimSpace(b.Source.URL); url != "" {
+			return "[document: " + url + "]"
+		}
+	}
+	return "[document: unsupported source]"
+}
+
+// FORK-ANCHOR: cc-anthropic-bridge-tool-result-media-content（二开：tool_result 内 image file_id 与 document 保留为媒体分片；规则与共享 convertToolResultOutput 一致但仅用于 CC 直桥）
+func ccAnthropicToolResultContent(b AnthropicContentBlock) (string, []ChatContentPart) {
+	if len(b.Content) == 0 {
+		return formatAnthropicToolResultOutput("(empty)", b.IsError), nil
+	}
+
+	var s string
+	if err := json.Unmarshal(b.Content, &s); err == nil {
+		if s == "" {
+			s = "(empty)"
+		}
+		return formatAnthropicToolResultOutput(s, b.IsError), nil
+	}
+
+	var inner []AnthropicContentBlock
+	if err := json.Unmarshal(b.Content, &inner); err != nil {
+		return formatAnthropicToolResultOutput("(empty)", b.IsError), nil
+	}
+
+	var textParts []string
+	var mediaParts []ChatContentPart
+	for _, ib := range inner {
+		switch ib.Type {
+		case "text":
+			if ib.Text != "" {
+				textParts = append(textParts, ib.Text)
+			}
+		case "image":
+			if part := ccAnthropicImagePart(ib.Source); part != nil {
+				mediaParts = append(mediaParts, *part)
+			} else {
+				textParts = append(textParts, ccAnthropicUnsupportedImageText)
+			}
+		case "document":
+			if part := ccAnthropicDocumentPart(ib); part != nil {
+				mediaParts = append(mediaParts, *part)
+			} else {
+				textParts = append(textParts, ccAnthropicDocumentFallbackText(ib))
+			}
+		}
+	}
+
+	text := strings.Join(textParts, "\n\n")
+	if text == "" {
+		text = "(empty)"
+	}
+	return formatAnthropicToolResultOutput(text, b.IsError), mediaParts
 }
 
 // anthropicAssistantToChatMessages handles an Anthropic assistant message.
@@ -304,8 +424,9 @@ func anthropicAssistantToChatMessages(raw json.RawMessage) ([]ChatMessage, error
 			continue
 		}
 		args := "{}"
-		if len(b.Input) > 0 {
-			args = string(b.Input)
+		// FORK-ANCHOR: cc-anthropic-bridge-tool-input-object-request（二开：仅当 input 是合法 JSON 对象时才直传，null/数组/字符串/空白归一为 {}）
+		if trimmed := strings.TrimSpace(string(b.Input)); strings.HasPrefix(trimmed, "{") && json.Valid([]byte(trimmed)) {
+			args = trimmed
 		}
 		msg.ToolCalls = append(msg.ToolCalls, ChatToolCall{
 			ID:   b.ID,
@@ -443,6 +564,17 @@ func joinResponsesContentPartText(parts []ResponsesContentPart) string {
 // Non-streaming response: ChatCompletionsResponse → AnthropicResponse
 // ---------------------------------------------------------------------------
 
+// FORK-ANCHOR: cc-anthropic-bridge-message-id-prefix（二开：M→C 响应/消息 id 统一 msg_ 前缀；空 id 生成 msg_+hex）
+func anthropicMessageID(id string) string {
+	if trimmed := strings.TrimSpace(id); trimmed != "" {
+		if strings.HasPrefix(trimmed, "msg_") {
+			return trimmed
+		}
+		return "msg_" + trimmed
+	}
+	return "msg_" + strings.TrimPrefix(generateResponsesID(), "resp_")
+}
+
 // ChatCompletionsResponseToAnthropic converts a Chat Completions response
 // directly into an Anthropic Messages response, without materializing a
 // ResponsesResponse. It is semantically equivalent to composing
@@ -453,6 +585,8 @@ func ChatCompletionsResponseToAnthropic(resp *ChatCompletionsResponse, model str
 		Role:  "assistant",
 		Model: model,
 		Usage: chatUsageToAnthropicUsage(nil),
+		// FORK-ANCHOR: cc-anthropic-bridge-stop-sequence-present-response（二开：M→C 非流式响应始终输出 stop_sequence 键）
+		StopSequencePresent: true,
 	}
 
 	if resp != nil {
@@ -462,7 +596,14 @@ func ChatCompletionsResponseToAnthropic(resp *ChatCompletionsResponse, model str
 		}
 
 		if len(resp.Choices) > 0 {
+			// FORK-ANCHOR: cc-anthropic-bridge-nonstream-choice-zero（二开：非流式按 choice.Index==0 选择候选，全部非 0 时回退首元素）
 			choice := resp.Choices[0]
+			for _, candidate := range resp.Choices {
+				if candidate.Index == 0 {
+					choice = candidate
+					break
+				}
+			}
 			out.Content = chatMessageToAnthropicBlocks(choice.Message)
 			out.StopReason = AnthropicStopReasonPtr(chatFinishReasonToAnthropicStopReason(choice.FinishReason, out.Content))
 			// "length" → "max_tokens" is handled by chatFinishReasonToAnthropicStopReason;
@@ -482,11 +623,8 @@ func ChatCompletionsResponseToAnthropic(resp *ChatCompletionsResponse, model str
 	if AnthropicStopReasonString(out.StopReason) == "" {
 		out.StopReason = AnthropicStopReasonPtr(chatFinishReasonToAnthropicStopReason("", out.Content))
 	}
-	// The double-conversion path generates a response id when the upstream
-	// omits one (ChatCompletionsResponseToResponses); clients treat it as required.
-	if out.ID == "" {
-		out.ID = generateResponsesID()
-	}
+	// FORK-ANCHOR: cc-anthropic-bridge-message-id-prefix（二开：M→C 响应 id 统一 msg_ 前缀）
+	out.ID = anthropicMessageID(out.ID)
 
 	return out
 }
@@ -539,25 +677,35 @@ func chatMessageToAnthropicBlocks(message ChatMessage) []AnthropicContentBlock {
 		})
 	}
 	text = visibleText
+	// FORK-ANCHOR: cc-anthropic-bridge-refusal-visible-nonstream（二开：Chat message.refusal 转为可见 text 块，避免 refusal-only 响应被判空换号）
+	refusal := visibleOpenAIRefusal(message.Refusal)
 	// 不再把无正文响应的 reasoning 复制成可见 text；推理内容只保留在 thinking 块。
 	// FORK-ANCHOR: anthropic-chat-bridge-empty-text-only-when-no-blocks（二开：仅无可见文本且没有任何其它块时才追加空 text 占位）
-	// 仅 reasoning 已有 thinking 块、或有 tool_calls 时不再追加 Text 为空的 text 块；
-	// 完全无块（无 reasoning、无泄露 thinking、无 tool_calls）时保留单条空 text 占位。
-	if text != "" || (len(blocks) == 0 && len(message.ToolCalls) == 0) {
+	// 仅 reasoning 已有 thinking 块、或有 tool_calls、或有 refusal 文本时不再追加 Text 为空的 text 块；
+	// 完全无块（无 reasoning、无泄露 thinking、无 tool_calls、无 refusal）时保留单条空 text 占位。
+	if text != "" || (len(blocks) == 0 && len(message.ToolCalls) == 0 && refusal == "") {
 		blocks = append(blocks, AnthropicContentBlock{Type: "text", Text: text})
+	}
+	if refusal != "" {
+		blocks = append(blocks, AnthropicContentBlock{Type: "text", Text: refusal})
 	}
 
 	for _, toolCall := range message.ToolCalls {
+		// FORK-ANCHOR: cc-anthropic-bridge-nameless-tool-drop-nonstream（二开：缺 name 的 tool_call 不产出空 name 的 tool_use 块）
+		if strings.TrimSpace(toolCall.Function.Name) == "" {
+			continue
+		}
 		arguments := toolCall.Function.Arguments
 		if strings.TrimSpace(arguments) == "" {
 			arguments = "{}"
 		}
 		// FORK-ANCHOR: anthropic-tool-use-id-fallback-cc-nonstream（二开：非流式 CC 响应缺 tool_call id 时兜底生成非空 tool_use id）
+		// FORK-ANCHOR: cc-anthropic-bridge-tool-input-object-nonstream（二开：复用 anthropicToolUseInput 校验 arguments 为合法 JSON 对象，非法/非对象回退 {}）
 		blocks = append(blocks, AnthropicContentBlock{
 			Type:  "tool_use",
 			ID:    anthropicToolUseID(toolCall.ID),
 			Name:  toolCall.Function.Name,
-			Input: sanitizeAnthropicToolUseInput(toolCall.Function.Name, arguments),
+			Input: anthropicToolUseInput("", toolCall.Function.Name, arguments),
 		})
 	}
 
@@ -567,18 +715,26 @@ func chatMessageToAnthropicBlocks(message ChatMessage) []AnthropicContentBlock {
 // chatFinishReasonToAnthropicStopReason maps Chat Completions finish_reason to
 // Anthropic stop_reason.
 //
-//	"length"     → "max_tokens"
-//	"tool_calls" → "tool_use"
-//	other        → "end_turn" (or "tool_use" if tool_use blocks present)
+//	"length"         → "max_tokens"
+//	"content_filter" → "refusal"
+//	"tool_calls"     → "tool_use" (only when tool_use blocks are present, else "end_turn")
+//	other            → "end_turn" (or "tool_use" if tool_use blocks present)
 //
-// "stop", "content_filter", and unknown reasons all map to a completed response
+// "stop" and unknown reasons all map to a completed response
 // in the double-conversion path, which then derives stop_reason from the blocks.
 func chatFinishReasonToAnthropicStopReason(reason string, blocks []AnthropicContentBlock) string {
 	switch reason {
 	case "length":
 		return "max_tokens"
+	// FORK-ANCHOR: cc-anthropic-bridge-content-filter-refusal-nonstream（二开：content_filter 统一映射为 Anthropic refusal）
+	case "content_filter":
+		return "refusal"
 	case "tool_calls":
-		return "tool_use"
+		// FORK-ANCHOR: cc-anthropic-bridge-tool-calls-requires-tool-block（二开：只有实际产出 tool_use 块时才返回 tool_use）
+		if containsAnthropicToolUseBlock(blocks) {
+			return "tool_use"
+		}
+		return "end_turn"
 	default:
 		if containsAnthropicToolUseBlock(blocks) {
 			return "tool_use"
@@ -598,6 +754,10 @@ func chatUsageToAnthropicUsage(usage *ChatUsage) AnthropicUsage {
 	cacheCreationTokens := usage.PromptTokensDetails.cacheCreationInputTokens()
 	if usage.PromptTokensDetails != nil {
 		cachedTokens = usage.PromptTokensDetails.CachedTokens
+	}
+	// FORK-ANCHOR: cc-anthropic-bridge-deepseek-cache-usage（二开：无 prompt_tokens_details.cached_tokens 时回退 DeepSeek prompt_cache_hit_tokens）
+	if cachedTokens == 0 && usage.PromptCacheHitTokens != nil && *usage.PromptCacheHitTokens > 0 {
+		cachedTokens = *usage.PromptCacheHitTokens
 	}
 
 	inputTokens := usage.PromptTokens - cachedTokens - cacheCreationTokens
@@ -695,7 +855,8 @@ type ChatCompletionsToAnthropicStreamState struct {
 // NewChatCompletionsToAnthropicStreamState returns an initialized stream state.
 func NewChatCompletionsToAnthropicStreamState(model string) *ChatCompletionsToAnthropicStreamState {
 	return &ChatCompletionsToAnthropicStreamState{
-		ResponseID:        generateResponsesID(),
+		// FORK-ANCHOR: cc-anthropic-bridge-message-id-prefix（二开：流式默认响应 id 使用 msg_ 前缀）
+		ResponseID:        anthropicMessageID(""),
 		Model:             model,
 		Created:           time.Now().Unix(),
 		pendingTools:      make(map[int]*ccPendingToolCall),
@@ -736,6 +897,17 @@ func (s *ChatCompletionsToAnthropicStreamState) ccGuardEmitSpans(spans []ccTextS
 	return events
 }
 
+// FORK-ANCHOR: cc-anthropic-bridge-late-reasoning-drop（二开：reasoning 只允许在首个内容块之前到达；已有非 thinking 块或块索引>0 时视为 late reasoning 丢弃）
+func (s *ChatCompletionsToAnthropicStreamState) acceptsCCAnthropicReasoning() bool {
+	if s.ContentBlockIndex > 0 {
+		return false
+	}
+	if s.ContentBlockOpen && s.CurrentBlockType != "thinking" {
+		return false
+	}
+	return true
+}
+
 // ChatCompletionsChunkToAnthropicEvents converts one Chat Completions stream
 // chunk into zero or more Anthropic stream events, updating state as it goes.
 func ChatCompletionsChunkToAnthropicEvents(
@@ -746,7 +918,8 @@ func ChatCompletionsChunkToAnthropicEvents(
 		return nil
 	}
 	if chunk.ID != "" {
-		state.ResponseID = chunk.ID
+		// FORK-ANCHOR: cc-anthropic-bridge-message-id-prefix（二开：流式响应 id 规范 msg_ 前缀）
+		state.ResponseID = anthropicMessageID(chunk.ID)
 	}
 	if state.Model == "" && chunk.Model != "" {
 		state.Model = chunk.Model
@@ -774,8 +947,9 @@ func ChatCompletionsChunkToAnthropicEvents(
 			continue
 		}
 		// Reasoning content → thinking block.
+		// FORK-ANCHOR: cc-anthropic-bridge-late-reasoning-drop（二开：已有非 thinking 块开启或块索引>0 时丢弃迟到 reasoning，保持 thinking 为首块）
 		reasoning := choice.Delta.reasoningText()
-		if reasoning != nil && *reasoning != "" {
+		if reasoning != nil && *reasoning != "" && state.acceptsCCAnthropicReasoning() {
 			state.dupGuard.appendReasoning(*reasoning)
 			events = append(events, ensureCCAnthropicThinkingBlock(state)...)
 			if strings.TrimSpace(*reasoning) != "" {
@@ -790,6 +964,11 @@ func ChatCompletionsChunkToAnthropicEvents(
 		// Text content → text block；以思考标签开头的 tracing 内容由 guard 搬入 thinking。
 		if choice.Delta.Content != nil && *choice.Delta.Content != "" {
 			events = append(events, state.dupGuard.feed(state, *choice.Delta.Content)...)
+		}
+
+		// FORK-ANCHOR: cc-anthropic-bridge-refusal-visible-stream（二开：delta.refusal 走与正文相同的文本管线输出 text_delta）
+		if choice.Delta.Refusal != nil && strings.TrimSpace(*choice.Delta.Refusal) != "" {
+			events = append(events, state.dupGuard.feed(state, *choice.Delta.Refusal)...)
 		}
 
 		// Tool calls → tool_use blocks.
@@ -836,6 +1015,8 @@ func FinalizeChatCompletionsAnthropicStream(state *ChatCompletionsToAnthropicStr
 			Type: "message_delta",
 			Delta: &AnthropicDelta{
 				StopReason: stopReason,
+				// FORK-ANCHOR: cc-anthropic-bridge-stop-sequence-present-delta（二开：M→C message_delta 始终输出 stop_sequence 键）
+				StopSequencePresent: true,
 			},
 			Usage: &AnthropicUsage{
 				InputTokens:                     state.InputTokens,
@@ -950,7 +1131,8 @@ func ensureCCPendingToolCall(state *ChatCompletionsToAnthropicStreamState, idx i
 // name is known while keeping sibling parallel tools buffered. When force is
 // true (stream finalize or transition back to non-tool blocks), it closes the
 // active tool block and emits/closes every remaining buffered tool block in
-// toolOrder (using an empty name if a tool's name never arrived).
+// toolOrder; tools whose name never arrived are dropped (Anthropic tool_use
+// requires a non-empty name).
 func flushCCAnthropicToolBlocks(state *ChatCompletionsToAnthropicStreamState, force bool) []AnthropicStreamEvent {
 	var events []AnthropicStreamEvent
 	if !force {
@@ -977,6 +1159,11 @@ func flushCCAnthropicToolBlocks(state *ChatCompletionsToAnthropicStreamState, fo
 		if tool == nil || tool.Closed {
 			continue
 		}
+		// FORK-ANCHOR: cc-anthropic-bridge-nameless-tool-drop-stream（二开：收尾跳过缺 name 的挂起工具，不产出空 name 的 tool_use 块）
+		if !tool.NameSeen || strings.TrimSpace(tool.Name) == "" {
+			tool.Closed = true
+			continue
+		}
 		if !tool.Announced {
 			events = append(events, announceCCAnthropicToolBlock(state, idx, tool.CallID, tool.Name)...)
 		}
@@ -999,7 +1186,7 @@ func handleCCAnthropicToolCall(state *ChatCompletionsToAnthropicStreamState, too
 	if state.ContentBlockOpen && state.CurrentBlockType != "tool_use" {
 		events = append(events, closeCCAnthropicBlock(state)...)
 	}
-	state.HasToolCall = true
+	// FORK-ANCHOR: cc-anthropic-bridge-tool-use-flag-on-announce（二开：HasToolCall 改到真正 announce tool_use 块时置位，nameless 工具不误报 tool_use）
 
 	tool := ensureCCPendingToolCall(state, idx)
 	if tool.Closed {
@@ -1015,8 +1202,9 @@ func handleCCAnthropicToolCall(state *ChatCompletionsToAnthropicStreamState, too
 		state.pendingToolCallID[idx] = tool.CallID
 	}
 
-	if toolCall.Function.Name != "" {
-		tool.Name = toolCall.Function.Name
+	// FORK-ANCHOR: cc-anthropic-bridge-nameless-tool-drop-stream（二开：空白 name 不算 NameSeen，避免产出空白 name 的 tool_use 块）
+	if name := toolCall.Function.Name; strings.TrimSpace(name) != "" {
+		tool.Name = name
 		tool.NameSeen = true
 		state.toolName[idx] = tool.Name
 	}
@@ -1056,6 +1244,8 @@ func handleCCAnthropicToolCall(state *ChatCompletionsToAnthropicStreamState, too
 // buffered while the announcement was deferred or queued.
 func announceCCAnthropicToolBlock(state *ChatCompletionsToAnthropicStreamState, idx int, callID, name string) []AnthropicStreamEvent {
 	tool := ensureCCPendingToolCall(state, idx)
+	// FORK-ANCHOR: cc-anthropic-bridge-tool-use-flag-on-announce（二开：实际发出 tool_use 块时才置 HasToolCall，供 stop_reason 判定）
+	state.HasToolCall = true
 	blockIdx := state.ContentBlockIndex
 	state.toolBlockIndex[idx] = blockIdx
 	state.toolAnnounced[idx] = true
@@ -1182,8 +1372,15 @@ func ccFinishReasonToAnthropicStopReason(reason string, hasToolCall bool) string
 	switch reason {
 	case "length":
 		return "max_tokens"
+	// FORK-ANCHOR: cc-anthropic-bridge-content-filter-refusal-stream（二开：content_filter 统一映射为 Anthropic refusal）
+	case "content_filter":
+		return "refusal"
 	case "tool_calls":
-		return "tool_use"
+		// FORK-ANCHOR: cc-anthropic-bridge-tool-calls-requires-tool-block（二开：只有实际发出 tool_use 块时才返回 tool_use）
+		if hasToolCall {
+			return "tool_use"
+		}
+		return "end_turn"
 	case "stop":
 		if hasToolCall {
 			return "tool_use"

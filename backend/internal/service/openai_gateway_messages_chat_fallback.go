@@ -373,10 +373,22 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	usage := scan.Usage
 
 	if scan.Err != nil {
-		// FORK-ANCHOR: messages-cc-stream-error-failover（二开：HTTP 200 流内 error 且尚无正文时换号，与 responses chat fallback 一致；已写出正文保持原行为）
+		// FORK-ANCHOR: messages-cc-stream-error-failover（二开：HTTP 200 流内 error 且尚无正文时换号，与 responses chat fallback 一致；已写出正文时补发 error 事件）
 		var failure *ccStreamUpstreamError
-		if errors.As(scan.Err, &failure) && !clientOutputStarted && !c.Writer.Written() {
-			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, failure.Payload, failure.Message, upstreamModel, resp.Header)
+		if errors.As(scan.Err, &failure) {
+			if !clientOutputStarted && !c.Writer.Written() {
+				return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, failure.Payload, failure.Message, upstreamModel, resp.Header)
+			}
+			// FORK-ANCHOR: messages-cc-stream-error-after-output-sse（二开：已输出后流内错误写 Anthropic event: error；不写 message_stop，仍按流错误返回）
+			message := s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", failure.Payload, failure.Message)
+			// FORK-ANCHOR: messages-cc-stream-error-after-output-committed（二开：已输出/已写响应后流内错误已由本层告知客户端，标记响应已提交，避免 handler 再追加 generic error 帧）
+			MarkResponseCommitted(c)
+			if !clientDisconnected {
+				writeStreamHeaders()
+				if _, writeErr := fmt.Fprint(c.Writer, buildAnthropicStreamErrorSSE("api_error", message)); writeErr == nil {
+					c.Writer.Flush()
+				}
+			}
 		}
 		// Broken upstream read: skip finalization so no synthetic message_stop
 		// masks the truncation, and surface the error to flag usage incomplete

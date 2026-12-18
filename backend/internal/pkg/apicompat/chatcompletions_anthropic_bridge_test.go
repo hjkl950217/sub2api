@@ -363,7 +363,8 @@ func TestChatCompletionsResponseToAnthropic_TextOnly(t *testing.T) {
 	}
 
 	out := ChatCompletionsResponseToAnthropic(resp, "claude-sonnet-4-20250514")
-	require.Equal(t, "chatcmpl-1", out.ID)
+	// FORK-ANCHOR: cc-anthropic-bridge-message-id-prefix-test（二开：M→C 响应 id 规范为 msg_ 前缀）
+	require.Equal(t, "msg_chatcmpl-1", out.ID)
 	require.Equal(t, "claude-sonnet-4-20250514", out.Model)
 	require.Len(t, out.Content, 1)
 	require.Equal(t, "text", out.Content[0].Type)
@@ -932,27 +933,26 @@ func TestChatCompletionsToAnthropicStreamState_ToolCallArgsArriveBeforeName(t *t
 }
 
 func TestChatCompletionsToAnthropicStreamState_ToolCallNameNeverArrives(t *testing.T) {
-	// If the name never arrives, the tool is announced at finalize with an
-	// empty name (like the double-conversion path) so its arguments are not
-	// silently dropped — stop_reason still reports tool_use.
+	// If the name never arrives, the tool is dropped at finalize: Anthropic
+	// tool_use blocks require a non-empty name, so no block is emitted and
+	// stop_reason falls back to end_turn.
+	// FORK-ANCHOR: cc-anthropic-bridge-nameless-tool-drop-test（二开：缺 name 的流式工具调用不产出 tool_use 块）
 	events := collectAnthropicStreamEvents(t, []string{
 		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_anon","function":{"arguments":"{\"a\":1}"}}]}}]}`,
 		`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`,
 	})
 
-	tools := assembleToolUseBlocks(events)
-	require.Len(t, tools, 1)
-	require.Equal(t, "call_anon", tools[0].ID)
-	require.Equal(t, "", tools[0].Name)
-	require.JSONEq(t, `{"a":1}`, tools[0].Input)
+	require.Empty(t, assembleToolUseBlocks(events), "nameless tool 不得产出 tool_use 块")
+	for _, e := range events {
+		if e.Type == "message_delta" {
+			require.Equal(t, "end_turn", e.Delta.StopReason)
+		}
+	}
 
 	// Block lifecycle must stay balanced and terminate before message_stop.
 	types := anthropicEventTypes(events)
 	require.Equal(t, []string{
 		"message_start",
-		"content_block_start",
-		"content_block_delta",
-		"content_block_stop",
 		"message_delta",
 		"message_stop",
 	}, types)
@@ -1124,8 +1124,8 @@ func TestDirectBridge_NonStreamingMatchesDoubleConversion_EmptyChoices(t *testin
 }
 
 func TestChatCompletionsResponseToAnthropic_ContentFilterWithToolUse(t *testing.T) {
-	// content_filter (and unknown finish reasons) derive stop_reason from the
-	// blocks, like the double-conversion path.
+	// content_filter 统一映射为 Anthropic 的 refusal（覆盖 tool_use 优先规则），
+	// 与流式路径 ccFinishReasonToAnthropicStopReason 保持一致。
 	resp := &ChatCompletionsResponse{
 		ID:    "chatcmpl-cf",
 		Model: "deepseek-v4-pro",
@@ -1144,5 +1144,6 @@ func TestChatCompletionsResponseToAnthropic_ContentFilterWithToolUse(t *testing.
 	}
 
 	out := ChatCompletionsResponseToAnthropic(resp, "claude-sonnet-4-20250514")
-	require.Equal(t, "tool_use", AnthropicStopReasonString(out.StopReason))
+	// FORK-ANCHOR: cc-anthropic-bridge-content-filter-refusal-test（二开：content_filter 映射 refusal）
+	require.Equal(t, "refusal", AnthropicStopReasonString(out.StopReason))
 }

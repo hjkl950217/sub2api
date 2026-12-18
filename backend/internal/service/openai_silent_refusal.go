@@ -102,9 +102,15 @@ func (d *openAIChatSilentRefusalDetector) ObserveChatChunk(chunk apicompat.ChatC
 		}
 		// FORK-ANCHOR: silent-refusal-chat-chunk-reasoning-alias（二开：ObserveChatChunk
 		// 同时识别 reasoning_content 与 reasoning 别名，与 observeChatChoicesPayload
-		// 的字段集合对齐，避免仅含别名的推理流被误判为静默拒绝。）
-		if delta.ReasoningContent != nil || delta.Reasoning != nil {
+		// 的字段集合对齐；空串/纯空白不算已产出。apicompat.ChatDelta.reasoningText
+		// 未导出，这里按同样字段集合直接判断非空白值。）
+		if (delta.ReasoningContent != nil && strings.TrimSpace(*delta.ReasoningContent) != "") ||
+			(delta.Reasoning != nil && strings.TrimSpace(*delta.Reasoning) != "") {
 			d.sawReasoning = true
+		}
+		// FORK-ANCHOR: silent-refusal-chat-chunk-refusal-output（二开：refusal 作为可见 text 输出，计入已产出）
+		if delta.Refusal != nil && strings.TrimSpace(*delta.Refusal) != "" {
+			d.sawContent = true
 		}
 		if len(delta.ToolCalls) > 0 {
 			d.sawToolCall = true
@@ -180,10 +186,15 @@ func (d *openAIChatSilentRefusalDetector) observeChatChoicesPayload(payload []by
 		if delta.Get("function_call").Exists() {
 			d.sawFunctionCall = true
 		}
-		if delta.Get("reasoning").Exists() ||
-			delta.Get("reasoning_content").Exists() ||
-			delta.Get("reasoning_summary").Exists() {
+		// FORK-ANCHOR: silent-refusal-chat-chunk-reasoning-alias（二开：payload 侧 reasoning 判断改为字符串值非空，空串不算已产出）
+		if strings.TrimSpace(delta.Get("reasoning").String()) != "" ||
+			strings.TrimSpace(delta.Get("reasoning_content").String()) != "" ||
+			strings.TrimSpace(delta.Get("reasoning_summary").String()) != "" {
 			d.sawReasoning = true
+		}
+		// FORK-ANCHOR: silent-refusal-chat-chunk-refusal-output（二开：payload 侧 refusal 非空同样计入已产出）
+		if refusal := delta.Get("refusal"); refusal.Exists() && strings.TrimSpace(refusal.String()) != "" {
+			d.sawContent = true
 		}
 	}
 }

@@ -390,6 +390,24 @@ func (s *OpenAIGatewayService) scanCCStream(
 
 	// pendingData 缓存解析失败、等待后续 data 行拼接的帧内容。
 	var pendingData []string
+	// FORK-ANCHOR: cc-scan-pending-bad-frame-recovery（二开：pendingData 行数/字节上限，防止无空行时坏帧无限增长）
+	const (
+		ccPendingDataMaxLines = 64
+		ccPendingDataMaxBytes = 4 * 1024 * 1024
+	)
+	pendingDataBytes := func() int {
+		size := 0
+		for _, line := range pendingData {
+			size += len(line) + 1
+		}
+		return size
+	}
+	droppingPendingWarn := func(reason string) {
+		logger.L().Warn(logPrefix+": "+reason,
+			zap.String("request_id", requestID),
+			zap.Int("pending_lines", len(pendingData)),
+		)
+	}
 	flushPending := func() (stop bool) {
 		if len(pendingData) == 0 {
 			return false
@@ -437,9 +455,25 @@ func (s *OpenAIGatewayService) scanCCStream(
 			stop, parsed, _ := handlePayload(strings.Join(pendingData, "\n"))
 			if stop || parsed {
 				pendingData = pendingData[:0]
+				if stop {
+					break
+				}
+				continue
 			}
-			if stop {
-				break
+			// FORK-ANCHOR: cc-scan-pending-bad-frame-recovery（二开：拼接仍失败时先尝试把当前行当独立帧解析，坏行后漏发空行也能恢复后续正常 chunk）
+			stop, parsed, _ = handlePayload(payload)
+			if stop || parsed {
+				droppingPendingWarn("dropping unparseable pending chat stream frame")
+				pendingData = pendingData[:0]
+				if stop {
+					break
+				}
+				continue
+			}
+			// 当前行单独也解析失败：保留累积，但超过上限时丢弃，避免无空行时无限增长。
+			if len(pendingData) > ccPendingDataMaxLines || pendingDataBytes() > ccPendingDataMaxBytes {
+				droppingPendingWarn("dropping oversized pending chat stream frame")
+				pendingData = pendingData[:0]
 			}
 			continue
 		}
@@ -452,6 +486,11 @@ func (s *OpenAIGatewayService) scanCCStream(
 		}
 		// 单行解析失败：可能是多行 data 帧的第一行，先缓存等后续行拼接。
 		pendingData = append(pendingData, payload)
+		// FORK-ANCHOR: cc-scan-pending-bad-frame-recovery（二开：单行即超限时直接丢弃，避免巨行常驻 pendingData）
+		if len(pendingData) > ccPendingDataMaxLines || pendingDataBytes() > ccPendingDataMaxBytes {
+			droppingPendingWarn("dropping oversized pending chat stream frame")
+			pendingData = pendingData[:0]
+		}
 	}
 	// 流结束时收尾残留的多行帧；仍解析失败则记 warn（数据已无法恢复）。
 	flushPending()

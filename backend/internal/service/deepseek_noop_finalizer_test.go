@@ -280,8 +280,12 @@ func TestDeepSeekNoopFinalizerResponseContract(t *testing.T) {
 			require.NotContains(t, output, "echo 5")
 			require.Contains(t, output, "核验已结束。")
 			wantStop := "end_turn"
-			if tt.finish == "length" {
+			switch tt.finish {
+			case "length":
 				wantStop = "max_tokens"
+			case "content_filter":
+				// FORK-ANCHOR: cc-anthropic-bridge-content-filter-refusal-test（二开：content_filter 统一映射为 Anthropic refusal）
+				wantStop = "refusal"
 			}
 			require.Contains(t, output, `"stop_reason":"`+wantStop+`"`)
 			if tt.wantNotice {
