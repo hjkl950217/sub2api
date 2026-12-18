@@ -658,7 +658,7 @@ func TestChatCompletionsToResponses_EmptyContentNeverNull(t *testing.T) {
 	}
 }
 
-func TestChatCompletionsResponseToResponses_DeepSeekReasoningOnlyFallsBackToMessageText(t *testing.T) {
+func TestChatCompletionsResponseToResponses_DeepSeekReasoningOnlyDoesNotFallBackToMessageText(t *testing.T) {
 	content := json.RawMessage(`""`)
 	resp := &ChatCompletionsResponse{
 		ID:     "chatcmpl_deepseek_reasoning_only",
@@ -677,11 +677,11 @@ func TestChatCompletionsResponseToResponses_DeepSeekReasoningOnlyFallsBackToMess
 
 	out := ChatCompletionsResponseToResponses(resp, "deepseek-reasoner", nil, nil, false, nil)
 
-	require.Len(t, out.Output, 2)
+	// 二开：reasoning-only 回复不再复制成可见正文，思考内容只保留在 reasoning 项。
+	require.Len(t, out.Output, 1)
 	require.Equal(t, "reasoning", out.Output[0].Type)
-	require.Equal(t, "message", out.Output[1].Type)
-	require.Len(t, out.Output[1].Content, 1)
-	assert.Equal(t, "reasoning-only answer", out.Output[1].Content[0].Text)
+	require.Len(t, out.Output[0].Summary, 1)
+	assert.Equal(t, "reasoning-only answer", out.Output[0].Summary[0].Text)
 }
 
 func TestChatCompletionsResponseToResponses_DeepSeekReasoningToolCallDoesNotFallbackToMessageText(t *testing.T) {
@@ -1135,7 +1135,16 @@ func TestChatCompletionsToResponses_ToolArrayContent(t *testing.T) {
 	require.Len(t, items, 3)
 	assert.Equal(t, "function_call_output", items[2].Type)
 	assert.Equal(t, "call_1", items[2].CallID)
-	assert.Equal(t, "image width: 100; image height: 200", items[2].Output)
+
+	var parts []ResponsesContentPart
+	require.NoError(t, json.Unmarshal(items[2].outputRaw, &parts))
+	require.Len(t, parts, 3)
+	assert.Equal(t, "input_text", parts[0].Type)
+	assert.Equal(t, "image width: 100", parts[0].Text)
+	assert.Equal(t, "input_image", parts[1].Type)
+	assert.Equal(t, "data:image/png;base64,ignored", parts[1].ImageURL)
+	assert.Equal(t, "input_text", parts[2].Type)
+	assert.Equal(t, "; image height: 200", parts[2].Text)
 }
 
 func TestResponsesToChatCompletions_Incomplete(t *testing.T) {

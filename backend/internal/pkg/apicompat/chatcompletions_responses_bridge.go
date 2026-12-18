@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -1423,7 +1424,9 @@ func ChatCompletionsResponseToResponses(resp *ChatCompletionsResponse, model str
 	}
 
 	if len(resp.Choices) > 0 {
-		choice := resp.Choices[0]
+		// FORK-ANCHOR: cc-responses-bridge-single-choice（二开：非流式多候选
+		// 与流式一致，只取 index 0 的候选；数组顺序不保证按 index 排列。）
+		choice := pickChoiceZero(resp.Choices)
 		out.Output = chatMessageToResponsesOutput(choice.Message, customTools, functionTools, toolSearch, namespaceTools)
 		if choice.FinishReason == "length" {
 			out.Status = "incomplete"
@@ -1446,6 +1449,17 @@ func chatServiceTier(resp *ChatCompletionsResponse) string {
 	return resp.ServiceTier
 }
 
+// pickChoiceZero 返回 index 0 的候选；没有 index 0 时退回第一个候选。
+// FORK-ANCHOR: cc-responses-bridge-single-choice（二开：单输出转换固定取候选 0）
+func pickChoiceZero(choices []ChatChoice) ChatChoice {
+	for _, choice := range choices {
+		if choice.Index == 0 {
+			return choice
+		}
+	}
+	return choices[0]
+}
+
 func chatMessageToResponsesOutput(message ChatMessage, customTools, functionTools map[string]bool, toolSearch bool, namespaceTools map[string]NamespacedToolName) []ResponsesOutput {
 	var outputs []ResponsesOutput
 	reasoning := message.reasoningText()
@@ -1461,10 +1475,32 @@ func chatMessageToResponsesOutput(message ChatMessage, customTools, functionTool
 	}
 
 	text := chatMessageContentText(message.Content)
-	if text == "" && strings.TrimSpace(reasoning) != "" && len(message.ToolCalls) == 0 {
-		text = reasoning
+	// FORK-ANCHOR: cc-responses-bridge-reasoning-dup-guard（二开：整段 reasoning
+	// 被上游原样复制进 content 时不再产出可见 message 项，与 Messages→Chat 直桥一致。）
+	duplicatedReasoning := reasoning != "" && text == reasoning
+	var visible string
+	var leakedThinking []string
+	if !duplicatedReasoning {
+		// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（非流式正文里的
+		// <thinking>/<think>/<analysis>/<reasoning> 标签内容改走 reasoning 项，不再进入
+		// 可见 output_text；标签片段按顺序排在 message 项之前。）
+		visible, leakedThinking = ccSplitThinkingTagsFromText(text)
 	}
-	if text != "" || len(message.ToolCalls) == 0 {
+	text = visible
+	// FORK-ANCHOR: cc-anthropic-bridge-reasoning-copy-guard（二开：不再把
+	// reasoning-only 回复复制成可见正文。思考内容只出现在 reasoning 项里，
+	// 与 Messages→Chat 直桥的非流式行为保持一致。）
+	for _, leaked := range leakedThinking {
+		outputs = append(outputs, ResponsesOutput{
+			Type: "reasoning",
+			ID:   generateItemID(),
+			Summary: []ResponsesSummary{{
+				Type: "summary_text",
+				Text: leaked,
+			}},
+		})
+	}
+	if text != "" {
 		outputs = append(outputs, ResponsesOutput{
 			Type: "message",
 			ID:   generateItemID(),
@@ -1650,11 +1686,27 @@ type ChatCompletionsToResponsesStreamState struct {
 	Text      strings.Builder
 	Reasoning strings.Builder
 
-	// Tool-call lifecycle, keyed by the upstream tool_call index.
+	// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（流式正文思考标签守卫）
+	// textGuard 把正文里 <thinking> 等标签包裹的内容改道到 reasoning 摘要项；
+	// textGuardDiverted 记录守卫是否搬出过思考片段，避免把纯标签正文再当作
+	// reasoning-only 回复复制成可见文本（见 synthesizeChatReasoningFallbackMessage）。
+	textGuard         ccTextGuard
+	textGuardDiverted bool
+
+	// FORK-ANCHOR: cc-responses-bridge-reasoning-dup-guard（二开：流式重复推理
+	// 守卫，上游把整段 reasoning 原样复制进 content 时不再作为可见正文重复输出。）
+	dupGuard ccReasoningDuplicateGuard
+
+	// Tool-call lifecycle, keyed by the normalized tool slot. Upstream
+	// tool_call indexes are mapped to dense slots in first-seen order.
 	ToolCalls           map[int]*ChatToolCall
 	ToolItemIDs         map[int]string
 	ToolOutputIndex     map[int]int
 	toolArgumentBuffers map[int]*strings.Builder
+	// FORK-ANCHOR: responses-chat-tool-index-contiguous（二开：上游 Chat
+	// tool_calls[].index 映射为按出现顺序从 0 连续分配的槽位，避免空洞/非零起始
+	// 导致收尾遍历漏掉工具调用）
+	toolCallSlots map[int]int
 
 	// CustomTools 是客户端请求中 custom/freeform 工具的名字集合（见
 	// CustomToolNames）。命中的调用按 custom_tool_call 生命周期下发，codex 才能
@@ -1736,15 +1788,29 @@ func (state *ChatCompletionsToResponsesStreamState) ValidateToolCallArguments() 
 }
 
 // chatToolCallSlot picks the state slot for a streamed tool-call delta.
-// Standard upstreams send an index, which is used as is. Google AI Studio's
-// OpenAI-compatible endpoint omits it and streams each parallel call whole,
-// with its own id, in its own chunk; defaulting to 0 merged those calls into
-// one invalid JSON argument string. Without an index, a delta continues the
-// last call when it has no id or repeats that call's id, and otherwise opens
-// the next slot (slots stay contiguous, as closeChatToolItems expects).
+// Standard upstreams send an index; it is normalized to a dense slot in
+// first-seen order instead of being used as the slot as-is, so upstream
+// indexes that start at a non-zero value or leave gaps (for example 1, 3)
+// still let closeChatToolItems and chatOutput walk every call. The same
+// upstream index keeps the same slot across chunks. Google AI Studio's
+// OpenAI-compatible endpoint omits the index and streams each parallel call
+// whole, with its own id, in its own chunk; defaulting to 0 merged those calls
+// into one invalid JSON argument string. Without an index, a delta continues
+// the last call when it has no id or repeats that call's id, and otherwise
+// opens the next slot (slots stay contiguous, as closeChatToolItems expects).
+// FORK-ANCHOR: responses-chat-tool-index-contiguous（二开：按工具出现顺序分配
+// 连续槽位，映射保留同一上游 index 跨 chunk 的增量）
 func chatToolCallSlot(state *ChatCompletionsToResponsesStreamState, toolCall ChatToolCall) int {
 	if toolCall.Index != nil {
-		return *toolCall.Index
+		if slot, ok := state.toolCallSlots[*toolCall.Index]; ok {
+			return slot
+		}
+		slot := len(state.ToolCalls)
+		if state.toolCallSlots == nil {
+			state.toolCallSlots = make(map[int]int)
+		}
+		state.toolCallSlots[*toolCall.Index] = slot
+		return slot
 	}
 	last := len(state.ToolCalls) - 1
 	if last >= 0 {
@@ -1787,12 +1853,18 @@ func ChatCompletionsChunkToResponsesEvents(
 	events = append(events, ensureChatToResponsesCreated(state)...)
 
 	for _, choice := range chunk.Choices {
+		// FORK-ANCHOR: cc-responses-bridge-single-choice（多候选防护：只处理候选 0
+		// 的正文、推理、工具调用与 finish_reason，避免多个候选交错拼接进同一响应。）
+		if choice.Index != 0 {
+			continue
+		}
 		// Reasoning is emitted as its own output item and must be opened
 		// (output_item.added + reasoning_summary_part.added) before the first
 		// delta, otherwise a strict client discards the delta. The leading
 		// empty-string reasoning delta upstreams send is filtered out.
 		reasoning := choice.Delta.reasoningText()
 		if reasoning != nil && *reasoning != "" {
+			state.dupGuard.appendReasoning(*reasoning)
 			events = append(events, ensureChatReasoningItem(state)...)
 			_, _ = state.Reasoning.WriteString(*reasoning)
 			// Once another output item has started the reasoning item is sealed
@@ -1809,29 +1881,26 @@ func ChatCompletionsChunkToResponsesEvents(
 			}
 		}
 		if choice.Delta.Content != nil && *choice.Delta.Content != "" {
-			// First real content closes the reasoning item, then opens the
-			// message item and its output_text content part.
-			events = append(events, closeChatReasoningItem(state)...)
-			events = append(events, ensureChatToResponsesMessageItem(state)...)
-			events = append(events, ensureChatToResponsesTextPart(state)...)
-			_, _ = state.Text.WriteString(*choice.Delta.Content)
-			events = append(events, chatToResponsesEvent(state, "response.output_text.delta", &ResponsesStreamEvent{
-				OutputIndex:  state.MessageIndex,
-				ContentIndex: 0,
-				Delta:        *choice.Delta.Content,
-				ItemID:       state.MessageItemID,
-			}))
+			// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（流式正文先过
+			// 思考标签守卫：thinking 片段走 reasoning 摘要增量，text 片段走
+			// output_text；首个可见文本仍先关闭 reasoning 项再开 message 项。）
+			// FORK-ANCHOR: cc-responses-bridge-reasoning-dup-guard（二开：正文先过
+			// 重复推理守卫，确认不是 reasoning 复制后再交给思考标签守卫。）
+			events = append(events, state.ccResponsesDupFeed(*choice.Delta.Content)...)
 		}
 		for _, toolCall := range choice.Delta.ToolCalls {
+			// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（工具调用前释放守卫缓冲）
+			events = append(events, state.ccResponsesDupFlush()...)
+			events = append(events, state.ccResponsesEmitSpans(state.textGuard.finish())...)
 			idx := chatToolCallSlot(state, toolCall)
 			stored, ok := state.ToolCalls[idx]
 			if !ok {
 				// A tool call closes any open reasoning item first.
 				events = append(events, closeChatReasoningItem(state)...)
 				copyCall := toolCall
-				if copyCall.ID == "" {
-					copyCall.ID = generateItemID()
-				}
+				// FORK-ANCHOR: cc-responses-bridge-tool-call-id-consistent（二开：
+				// 首个 chunk 缺 id 时不再先填占位 id，而是在宣告前等真实 id 到达；
+				// 若流结束仍无 id，由 announceChatToolItem 统一生成占位 id。）
 				copyCall.Type = "function"
 				// Arguments are accumulated by the shared block below so the
 				// emitted delta and the stored value stay in sync. Some upstreams
@@ -1855,7 +1924,7 @@ func ChatCompletionsChunkToResponsesEvents(
 			events = append(events, announceChatToolItem(state, idx, stored, false)...)
 			if toolCall.Function.Arguments != "" {
 				stored.Function.Arguments = appendIndexedStreamString(&state.toolArgumentBuffers, idx, stored.Function.Arguments, toolCall.Function.Arguments)
-				// 未宣告（名字未到）时仅累积，宣告时统一补发；custom 调用的
+				// 未宣告（名字或 id 未到）时仅累积，宣告时统一补发；custom 调用的
 				// arguments 是包裹 input 的 JSON 片段，无法增量还原为自由文本
 				// 输入，缓冲整份 arguments 收尾时一次性下发（见 closeChatToolItems）；
 				// tool_search 调用同样收尾时随 output_item.done 全量下发。
@@ -1885,6 +1954,13 @@ func FinalizeChatCompletionsResponsesStream(state *ChatCompletionsToResponsesStr
 	}
 	var events []ResponsesStreamEvent
 	events = append(events, ensureChatToResponsesCreated(state)...)
+
+	// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（流结束先释放守卫缓冲，
+	// 再关闭 reasoning / message / tool 项）
+	// FORK-ANCHOR: cc-responses-bridge-reasoning-dup-guard（二开：流结束先释放
+	// 重复推理守卫缓冲，再交给思考标签守卫收尾）
+	events = append(events, state.ccResponsesDupFlush()...)
+	events = append(events, state.ccResponsesEmitSpans(state.textGuard.finish())...)
 
 	// Close a reasoning item that never transitioned to content (reasoning-only
 	// or empty completion).
@@ -1951,6 +2027,60 @@ func FinalizeChatCompletionsResponsesStream(state *ChatCompletionsToResponsesStr
 		},
 	}))
 	return events
+}
+
+// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（思考标签片段的 Responses 映射）
+// ccResponsesEmitSpans 把思考标签守卫输出的文本片段映射到 Responses 事件：
+// thinking 片段写入 reasoning 摘要项，text 片段写入 message 的 output_text。
+// thinking 片段在 reasoning 项已封口后只累积进 state.Reasoning（随终止事件下发），
+// 不再为已关闭的项发增量；text 片段先关闭 reasoning 项再开 message 项。
+func (state *ChatCompletionsToResponsesStreamState) ccResponsesEmitSpans(spans []ccTextSpan) []ResponsesStreamEvent {
+	var events []ResponsesStreamEvent
+	for _, span := range spans {
+		if span.Text == "" {
+			continue
+		}
+		if span.Kind == ccTextSpanThinking {
+			state.textGuardDiverted = true
+			events = append(events, ensureChatReasoningItem(state)...)
+			_, _ = state.Reasoning.WriteString(span.Text)
+			if state.ReasoningOpen {
+				events = append(events, chatToResponsesEvent(state, "response.reasoning_summary_text.delta", &ResponsesStreamEvent{
+					OutputIndex:  state.ReasoningIndex,
+					SummaryIndex: 0,
+					Delta:        span.Text,
+					ItemID:       state.ReasoningItemID,
+				}))
+			}
+			continue
+		}
+		events = append(events, closeChatReasoningItem(state)...)
+		events = append(events, ensureChatToResponsesMessageItem(state)...)
+		events = append(events, ensureChatToResponsesTextPart(state)...)
+		_, _ = state.Text.WriteString(span.Text)
+		events = append(events, chatToResponsesEvent(state, "response.output_text.delta", &ResponsesStreamEvent{
+			OutputIndex:  state.MessageIndex,
+			ContentIndex: 0,
+			Delta:        span.Text,
+			ItemID:       state.MessageItemID,
+		}))
+	}
+	return events
+}
+
+// FORK-ANCHOR: cc-responses-bridge-reasoning-dup-guard（二开：流式重复推理守卫
+// 的 Responses 出口。只有守卫放行的正文才交给思考标签守卫，再映射成 Responses
+// 事件；与 reasoning 完全相同的整段正文在 flush 时丢弃。）
+func (state *ChatCompletionsToResponsesStreamState) ccResponsesDupFeed(text string) []ResponsesStreamEvent {
+	return ccReasoningDupFeed(&state.dupGuard, text, func(s string) []ResponsesStreamEvent {
+		return state.ccResponsesEmitSpans(state.textGuard.feed(s))
+	})
+}
+
+func (state *ChatCompletionsToResponsesStreamState) ccResponsesDupFlush() []ResponsesStreamEvent {
+	return ccReasoningDupFlush(&state.dupGuard, func(s string) []ResponsesStreamEvent {
+		return state.ccResponsesEmitSpans(state.textGuard.feed(s))
+	})
 }
 
 func ensureChatToResponsesCreated(state *ChatCompletionsToResponsesStreamState) []ResponsesStreamEvent {
@@ -2035,30 +2165,10 @@ func closeChatReasoningItem(state *ChatCompletionsToResponsesStreamState) []Resp
 }
 
 func synthesizeChatReasoningFallbackMessage(state *ChatCompletionsToResponsesStreamState) []ResponsesStreamEvent {
-	if state == nil ||
-		state.MessageItemID != "" ||
-		state.Text.Len() > 0 ||
-		state.Reasoning.Len() == 0 ||
-		len(state.ToolCalls) > 0 {
-		return nil
-	}
-
-	text := state.Reasoning.String()
-	if strings.TrimSpace(text) == "" {
-		return nil
-	}
-
-	var events []ResponsesStreamEvent
-	events = append(events, ensureChatToResponsesMessageItem(state)...)
-	events = append(events, ensureChatToResponsesTextPart(state)...)
-	_, _ = state.Text.WriteString(text)
-	events = append(events, chatToResponsesEvent(state, "response.output_text.delta", &ResponsesStreamEvent{
-		OutputIndex:  state.MessageIndex,
-		ContentIndex: 0,
-		Delta:        text,
-		ItemID:       state.MessageItemID,
-	}))
-	return events
+	// FORK-ANCHOR: cc-anthropic-bridge-reasoning-copy-guard（二开：不再把
+	// reasoning-only 回复复制成可见正文。思考内容只出现在 reasoning 项里，
+	// 与 Messages→Chat 直桥的非流式行为保持一致。）
+	return nil
 }
 
 func ensureChatToResponsesMessageItem(state *ChatCompletionsToResponsesStreamState) []ResponsesStreamEvent {
@@ -2103,6 +2213,15 @@ func announceChatToolItem(
 ) []ResponsesStreamEvent {
 	if state.toolAnnounced[idx] {
 		return nil
+	}
+	// FORK-ANCHOR: cc-responses-bridge-tool-call-id-consistent（二开：call_id
+	// 在 added/delta/done 中必须一致。真实 id 未到时不宣告，避免先用占位 id
+	// 发出 output_item.added、后续又被真实 id 覆盖；收尾时仍为空才生成占位 id。）
+	if !force && stored.ID == "" {
+		return nil
+	}
+	if stored.ID == "" {
+		stored.ID = generateItemID()
 	}
 	if !force && stored.Function.Name == "" && (len(state.CustomTools) > 0 || len(state.FunctionTools) > 0 || state.ToolSearchDeclared || len(state.NamespaceTools) > 0) {
 		return nil
@@ -2261,20 +2380,35 @@ func closeChatToolItems(state *ChatCompletionsToResponsesStreamState) []Response
 	return events
 }
 
+// FORK-ANCHOR: cc-responses-bridge-chat-output-index-order（二开：终止输出的
+// output 数组按已分配的 output_index 排序，保证正文晚于工具调用到达时数组位置
+// 与流事件里的 output_index 一致；未流式打开过的迟到推理仍排在前面。）
 func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutput {
-	var outputs []ResponsesOutput
-	if state.Reasoning.Len() > 0 {
-		outputs = append(outputs, ResponsesOutput{
+	type outputEntry struct {
+		outputIndex int
+		output      ResponsesOutput
+	}
+	var entries []outputEntry
+	// 只有空白的占位推理不产出 reasoning 项。
+	if strings.TrimSpace(state.Reasoning.String()) != "" {
+		// 未以 output_item 流式发出过的迟到思考没有分配 output_index，保持在最前。
+		outputIndex := -1
+		if state.ReasoningItemID != "" {
+			outputIndex = state.ReasoningIndex
+		}
+		entries = append(entries, outputEntry{outputIndex: outputIndex, output: ResponsesOutput{
 			Type: "reasoning",
 			ID:   generateItemID(),
 			Summary: []ResponsesSummary{{
 				Type: "summary_text",
 				Text: state.Reasoning.String(),
 			}},
-		})
+		}})
 	}
-	if state.MessageItemID != "" || len(state.ToolCalls) == 0 {
-		outputs = append(outputs, ResponsesOutput{
+	// FORK-ANCHOR: cc-anthropic-bridge-reasoning-copy-guard（二开：只有真正写出
+	// 过可见文本时才产出 message 项；reasoning-only 回复不再合成空 message）
+	if state.MessageItemID != "" {
+		entries = append(entries, outputEntry{outputIndex: state.MessageIndex, output: ResponsesOutput{
 			Type: "message",
 			ID:   nonEmpty(state.MessageItemID, generateItemID()),
 			Role: "assistant",
@@ -2283,7 +2417,7 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 				Text: state.Text.String(),
 			}},
 			Status: "completed",
-		})
+		}})
 	}
 	for i := 0; i < len(state.ToolCalls); i++ {
 		toolCall, ok := state.ToolCalls[i]
@@ -2294,12 +2428,13 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 		if strings.TrimSpace(arguments) == "" {
 			arguments = "{}"
 		}
+		var item ResponsesOutput
 		if state.toolIsCustom[i] {
 			name, namespace := customNameForStreamTool(state, toolCall.Function.Name), ""
 			if ns, ok := state.toolNamespace[i]; ok {
 				name, namespace = ns.Name, ns.Namespace
 			}
-			outputs = append(outputs, ResponsesOutput{
+			item = ResponsesOutput{
 				Type:      "custom_tool_call",
 				ID:        generateItemID(),
 				CallID:    toolCall.ID,
@@ -2307,32 +2442,38 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 				Namespace: namespace,
 				Input:     extractCustomToolCallInput(arguments),
 				Status:    "completed",
-			})
-			continue
-		}
-		if state.toolIsToolSearch[i] {
-			outputs = append(outputs, ResponsesOutput{
+			}
+		} else if state.toolIsToolSearch[i] {
+			item = ResponsesOutput{
 				Type:      "tool_search_call",
 				ID:        generateItemID(),
 				CallID:    toolCall.ID,
 				Arguments: arguments,
 				Status:    "completed",
-			})
-			continue
+			}
+		} else {
+			name, namespace := toolCall.Function.Name, ""
+			if ns, ok := state.toolNamespace[i]; ok {
+				name, namespace = ns.Name, ns.Namespace
+			}
+			item = ResponsesOutput{
+				Type:      "function_call",
+				ID:        generateItemID(),
+				CallID:    toolCall.ID,
+				Name:      name,
+				Namespace: namespace,
+				Arguments: arguments,
+				Status:    "completed",
+			}
 		}
-		name, namespace := toolCall.Function.Name, ""
-		if ns, ok := state.toolNamespace[i]; ok {
-			name, namespace = ns.Name, ns.Namespace
-		}
-		outputs = append(outputs, ResponsesOutput{
-			Type:      "function_call",
-			ID:        generateItemID(),
-			CallID:    toolCall.ID,
-			Name:      name,
-			Namespace: namespace,
-			Arguments: arguments,
-			Status:    "completed",
-		})
+		entries = append(entries, outputEntry{outputIndex: state.ToolOutputIndex[i], output: item})
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		return entries[i].outputIndex < entries[j].outputIndex
+	})
+	outputs := make([]ResponsesOutput, 0, len(entries))
+	for _, entry := range entries {
+		outputs = append(outputs, entry.output)
 	}
 	return outputs
 }

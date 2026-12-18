@@ -314,6 +314,11 @@ type ccStreamScanState struct {
 // emit 回调做各自的协议转换与写出。读错误按既有约定过滤 context 取消类噪声后
 // 记入 Warn 日志。account 与 upstreamModel 用于在解析成 chunk 之前对原始 SSE 行
 // 做 Ollama Cloud DeepSeek reasoning 归一化（未命中时字节级透传，语义等同不挂）。
+//
+// SSE 允许一个事件由多行 data 组成（按规范以 \n 连接，部分上游会把 JSON 拆行发），
+// 因此这里做帧级累积：单行 data 能解析时按原行为立即处理；解析失败先缓存，
+// 等后续 data 行拼接后再试；空行（事件边界）、[DONE] 或流结束时收尾，拼接后
+// 仍解析失败才记 warn。
 func (s *OpenAIGatewayService) scanCCStream(
 	c *gin.Context,
 	resp *http.Response,
@@ -326,27 +331,17 @@ func (s *OpenAIGatewayService) scanCCStream(
 ) ccStreamScanState {
 	var st ccStreamScanState
 
-	scanner := s.newUpstreamSSEScanner(resp.Body)
-	for scanner.Scan() {
-		line := scanner.Text()
-		// Ollama Cloud DeepSeek 出站：在解析成 chunk 之前把 reasoning/thinking 归一化
-		// 成 reasoning_content，让协议转换器看到与官方 DeepSeek 完全一致的形态。
-		line = applyRawChatCompletionsReasoningCompatSSELine(account, upstreamModel, line)
-		payload, ok := extractOpenAISSEDataLine(line)
-		if !ok {
-			continue
-		}
-		payload = strings.TrimSpace(payload)
-		if payload == "" {
-			continue
-		}
+	// handlePayload 处理一条完整（可能由多行 data 拼接而成）的 data 载荷：
+	// 识别 [DONE] 与流内错误，采集 usage 与 model 回显，把解析成功的 chunk
+	// 交给 emit。parsed 为 false 时 parseErr 是 json 解析错误。
+	handlePayload := func(payload string) (stop bool, parsed bool, parseErr error) {
 		if payload == "[DONE]" {
 			st.SawDone = true
-			break
+			return true, true, nil
 		}
 		if failure := parseCCStreamUpstreamError(payload); failure != nil {
 			st.Err = failure
-			break
+			return true, true, nil
 		}
 		// 观察上游 CC chunk 回显的 model / service_tier（计费以回显为准）。
 		// CC chunk 无 type 字段，按 untyped payload 观察（上游约束：只有终止
@@ -361,18 +356,83 @@ func (s *OpenAIGatewayService) scanCCStream(
 
 		var chunk apicompat.ChatCompletionsChunk
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
-			logger.L().Warn(logPrefix+": failed to parse chat stream chunk",
-				zap.Error(err),
-				zap.String("request_id", requestID),
-			)
-			continue
+			return false, false, err
 		}
 		if st.FirstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) && chatChunkStartsResponsesOutput(&chunk) {
 			ms := int(time.Since(startTime).Milliseconds())
 			st.FirstTokenMs = &ms
 		}
 		emit(&chunk)
+		return false, true, nil
 	}
+
+	// pendingData 缓存解析失败、等待后续 data 行拼接的帧内容。
+	var pendingData []string
+	flushPending := func() (stop bool) {
+		if len(pendingData) == 0 {
+			return false
+		}
+		payload := strings.Join(pendingData, "\n")
+		pendingData = pendingData[:0]
+		stop, parsed, parseErr := handlePayload(payload)
+		if !parsed {
+			logger.L().Warn(logPrefix+": failed to parse chat stream chunk",
+				zap.Error(parseErr),
+				zap.String("request_id", requestID),
+			)
+		}
+		return stop
+	}
+
+	scanner := s.newUpstreamSSEScanner(resp.Body)
+	for scanner.Scan() {
+		line := scanner.Text()
+		// Ollama Cloud DeepSeek 出站：在解析成 chunk 之前把 reasoning/thinking 归一化
+		// 成 reasoning_content，让协议转换器看到与官方 DeepSeek 完全一致的形态。
+		line = applyRawChatCompletionsReasoningCompatSSELine(account, upstreamModel, line)
+		payload, ok := extractOpenAISSEDataLine(line)
+		if !ok {
+			// 空行是 SSE 事件边界：多行 data 帧到此收尾。
+			if strings.TrimSpace(line) == "" {
+				if stop := flushPending(); stop {
+					break
+				}
+			}
+			continue
+		}
+		payload = strings.TrimSpace(payload)
+		if payload == "" {
+			continue
+		}
+		// [DONE] 可能是多行帧的一部分；先收尾未解析成功的累积帧再停止。
+		if payload == "[DONE]" {
+			flushPending()
+			st.SawDone = true
+			break
+		}
+		if len(pendingData) > 0 {
+			pendingData = append(pendingData, payload)
+			stop, parsed, _ := handlePayload(strings.Join(pendingData, "\n"))
+			if stop || parsed {
+				pendingData = pendingData[:0]
+			}
+			if stop {
+				break
+			}
+			continue
+		}
+		stop, parsed, _ := handlePayload(payload)
+		if stop {
+			break
+		}
+		if parsed {
+			continue
+		}
+		// 单行解析失败：可能是多行 data 帧的第一行，先缓存等后续行拼接。
+		pendingData = append(pendingData, payload)
+	}
+	// 流结束时收尾残留的多行帧；仍解析失败则记 warn（数据已无法恢复）。
+	flushPending()
 
 	if err := scanner.Err(); err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {

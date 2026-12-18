@@ -58,8 +58,9 @@ func TestForwardGrokRawChatDropsRedundantViewImage(t *testing.T) {
 	upstream := &httpUpstreamRecorder{resp: &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		// FORK-ANCHOR: cc-raw-nonstream-response-shape-validation-spec（二开：非流式夹具需带合法 choices/message，空数组按上游响应非法处理）
 		Body: io.NopCloser(strings.NewReader(
-			`{"id":"chatcmpl","object":"chat.completion","model":"grok-4.6","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}`,
+			`{"id":"chatcmpl","object":"chat.completion","model":"grok-4.6","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`,
 		)),
 	}}
 	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}

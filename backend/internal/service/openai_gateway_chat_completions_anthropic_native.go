@@ -204,8 +204,11 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 		return nil, fmt.Errorf("stream data interval timeout")
 	}
 
+	// FORK-ANCHOR: anthropic-native-sse-frame-reader（按完整帧读取，兼容缺
+	// event 行、多行 data、event 与 data 之间夹注释/id 行的上游）
+	frameReader := newAnthropicSSEFrameReader(pump)
 	for {
-		line, rerr := pump.next()
+		_, payload, rerr := frameReader.next()
 		if rerr != nil {
 			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
 				return onIdle()
@@ -214,23 +217,7 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 			streamStatus.readErr = rerr
 			break
 		}
-		// SSE 规范允许 `event:xxx`（冒号后无空格）：Kimi 等 Anthropic 兼容上游
-		// 返回紧凑格式，严格匹配 "event: " 会丢弃全部事件（#4653 同根因）。
-		if _, ok := extractOpenAISSEEventLine(line); !ok {
-			continue
-		}
-
-		dataLine, rerr := pump.next()
-		if rerr != nil {
-			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
-				return onIdle()
-			}
-			logReadErr(rerr)
-			streamStatus.readErr = rerr
-			break
-		}
-		payload, ok := extractOpenAISSEDataLine(dataLine)
-		if !ok {
+		if payload == "" {
 			continue
 		}
 
@@ -463,32 +450,20 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 		return false
 	}
 
+	// FORK-ANCHOR: anthropic-native-sse-frame-reader
+	frameReader := newAnthropicSSEFrameReader(pump)
 	for {
-		line, rerr := pump.next()
+		_, payload, rerr := frameReader.next()
 		if rerr != nil {
 			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
 				return onIdle()
 			}
+			// EOF / 读错误：当前帧已处理完，流终止进入 finalize。
 			logReadErr(rerr)
 			streamStatus.readErr = rerr
 			break
 		}
-		if _, ok := extractOpenAISSEEventLine(line); !ok {
-			continue
-		}
-
-		dataLine, rerr := pump.next()
-		if rerr != nil {
-			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
-				return onIdle()
-			}
-			// EOF / 读错误：事件行后流终止，进入 finalize。
-			logReadErr(rerr)
-			streamStatus.readErr = rerr
-			break
-		}
-		payload, ok := extractOpenAISSEDataLine(dataLine)
-		if !ok {
+		if payload == "" {
 			continue
 		}
 

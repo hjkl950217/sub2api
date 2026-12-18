@@ -17,6 +17,8 @@ const (
 	// no transport error, so without this classification a truncated generation is
 	// indistinguishable from a successful one.
 	OpenAIUpstreamStreamTruncatedCode = "upstream_stream_truncated"
+	// FORK-ANCHOR: cc-raw-stream-invalid-chunk-error（二开：C→C 流式 chunk 形态非法时返回独立的客户端错误码）
+	OpenAIUpstreamStreamInvalidChunkCode = "upstream_stream_invalid_chunk"
 
 	// openAIRetryGuidance is OpenAI's own wording for a transient mid-stream
 	// failure. Clients that classify errors by message (not code) recognize it
@@ -27,6 +29,9 @@ const (
 // ErrOpenAIUpstreamStreamTruncated marks an upstream SSE stream that ended at
 // EOF — without a read error — before any terminal signal arrived.
 var ErrOpenAIUpstreamStreamTruncated = errors.New("upstream stream ended before any terminal chunk")
+
+// FORK-ANCHOR: cc-raw-stream-invalid-chunk-error（二开：C→C 流式 chunk 形态非法标记）
+var ErrOpenAIUpstreamStreamInvalidChunk = errors.New("upstream chat completions stream contained an invalid chunk")
 
 type openAIUpstreamStreamReadError struct {
 	cause         error
@@ -77,6 +82,10 @@ func classifyOpenAIUpstreamStreamReadError(err error) (code, message string) {
 	if err != nil {
 		if errors.Is(err, ErrOpenAIUpstreamStreamTruncated) {
 			return OpenAIUpstreamStreamTruncatedCode, "Upstream response stream ended before completion." + openAIRetryGuidance
+		}
+		// FORK-ANCHOR: cc-raw-stream-invalid-chunk-error（二开：畸形流式 chunk 的客户端错误分类）
+		if errors.Is(err, ErrOpenAIUpstreamStreamInvalidChunk) {
+			return OpenAIUpstreamStreamInvalidChunkCode, "Upstream response stream contained an invalid chunk." + openAIRetryGuidance
 		}
 		lower := strings.ToLower(err.Error())
 		// net/http's HTTP/2 stream error is unexported. Its stable text contains

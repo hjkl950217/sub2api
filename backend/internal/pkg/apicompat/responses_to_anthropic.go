@@ -60,10 +60,24 @@ func ResponsesToAnthropic(resp *ResponsesResponse, model string) *AnthropicRespo
 					text = visibleOpenAIRefusal(part.Refusal)
 				}
 				if text != "" {
-					blocks = append(blocks, AnthropicContentBlock{
-						Type: "text",
-						Text: text,
-					})
+					// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（非流式：标签内容搬进 thinking 块）
+					visible, leaked := ccSplitThinkingTagsFromText(text)
+					for _, thinking := range leaked {
+						if strings.TrimSpace(thinking) == "" {
+							continue
+						}
+						blocks = append(blocks, AnthropicContentBlock{
+							Type:      "thinking",
+							Thinking:  thinking,
+							Signature: responsesBridgeSyntheticThinkingSignature,
+						})
+					}
+					if visible != "" {
+						blocks = append(blocks, AnthropicContentBlock{
+							Type: "text",
+							Text: visible,
+						})
+					}
 				}
 			}
 		case "function_call":
@@ -245,6 +259,10 @@ type ResponsesEventToAnthropicState struct {
 	PendingThinkingSignature string
 	HasToolCall              bool
 
+	// textGuard 把上游正文里的 <thinking> 等标签搬进 thinking 块。
+	// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（Responses 上游 → Anthropic 客户端）
+	textGuard ccTextGuard
+
 	// XAIServerSideSearch is set by callers whose upstream is xAI. A
 	// custom_tool_call that IsServerSideSearchCall then never becomes a tool_use
 	// block, because xAI runs it itself.
@@ -343,6 +361,8 @@ func FinalizeResponsesAnthropicStream(state *ResponsesEventToAnthropicState) []A
 	}
 
 	var events []AnthropicStreamEvent
+	// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（流结束释放守卫缓冲）
+	events = append(events, resToAnthEmitSpans(state.textGuard.finish(), responsesTextPart{}, state)...)
 	events = append(events, closeCurrentBlock(state)...)
 
 	stopReason := "end_turn"
@@ -494,8 +514,64 @@ func resToAnthTextPartOf(evt *ResponsesStreamEvent) responsesTextPart {
 
 // resToAnthEmitText opens a text block when needed, emits text, and records it
 // against its part so that a later payload for the same part is reconciled
-// against what the client already received.
+// against what the client already received. 正文以 <thinking> 等标签开头时，
+// 标签内容由守卫改道进入 thinking 块，不进入可见正文。
 func resToAnthEmitText(text string, part responsesTextPart, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
+	if text == "" {
+		return nil
+	}
+	return resToAnthEmitSpans(state.textGuard.feed(text), part, state)
+}
+
+// resToAnthEmitSpans 把守卫输出的文本片段映射到 Anthropic 事件。
+func resToAnthEmitSpans(spans []ccTextSpan, part responsesTextPart, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
+	var events []AnthropicStreamEvent
+	for _, span := range spans {
+		if span.Text == "" {
+			continue
+		}
+		if span.Kind == ccTextSpanThinking {
+			events = append(events, resToAnthEmitThinkingText(span.Text, state)...)
+			continue
+		}
+		events = append(events, resToAnthEmitPlainText(span.Text, part, state)...)
+	}
+	return events
+}
+
+// resToAnthEmitThinkingText 打开 thinking 块并写入思考增量。
+func resToAnthEmitThinkingText(text string, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
+	var events []AnthropicStreamEvent
+	if !state.ContentBlockOpen || state.CurrentBlockType != "thinking" {
+		events = append(events, closeCurrentBlock(state)...)
+
+		idx := state.ContentBlockIndex
+		state.ContentBlockOpen = true
+		state.CurrentBlockType = "thinking"
+
+		events = append(events, AnthropicStreamEvent{
+			Type:  "content_block_start",
+			Index: &idx,
+			ContentBlock: &AnthropicContentBlock{
+				Type: "thinking",
+			},
+		})
+	}
+
+	idx := state.ContentBlockIndex
+	events = append(events, AnthropicStreamEvent{
+		Type:  "content_block_delta",
+		Index: &idx,
+		Delta: &AnthropicDelta{
+			Type:     "thinking_delta",
+			Thinking: text,
+		},
+	})
+	return events
+}
+
+// resToAnthEmitPlainText 写出一段可见正文。
+func resToAnthEmitPlainText(text string, part responsesTextPart, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
 	if text == "" {
 		return nil
 	}

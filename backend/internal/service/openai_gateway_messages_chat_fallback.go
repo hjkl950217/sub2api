@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -371,6 +372,11 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	usage := scan.Usage
 
 	if scan.Err != nil {
+		// FORK-ANCHOR: messages-cc-stream-error-failover（二开：HTTP 200 流内 error 且尚无正文时换号，与 responses chat fallback 一致；已写出正文保持原行为）
+		var failure *ccStreamUpstreamError
+		if errors.As(scan.Err, &failure) && !clientOutputStarted && !c.Writer.Written() {
+			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, failure.Payload, failure.Message, upstreamModel, resp.Header)
+		}
 		// Broken upstream read: skip finalization so no synthetic message_stop
 		// masks the truncation, and surface the error to flag usage incomplete
 		// (mirrors forwardResponsesViaRawChatCompletions).

@@ -378,12 +378,19 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	}, nil
 }
 
+// FORK-ANCHOR: responses-chat-fallback-reasoning-alias-output（二开：首输出判定
+// 与 ChatDelta.reasoningText 对齐，reasoning 别名非空也算模型输出，避免只有
+// reasoning 别名的流被判成 EMPTY_RESPONSE。）
 func chatChunkStartsResponsesOutput(chunk *apicompat.ChatCompletionsChunk) bool {
 	if chunk == nil {
 		return false
 	}
 	for _, choice := range chunk.Choices {
-		if (choice.Delta.Content != nil && *choice.Delta.Content != "") || (choice.Delta.ReasoningContent != nil && *choice.Delta.ReasoningContent != "") || len(choice.Delta.ToolCalls) > 0 {
+		delta := choice.Delta
+		if (delta.Content != nil && *delta.Content != "") ||
+			(delta.ReasoningContent != nil && *delta.ReasoningContent != "") ||
+			(delta.Reasoning != nil && *delta.Reasoning != "") ||
+			len(delta.ToolCalls) > 0 {
 			return true
 		}
 	}

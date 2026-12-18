@@ -163,15 +163,19 @@ type ResponsesEventToChatState struct {
 	// custom_tool_call that IsServerSideSearchCall then never becomes a tool
 	// call, because xAI runs it itself.
 	XAIServerSideSearch bool
+	// ServerSideSearchOutputs 记录被识别为 xAI 服务端搜索的 output_index，
+	// 后续参数增量即使缺少 call_id 也不再懒注册成客户端工具调用。
+	ServerSideSearchOutputs map[int]bool
 }
 
 // NewResponsesEventToChatState returns an initialised stream state.
 func NewResponsesEventToChatState() *ResponsesEventToChatState {
 	return &ResponsesEventToChatState{
-		ID:                     generateChatCmplID(),
-		Created:                time.Now().Unix(),
-		OutputIndexToToolIndex: make(map[int]int),
-		OutputIndexToArguments: make(map[int]string),
+		ID:                      generateChatCmplID(),
+		Created:                 time.Now().Unix(),
+		OutputIndexToToolIndex:  make(map[int]int),
+		OutputIndexToArguments:  make(map[int]string),
+		ServerSideSearchOutputs: make(map[int]bool),
 	}
 }
 
@@ -335,6 +339,7 @@ func resToChatHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesE
 		return nil
 	}
 	if state.XAIServerSideSearch && IsServerSideSearchCall(evt.Item.Type, evt.Item.CallID) {
+		state.ServerSideSearchOutputs[evt.OutputIndex] = true
 		return nil
 	}
 
@@ -355,29 +360,68 @@ func resToChatHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesE
 	})}
 }
 
+// FORK-ANCHOR: responses-to-chat-lazy-tool-register（二开：部分第三方 Responses
+// 兼容上游省略 response.output_item.added，只在参数增量/完成事件里带
+// output_index。查不到映射时按 output_index 懒注册工具调用，并把事件里的
+// call_id/name 补发成首个工具调用增量，避免客户端丢失整个工具调用。
+// 返回值 ok=false 表示该事件不应作为工具调用处理（例如 xAI 服务端搜索）。
+func resToChatEnsureToolIndex(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) (int, []ChatCompletionsChunk, bool) {
+	if idx, ok := state.OutputIndexToToolIndex[evt.OutputIndex]; ok {
+		return idx, nil, true
+	}
+	if state.ServerSideSearchOutputs[evt.OutputIndex] {
+		return 0, nil, false
+	}
+	callID := evt.CallID
+	if callID == "" {
+		callID = evt.ItemID
+	}
+	itemType := "function_call"
+	if strings.HasPrefix(evt.Type, "response.custom_tool_call_input.") {
+		itemType = "custom_tool_call"
+	}
+	if state.XAIServerSideSearch && IsServerSideSearchCall(itemType, callID) {
+		return 0, nil, false
+	}
+	idx := state.NextToolCallIndex
+	state.OutputIndexToToolIndex[evt.OutputIndex] = idx
+	state.NextToolCallIndex++
+	state.SawToolCall = true
+	return idx, []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{
+		ToolCalls: []ChatToolCall{{
+			Index: &idx,
+			ID:    callID,
+			Type:  "function",
+			Function: ChatFunctionCall{
+				Name: evt.Name,
+			},
+		}},
+	})}, true
+}
+
 func resToChatHandleFuncArgsDelta(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) []ChatCompletionsChunk {
 	if evt.Delta == "" {
 		return nil
 	}
 
-	idx, ok := state.OutputIndexToToolIndex[evt.OutputIndex]
+	idx, events, ok := resToChatEnsureToolIndex(evt, state)
 	if !ok {
 		return nil
 	}
 	state.OutputIndexToArguments[evt.OutputIndex] = appendIndexedStreamString(&state.argumentBuffers, evt.OutputIndex, state.OutputIndexToArguments[evt.OutputIndex], evt.Delta)
 
-	return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{
+	return append(events, makeChatDeltaChunk(state, ChatDelta{
 		ToolCalls: []ChatToolCall{{
 			Index: &idx,
 			Function: ChatFunctionCall{
 				Arguments: evt.Delta,
 			},
 		}},
-	})}
+	}))
 }
 
 func resToChatHandleFuncArgsDone(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) []ChatCompletionsChunk {
-	idx, ok := state.OutputIndexToToolIndex[evt.OutputIndex]
+	idx, events, ok := resToChatEnsureToolIndex(evt, state)
 	if !ok {
 		return nil
 	}
@@ -388,20 +432,20 @@ func resToChatHandleFuncArgsDone(evt *ResponsesStreamEvent, state *ResponsesEven
 	}
 	current := state.OutputIndexToArguments[evt.OutputIndex]
 	if completed == "" || !strings.HasPrefix(completed, current) || completed == current {
-		return nil
+		return events
 	}
 
 	remainder := completed[len(current):]
 	state.OutputIndexToArguments[evt.OutputIndex] = completed
 	delete(state.argumentBuffers, evt.OutputIndex)
-	return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{
+	return append(events, makeChatDeltaChunk(state, ChatDelta{
 		ToolCalls: []ChatToolCall{{
 			Index: &idx,
 			Function: ChatFunctionCall{
 				Arguments: remainder,
 			},
 		}},
-	})}
+	}))
 }
 
 func resToChatHandleReasoningDelta(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) []ChatCompletionsChunk {

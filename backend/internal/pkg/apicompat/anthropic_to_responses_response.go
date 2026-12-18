@@ -66,6 +66,8 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 
 	var outputs []ResponsesOutput
 	var msgParts []ResponsesContentPart
+	// tagReasoning 收集正文标签里搬出的思考项，循环结束后插到 message 项之前。
+	var tagReasoning []ResponsesOutput
 
 	for _, block := range resp.Content {
 		switch block.Type {
@@ -90,14 +92,25 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 				})
 			}
 		case "text":
-			if (claude.IsOpus55(resp.Model) || claude.IsSonnet55(resp.Model) || claude.IsHaiku55(resp.Model) || claude.IsFable52(resp.Model) || claude.IsMythos52(resp.Model)) && block.Text != "" {
-				outputs = append(outputs, ResponsesOutput{Type: "message", ID: generateItemID(), Role: "assistant", Status: "completed", Content: []ResponsesContentPart{{Type: "output_text", Text: block.Text}}})
+			// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（二开：正文中以
+			// <thinking>/<think>/<analysis>/<reasoning> 标签开头的思考内容改道进入
+			// reasoning 通道，不再作为可见 output_text 返回）
+			visibleText, leakedThinking := ccSplitThinkingTagsFromText(block.Text)
+			for _, thinkingText := range leakedThinking {
+				tagReasoning = append(tagReasoning, ResponsesOutput{
+					Type:    "reasoning",
+					ID:      generateItemID(),
+					Summary: []ResponsesSummary{{Type: "summary_text", Text: thinkingText}},
+				})
+			}
+			if (claude.IsOpus55(resp.Model) || claude.IsSonnet55(resp.Model) || claude.IsHaiku55(resp.Model) || claude.IsFable52(resp.Model) || claude.IsMythos52(resp.Model)) && visibleText != "" {
+				outputs = append(outputs, ResponsesOutput{Type: "message", ID: generateItemID(), Role: "assistant", Status: "completed", Content: []ResponsesContentPart{{Type: "output_text", Text: visibleText}}})
 				continue
 			}
-			if block.Text != "" {
+			if visibleText != "" {
 				msgParts = append(msgParts, ResponsesContentPart{
 					Type: "output_text",
-					Text: block.Text,
+					Text: visibleText,
 				})
 			}
 		case "tool_use":
@@ -114,6 +127,23 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 				Status:    "completed",
 			})
 		}
+	}
+
+	// Tag-derived reasoning items always precede every message item: the
+	// Responses wire format expects reasoning → assistant text.
+	if len(tagReasoning) > 0 {
+		insertAt := len(outputs)
+		for i := range outputs {
+			if outputs[i].Type == "message" {
+				insertAt = i
+				break
+			}
+		}
+		merged := make([]ResponsesOutput, 0, len(outputs)+len(tagReasoning))
+		merged = append(merged, outputs[:insertAt]...)
+		merged = append(merged, tagReasoning...)
+		merged = append(merged, outputs[insertAt:]...)
+		outputs = merged
 	}
 
 	// Assemble message output item from text parts
@@ -220,6 +250,10 @@ type AnthropicEventToResponsesState struct {
 	// TextAccum accumulates the current text part so that output_text.done and
 	// content_part.done can carry the full text (deltas carry increments only).
 	TextAccum string
+
+	// textGuard 把正文里的 <thinking> 等标签内容搬进 reasoning 通道。
+	// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（Anthropic 上游 → Responses 客户端）
+	textGuard ccTextGuard
 
 	// For function_call: track per-output info
 	CurrentCallID string
@@ -468,6 +502,9 @@ func FinalizeAnthropicResponsesStream(state *AnthropicEventToResponsesState) []R
 	var events []ResponsesStreamEvent
 
 	// Close any open item
+	// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（二开：流结束先释放守卫缓冲，再关当前项）
+	events = append(events, anthToResEmitTextSpans(state, state.textGuard.finish())...)
+	events = append(events, anthToResFlushOpenTextPart(state)...)
 	events = append(events, closeCurrentResponsesItem(state)...)
 
 	status, incompleteDetails := anthropicResponsesStreamTerminalState(state.StopReason)
@@ -636,13 +673,9 @@ func anthToResHandleContentBlockDelta(evt *AnthropicStreamEvent, state *Anthropi
 		if evt.Delta.Text == "" {
 			return nil
 		}
-		state.TextAccum = appendStreamString(&state.textAccumBuffer, state.TextAccum, evt.Delta.Text)
-		return []ResponsesStreamEvent{makeResponsesEvent(state, "response.output_text.delta", &ResponsesStreamEvent{
-			OutputIndex:  state.OutputIndex,
-			ContentIndex: state.ContentIndex,
-			Delta:        evt.Delta.Text,
-			ItemID:       state.CurrentItemID,
-		})}
+		// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（二开：文本先过守卫，
+		// 标签内容进 reasoning summary，正文仍走 output_text.delta）
+		return anthToResEmitTextSpans(state, state.textGuard.feed(evt.Delta.Text))
 
 	case "thinking_delta":
 		return appendReasoningSummary(state, evt.Delta.Thinking)
@@ -697,6 +730,147 @@ func appendReasoningSummary(state *AnthropicEventToResponsesState, text string) 
 	}))
 }
 
+// anthToResEmitTextSpans maps guard spans onto Responses events: thinking text
+// becomes the open reasoning item's summary, visible text stays output_text.
+// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（二开：span → 事件映射）
+func anthToResEmitTextSpans(state *AnthropicEventToResponsesState, spans []ccTextSpan) []ResponsesStreamEvent {
+	var events []ResponsesStreamEvent
+	for _, span := range spans {
+		if span.Text == "" {
+			continue
+		}
+		if span.Kind == ccTextSpanThinking {
+			events = append(events, anthToResEmitThinkingSpan(state, span.Text)...)
+			continue
+		}
+		events = append(events, anthToResEmitTextSpan(state, span.Text)...)
+	}
+	return events
+}
+
+// anthToResEmitThinkingSpan opens (or reuses) the reasoning item and streams
+// text as its summary. The event payload mirrors the native thinking block
+// path's appendReasoningSummary output.
+// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（二开：正文标签 → reasoning summary）
+func anthToResEmitThinkingSpan(state *AnthropicEventToResponsesState, text string) []ResponsesStreamEvent {
+	if text == "" {
+		return nil
+	}
+	var events []ResponsesStreamEvent
+	if state.CurrentItemType != "reasoning" {
+		// Close the message item the text block opened; flush its part first so
+		// content_part.added/done stay balanced.
+		events = append(events, anthToResFlushOpenTextPart(state)...)
+		events = append(events, closeCurrentResponsesItem(state)...)
+
+		state.CurrentItemID = generateItemID()
+		state.CurrentItemType = "reasoning"
+		state.CurrentThinking = AnthropicContentBlock{}
+		state.CurrentSummary = ""
+		state.SummaryPartOpen = false
+		state.currentSummaryBuffer = nil
+		state.currentSignatureBuffer = nil
+		state.ContentIndex = 0
+
+		events = append(events, makeResponsesEvent(state, "response.output_item.added", &ResponsesStreamEvent{
+			OutputIndex: state.OutputIndex,
+			Item: &ResponsesOutput{
+				Type: "reasoning",
+				ID:   state.CurrentItemID,
+			},
+		}))
+	}
+	return append(events, appendReasoningSummary(state, text)...)
+}
+
+// anthToResEmitTextSpan writes visible text, opening a message item and its
+// output_text part when needed.
+// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（二开：正文 span → output_text）
+func anthToResEmitTextSpan(state *AnthropicEventToResponsesState, text string) []ResponsesStreamEvent {
+	if text == "" {
+		return nil
+	}
+	var events []ResponsesStreamEvent
+	if state.CurrentItemType != "message" {
+		events = append(events, closeCurrentResponsesItem(state)...)
+
+		state.CurrentItemID = generateItemID()
+		state.CurrentItemType = "message"
+		state.ContentIndex = 0
+
+		events = append(events, makeResponsesEvent(state, "response.output_item.added", &ResponsesStreamEvent{
+			OutputIndex: state.OutputIndex,
+			Item: &ResponsesOutput{
+				Type:   "message",
+				ID:     state.CurrentItemID,
+				Role:   "assistant",
+				Status: "in_progress",
+			},
+		}))
+	}
+	if !state.textPartOpen {
+		events = append(events, makeResponsesEvent(state, "response.content_part.added", &ResponsesStreamEvent{
+			OutputIndex:  state.OutputIndex,
+			ContentIndex: state.ContentIndex,
+			ItemID:       state.CurrentItemID,
+			Part:         &ResponsesContentPart{Type: "output_text", Text: ""},
+		}))
+		state.TextAccum = ""
+		state.textAccumBuffer = nil
+		state.CurrentAnnotations = nil
+		state.textPartOpen = true
+	}
+
+	state.TextAccum = appendStreamString(&state.textAccumBuffer, state.TextAccum, text)
+	return append(events, makeResponsesEvent(state, "response.output_text.delta", &ResponsesStreamEvent{
+		OutputIndex:  state.OutputIndex,
+		ContentIndex: state.ContentIndex,
+		Delta:        text,
+		ItemID:       state.CurrentItemID,
+	}))
+}
+
+// anthToResFlushOpenTextPart closes the open output_text part (done events plus
+// folding it into the message item) without closing the message item itself.
+// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（二开：切换 reasoning 前结算正文 part）
+func anthToResFlushOpenTextPart(state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
+	if state.CurrentItemType != "message" || !state.textPartOpen {
+		return nil
+	}
+	text := state.TextAccum
+	state.TextAccum = ""
+	state.textAccumBuffer = nil
+	annotations := state.CurrentAnnotations
+	state.CurrentAnnotations = nil
+	state.textPartOpen = false
+	contentIndex := state.ContentIndex
+	part := ResponsesContentPart{
+		Type:        "output_text",
+		Text:        text,
+		Annotations: annotations,
+	}
+	state.CurrentContent = append(state.CurrentContent, part)
+	// 关掉一个 part 就推进 content_index：同一 item 里后续 text 块要拿到自己的
+	// content_index，否则 content_part.added 撞在同一下标上，SDK 的累积式 stream
+	// helper 会让后一个 part 覆盖前一个，可见文本丢失。
+	// 只在这里推进：新 item 的 content_index 由 closeCurrentResponsesItem 归 0。
+	state.ContentIndex++
+	return []ResponsesStreamEvent{
+		makeResponsesEvent(state, "response.output_text.done", &ResponsesStreamEvent{
+			OutputIndex:  state.OutputIndex,
+			ContentIndex: contentIndex,
+			ItemID:       state.CurrentItemID,
+			Text:         text,
+		}),
+		makeResponsesEvent(state, "response.content_part.done", &ResponsesStreamEvent{
+			OutputIndex:  state.OutputIndex,
+			ContentIndex: contentIndex,
+			ItemID:       state.CurrentItemID,
+			Part:         &part,
+		}),
+	}
+}
+
 func anthToResHandleContentBlockStop(evt *AnthropicStreamEvent, state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
 	switch state.CurrentItemType {
 	case "reasoning":
@@ -740,40 +914,17 @@ func anthToResHandleContentBlockStop(evt *AnthropicStreamEvent, state *Anthropic
 		// Text block is done: emit output_text.done then content_part.done (the
 		// order OpenAI uses), both carrying the part's full text. The message
 		// item itself stays open since more blocks may follow.
-		text := state.TextAccum
-		state.TextAccum = ""
-		state.textAccumBuffer = nil
-		annotations := state.CurrentAnnotations
-		state.CurrentAnnotations = nil
-		state.textPartOpen = false
-		contentIndex := state.ContentIndex
-		part := ResponsesContentPart{
-			Type:        "output_text",
-			Text:        text,
-			Annotations: annotations,
+		//
+		// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（二开：文本块结束前
+		// 释放守卫缓冲；整块被判成思考时当前项已换成 reasoning）
+		events := anthToResEmitTextSpans(state, state.textGuard.finish())
+		if state.CurrentItemType != "message" {
+			if state.CurrentItemType == "reasoning" {
+				events = append(events, closeCurrentResponsesItem(state)...)
+			}
+			return events
 		}
-		state.CurrentContent = append(state.CurrentContent, part)
-		// 关掉一个 part 就推进 content_index：上面那句注释说的「item 保持打开，
-		// 因为后面可能还有块」正是这里的触发条件。不推进的话，同一 item 里第二个
-		// text 块会再发一次 content_part.added(content_index=0)，与第一个 part 撞在
-		// 同一下标上——SDK 的累积式 stream helper 按 content[content_index] 写入，
-		// 后一个 part 直接覆盖前一个，可见文本丢失。
-		// 只在这里推进：新 item 的 content_index 由 closeCurrentResponsesItem 归 0。
-		state.ContentIndex++
-		return []ResponsesStreamEvent{
-			makeResponsesEvent(state, "response.output_text.done", &ResponsesStreamEvent{
-				OutputIndex:  state.OutputIndex,
-				ContentIndex: contentIndex,
-				ItemID:       state.CurrentItemID,
-				Text:         text,
-			}),
-			makeResponsesEvent(state, "response.content_part.done", &ResponsesStreamEvent{
-				OutputIndex:  state.OutputIndex,
-				ContentIndex: contentIndex,
-				ItemID:       state.CurrentItemID,
-				Part:         &part,
-			}),
-		}
+		return append(events, anthToResFlushOpenTextPart(state)...)
 	}
 
 	return nil
@@ -808,6 +959,9 @@ func anthToResHandleMessageStop(state *AnthropicEventToResponsesState) []Respons
 	}
 
 	var events []ResponsesStreamEvent
+	// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（二开：流结束先释放守卫缓冲，再关当前项）
+	events = append(events, anthToResEmitTextSpans(state, state.textGuard.finish())...)
+	events = append(events, anthToResFlushOpenTextPart(state)...)
 	events = append(events, closeCurrentResponsesItem(state)...)
 
 	status, incompleteDetails := anthropicResponsesStreamTerminalState(state.StopReason)

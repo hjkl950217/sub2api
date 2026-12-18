@@ -365,6 +365,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 
 	var usage OpenAIUsage
+	usageSeen := false
 	var firstTokenMs *int
 	clientDisconnected := false
 	clientOutputStarted := false
@@ -382,6 +383,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	var streamError error
 	var eventType string
 	var streamFailure *ccStreamUpstreamError
+	var malformedChunkErr error
 	hasModelOutput := false
 
 	writeLine := func(line string) {
@@ -416,15 +418,80 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
+	transformLine := func(line string) string {
+		line = applyRawChatCompletionsReasoningCompatSSELine(account, upstreamModel, line)
+		line = stripEmptyChatToolCallIdentityFromSSELine(line)
+		return s.replaceModelInSSELine(line, upstreamModel, originalModel)
+	}
+
+	// pendingData/pendingFrameLines 缓存不能单独解析成 JSON 的 data 行及其已变换行：
+	// SSE 允许一个事件由多行 data 组成（按 \n 拼接），这类帧要等后续 data 行拼接成功
+	// 才算合法；解析结果出来之前不能写出这些行，否则畸形帧会透传给客户端，也无法在
+	// 写出前换号。
+	var pendingData []string
+	var pendingFrameLines []string
+	flushPendingFrameLines := func() {
+		for _, l := range pendingFrameLines {
+			writeLine(l)
+		}
+		pendingFrameLines = pendingFrameLines[:0]
+	}
+
+	// processCompletePayload 处理一条完整的 data 载荷（单行，或拼接后的多行帧）：
+	// 识别流内错误、校验形态、累计 usage 与首 token。返回 true 表示读循环应停止。
+	processCompletePayload := func(complete string, isErrorEvent bool) bool {
+		if failure := parseCCStreamUpstreamError(complete); failure != nil {
+			streamFailure = failure
+			return true
+		}
+		// FORK-ANCHOR: cc-raw-stream-response-shape-validation（二开：C→C 流式 chunk 形态非法时停止透传并按上游响应非法处理）
+		if complete != "[DONE]" && !isErrorEvent {
+			if shapeErr := validateRawChatCompletionsStreamChunk([]byte(complete)); shapeErr != nil {
+				malformedChunkErr = fmt.Errorf("%w: %v", ErrOpenAIUpstreamStreamInvalidChunk, shapeErr)
+				upstreamEndpoint := GetActualOpenAIUpstreamEndpoint(c)
+				if upstreamEndpoint == "" {
+					upstreamEndpoint = "/v1/chat/completions"
+				}
+				logger.L().Warn("openai chat_completions raw: upstream stream chunk malformed",
+					zap.Error(shapeErr),
+					zap.String("request_id", firstNonEmpty(requestID, resp.Header.Get("xai-request-id"))),
+					zap.String("upstream_model", upstreamModel),
+					zap.String("upstream_endpoint", upstreamEndpoint),
+					zap.Int64("account_id", account.ID),
+				)
+				return true
+			}
+		}
+		hasModelOutput = hasModelOutput || ccPayloadHasModelOutput(complete)
+		terminal.ObserveDataLine(complete)
+		if complete != "[DONE]" {
+			observer.ObserveOpenAI([]byte(complete), strings.TrimSpace(gjson.Get(complete, "type").String()))
+			usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(complete)
+			if u := extractCCStreamUsage(complete); u != nil {
+				usage = *u
+				usageSeen = true
+			}
+			if firstTokenMs == nil && !usageOnlyChunk && hasModelOutput {
+				elapsed := int(time.Since(startTime).Milliseconds())
+				firstTokenMs = &elapsed
+			}
+		}
+		return false
+	}
+
 	for scanner.Scan() {
 		line := scanner.Text()
 		if name, ok := extractOpenAISSEEventLine(line); ok {
 			eventType = name
 		}
+		transformed := transformLine(line)
+		blank := line == ""
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
 			payloadBytes := []byte(payload)
 			payloadType := strings.TrimSpace(gjson.Get(payload, "type").String())
-			if gjson.Get(payload, "error").IsObject() || payloadType == "response.failed" || eventType == "error" || eventType == "response.failed" {
+			// FORK-ANCHOR: cc-raw-stream-response-shape-validation（二开：标记错误事件，畸形 chunk 校验对其放行）
+			isErrorEvent := gjson.Get(payload, "error").IsObject() || payloadType == "response.failed" || eventType == "error" || eventType == "response.failed"
+			if isErrorEvent {
 				message := extractOpenAISSEErrorMessage(payloadBytes)
 				shouldFailover := openAIStreamErrorEventShouldFailover(account, payloadBytes, message)
 				if payloadType == "response.failed" || eventType == "response.failed" {
@@ -448,37 +515,86 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			// payload has been classified for failover.
 			refusalDetector.ObservePayload(payloadBytes)
 			trimmedPayload := strings.TrimSpace(payload)
-			if failure := parseCCStreamUpstreamError(trimmedPayload); failure != nil {
-				streamFailure = failure
+
+			stop := false
+			switch {
+			case trimmedPayload == "[DONE]" || isErrorEvent:
+				if len(pendingData) > 0 {
+					joined := strings.Join(pendingData, "\n")
+					pendingData = pendingData[:0]
+					stop = processCompletePayload(joined, false)
+				}
+				if !stop {
+					stop = processCompletePayload(trimmedPayload, isErrorEvent)
+				}
+				if !stop {
+					flushPendingFrameLines()
+					writeLine(transformed)
+				}
+			case len(pendingData) > 0:
+				pendingData = append(pendingData, trimmedPayload)
+				pendingFrameLines = append(pendingFrameLines, transformed)
+				joined := strings.Join(pendingData, "\n")
+				if validateRawChatCompletionsStreamChunk([]byte(joined)) == nil {
+					pendingData = pendingData[:0]
+					stop = processCompletePayload(joined, false)
+					if !stop {
+						flushPendingFrameLines()
+					}
+				}
+			default:
+				if validateRawChatCompletionsStreamChunk([]byte(trimmedPayload)) == nil {
+					stop = processCompletePayload(trimmedPayload, false)
+					if !stop {
+						writeLine(transformed)
+					}
+				} else {
+					// 单行解析失败：可能是多行 data 帧的第一行，先缓存；空行、[DONE] 或流结束
+					// 时再判非法。
+					pendingData = append(pendingData, trimmedPayload)
+					pendingFrameLines = append(pendingFrameLines, transformed)
+				}
+			}
+			if stop {
 				break
 			}
-			hasModelOutput = hasModelOutput || ccPayloadHasModelOutput(trimmedPayload)
-			terminal.ObserveDataLine(trimmedPayload)
-			if trimmedPayload != "[DONE]" {
-				observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
-				usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(payload)
-				if u := extractCCStreamUsage(payload); u != nil {
-					usage = *u
-				}
-				if firstTokenMs == nil && !usageOnlyChunk && hasModelOutput {
-					elapsed := int(time.Since(startTime).Milliseconds())
-					firstTokenMs = &elapsed
-				}
+			flushPending = true
+			if streamError != nil {
+				writeLine("")
+				break
 			}
+			continue
 		}
-		line = applyRawChatCompletionsReasoningCompatSSELine(account, upstreamModel, line)
-		line = stripEmptyChatToolCallIdentityFromSSELine(line)
-
-		line = s.replaceModelInSSELine(line, upstreamModel, originalModel)
-		writeLine(line)
+		if blank && len(pendingData) > 0 {
+			joined := strings.Join(pendingData, "\n")
+			pendingData = pendingData[:0]
+			if processCompletePayload(joined, false) {
+				break
+			}
+			flushPendingFrameLines()
+		} else if len(pendingFrameLines) > 0 {
+			// 未解析出结果的帧里夹着的非 data 行（event 行、注释行等）：保持顺序随帧处理。
+			pendingFrameLines = append(pendingFrameLines, transformed)
+			flushPending = true
+			continue
+		}
+		writeLine(transformed)
 		// 不逐行 flush：scanner 下次向上游读取前统一 flush（见 flushBeforeUpstreamRead）。
 		flushPending = true
 		if streamError != nil {
 			writeLine("")
 			break
 		}
-		if line == "" {
+		if blank {
 			eventType = ""
+		}
+	}
+	// 流结束时收尾残留的多行 data 帧：拼接成功按正常 chunk 处理并写出，仍非法按畸形处理。
+	if len(pendingData) > 0 {
+		joined := strings.Join(pendingData, "\n")
+		pendingData = pendingData[:0]
+		if !processCompletePayload(joined, false) {
+			flushPendingFrameLines()
 		}
 	}
 	flushToClient()
@@ -500,6 +616,15 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  firstTokenMs,
 		}
+	}
+
+	if malformedChunkErr != nil {
+		// FORK-ANCHOR: cc-raw-stream-response-shape-validation（二开：畸形 chunk 未写出时走 failover，已写出时按流错误返回）
+		if !clientOutputStarted && !clientDisconnected {
+			return nil, newOpenAIRawStreamInvalidChunkFailoverError(c, account, requestID, malformedChunkErr)
+		}
+		recordOpenAIRawStreamInvalidChunk(c, account, requestID, malformedChunkErr, "http_error")
+		return resultWithUsage(), newOpenAIUpstreamStreamReadError(malformedChunkErr)
 	}
 
 	if streamFailure != nil {
@@ -585,6 +710,29 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
+	// FORK-ANCHOR: cc-raw-stream-missing-usage-warn（二开：流式响应成功收尾但未返回 usage 时记 warn 日志，仍按 0 计费）
+	if !usageSeen {
+		var logCtx context.Context
+		if c != nil && c.Request != nil {
+			logCtx = c.Request.Context()
+		}
+		upstreamEndpoint := GetActualOpenAIUpstreamEndpoint(c)
+		if upstreamEndpoint == "" {
+			upstreamEndpoint = "/v1/chat/completions"
+		}
+		accountID := int64(0)
+		if account != nil {
+			accountID = account.ID
+		}
+		logger.FromContext(logCtx).Warn("openai chat_completions raw: upstream stream missing usage",
+			zap.String("request_id", firstNonEmpty(requestID, resp.Header.Get("xai-request-id"))),
+			zap.String("original_model", originalModel),
+			zap.String("upstream_model", upstreamModel),
+			zap.String("upstream_endpoint", upstreamEndpoint),
+			zap.Int64("account_id", accountID),
+		)
+	}
+
 	return resultWithUsage(), nil
 }
 
@@ -617,11 +765,163 @@ func extractCCStreamUsage(payload string) *OpenAIUsage {
 	if !usageResult.Exists() || !usageResult.IsObject() {
 		return nil
 	}
+	// FORK-ANCHOR: cc-raw-usage-recognizable-fields（二开：流式 usage 空对象或无可识别 token 字段按缺失处理）
+	if !ccUsageHasRecognizableTokenFields(usageResult) {
+		return nil
+	}
 	u, ok := openAIUsageFromGJSON(usageResult)
 	if !ok {
 		return nil
 	}
 	return &u
+}
+
+// ccUsageHasRecognizableTokenFields 判断 usage 对象是否至少包含一个可识别的 token
+// 数值字段。空对象或字段名拼错的对象不能算解析成功，否则会静默按 0 计费且不触发
+// 缺失告警。
+// FORK-ANCHOR: cc-raw-usage-recognizable-fields（二开：usage 可识别 token 字段判定）
+func ccUsageHasRecognizableTokenFields(usage gjson.Result) bool {
+	if !usage.Exists() || !usage.IsObject() {
+		return false
+	}
+	for _, field := range []string{"prompt_tokens", "input_tokens", "completion_tokens", "output_tokens"} {
+		value := usage.Get(field)
+		if value.Exists() && value.Type == gjson.Number {
+			return true
+		}
+	}
+	return false
+}
+
+// extractRawChatCompletionsUsage 提取 C→C 直转非流式响应的 usage。候选路径与
+// extractOpenAIUsageFromJSONBytes 保持一致，但额外要求命中的 usage 对象含有可识别
+// token 数值字段：空对象或字段名拼错按缺失处理，交给调用方记缺失告警。
+// FORK-ANCHOR: cc-raw-usage-recognizable-fields（二开：C→C 非流式 usage 严格提取）
+func extractRawChatCompletionsUsage(body []byte) (OpenAIUsage, bool) {
+	candidates := []struct {
+		usagePath      string
+		imageUsagePath string
+	}{
+		{usagePath: "usage", imageUsagePath: "tool_usage.image_gen"},
+		{usagePath: "response.usage", imageUsagePath: "response.tool_usage.image_gen"},
+		{usagePath: "data.usage", imageUsagePath: "data.tool_usage.image_gen"},
+		{usagePath: "data.response.usage", imageUsagePath: "data.response.tool_usage.image_gen"},
+	}
+	for _, candidate := range candidates {
+		usageValue := gjson.GetBytes(body, candidate.usagePath)
+		if !ccUsageHasRecognizableTokenFields(usageValue) {
+			continue
+		}
+		usage, ok := openAIUsageFromGJSON(usageValue)
+		if !ok {
+			continue
+		}
+		mergeHostedImageGenToolUsage(gjson.GetBytes(body, candidate.imageUsagePath), &usage)
+		return usage, true
+	}
+	return OpenAIUsage{}, false
+}
+
+// validateRawChatCompletionsStreamChunk 校验上游流式 Chat Completions chunk 的基本
+// 形态：非终止 data 载荷必须是 JSON 对象，带 choices 数组且元素均为对象；choices
+// 为空数组合法（usage-only chunk）。不满足时该 chunk 不能当作成功的流式输出透传。
+// FORK-ANCHOR: cc-raw-stream-response-shape-validation（二开：C→C 流式 chunk 缺 choices/非数组/元素非对象按上游响应非法处理）
+func validateRawChatCompletionsStreamChunk(payload []byte) error {
+	if !gjson.ValidBytes(payload) {
+		return errors.New("chunk is not valid JSON")
+	}
+	root := gjson.ParseBytes(payload)
+	if !root.IsObject() {
+		return errors.New("chunk is not an object")
+	}
+	choices := root.Get("choices")
+	if !choices.Exists() {
+		return errors.New("missing choices")
+	}
+	if !choices.IsArray() {
+		return errors.New("choices is not an array")
+	}
+	for i, choice := range choices.Array() {
+		if !choice.IsObject() {
+			return fmt.Errorf("choices[%d] is not an object", i)
+		}
+	}
+	return nil
+}
+
+// newOpenAIRawStreamInvalidChunkFailoverError 处理"上游 SSE chunk 形态非法且尚未
+// 向客户端写出任何字节"的情况：响应头还没提交，可以透明换号重试。
+// FORK-ANCHOR: cc-raw-stream-response-shape-validation（二开：畸形 chunk 未写出时构造可换号错误）
+func newOpenAIRawStreamInvalidChunkFailoverError(
+	c *gin.Context,
+	account *Account,
+	upstreamRequestID string,
+	cause error,
+) *UpstreamFailoverError {
+	recordOpenAIRawStreamInvalidChunk(c, account, upstreamRequestID, cause, "failover")
+	headers := http.Header{}
+	if id := strings.TrimSpace(upstreamRequestID); id != "" {
+		headers.Set("x-request-id", id)
+	}
+	return &UpstreamFailoverError{
+		StatusCode:      http.StatusBadGateway,
+		ResponseBody:    openAIRawStreamTruncatedErrorBody(cause),
+		ResponseHeaders: headers,
+	}
+}
+
+// recordOpenAIRawStreamInvalidChunk 把上游流内畸形 chunk 记入 ops 上下文，使其在
+// 错误日志与上游错误事件中可见。
+// FORK-ANCHOR: cc-raw-stream-response-shape-validation（二开：畸形 chunk 记入 ops 上游错误事件）
+func recordOpenAIRawStreamInvalidChunk(c *gin.Context, account *Account, upstreamRequestID string, cause error, kind string) {
+	if c == nil {
+		return
+	}
+	message := "Upstream Chat Completions stream chunk malformed: " + cause.Error()
+	platform := PlatformOpenAI
+	accountID := int64(0)
+	accountName := ""
+	if account != nil {
+		platform = account.Platform
+		accountID = account.ID
+		accountName = account.Name
+	}
+	setOpsUpstreamError(c, http.StatusBadGateway, message, "")
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		ProxyID:            opsUpstreamProxyID(account),
+		ProxyName:          opsUpstreamProxyName(account),
+		Platform:           platform,
+		AccountID:          accountID,
+		AccountName:        accountName,
+		UpstreamStatusCode: http.StatusBadGateway,
+		UpstreamRequestID:  strings.TrimSpace(upstreamRequestID),
+		Kind:               kind,
+		Message:            message,
+	})
+}
+
+// validateRawChatCompletionsResponseShape 校验上游非流式 Chat Completions 响应的基本形态：
+// choices 必须为非空数组，且首元素带 message 对象。不满足时该响应不能当作一次
+// 成功的 chat completion 透传给客户端，按上游响应非法处理。
+// FORK-ANCHOR: cc-raw-nonstream-response-shape-validation（二开：C→C 非流式响应缺 choices/空数组/非数组/首元素缺 message 按上游响应非法处理）
+func validateRawChatCompletionsResponseShape(body []byte) error {
+	payload := unwrapCCDataEnvelope(body)
+	choices := gjson.GetBytes(payload, "choices")
+	if !choices.Exists() {
+		return errors.New("missing choices")
+	}
+	if !choices.IsArray() {
+		return errors.New("choices is not an array")
+	}
+	items := choices.Array()
+	if len(items) == 0 {
+		return errors.New("choices is empty")
+	}
+	message := items[0].Get("message")
+	if !message.Exists() || !message.IsObject() {
+		return errors.New("choices[0].message is missing")
+	}
+	return nil
 }
 
 // bufferRawChatCompletions 透传上游 CC 非流式 JSON 响应。
@@ -645,6 +945,11 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		}
 		return nil, fmt.Errorf("read upstream body: %w", err)
 	}
+	// FORK-ANCHOR: cc-raw-nonstream-response-shape-validation（二开：C→C 非流式响应形态非法时以 Chat Completions 错误格式回写并返回）
+	if shapeErr := validateRawChatCompletionsResponseShape(respBody); shapeErr != nil {
+		writeChatCompletionsError(c, http.StatusBadGateway, "api_error", "Failed to parse upstream response")
+		return nil, fmt.Errorf("invalid chat completions response: %w", shapeErr)
+	}
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
@@ -652,8 +957,30 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	observer.ObserveOpenAI(respBody, strings.TrimSpace(gjson.GetBytes(respBody, "type").String()))
 
 	var usage OpenAIUsage
-	if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(respBody); ok {
+	// FORK-ANCHOR: cc-raw-usage-recognizable-fields（二开：C→C 非流式使用严格 usage 提取，空对象/字段未识别按缺失告警）
+	if parsedUsage, ok := extractRawChatCompletionsUsage(respBody); ok {
 		usage = parsedUsage
+	} else {
+		// FORK-ANCHOR: cc-raw-nonstream-missing-usage-warn（二开：usage 缺失或解析失败记 warn 日志，仍按 0 计费）
+		var logCtx context.Context
+		if c != nil && c.Request != nil {
+			logCtx = c.Request.Context()
+		}
+		upstreamEndpoint := GetActualOpenAIUpstreamEndpoint(c)
+		if upstreamEndpoint == "" {
+			upstreamEndpoint = "/v1/chat/completions"
+		}
+		accountID := int64(0)
+		if account != nil {
+			accountID = account.ID
+		}
+		logger.FromContext(logCtx).Warn("openai chat_completions raw: upstream response missing usage",
+			zap.String("request_id", firstNonEmpty(requestID, resp.Header.Get("xai-request-id"))),
+			zap.String("original_model", originalModel),
+			zap.String("upstream_model", upstreamModel),
+			zap.String("upstream_endpoint", upstreamEndpoint),
+			zap.Int64("account_id", accountID),
+		)
 	}
 	responseModel := gjson.GetBytes(respBody, "model").String()
 	if requiresBillableGrokChatUsage(account, billingModel, upstreamModel, responseModel) && !hasBillableGrokChatUsage(usage) {

@@ -1335,7 +1335,12 @@ func TestForwardAsRawChatCompletions_RestoresMappedResponseModel(t *testing.T) {
 			for _, returned := range []string{"zhipu/glm-5.3", "glm-5.3-alias"} {
 				t.Run(fmt.Sprintf("stream=%v/mapped=%v/%s", stream, mapped, returned), func(t *testing.T) {
 					body := []byte(fmt.Sprintf(`{"model":"public","messages":[{"role":"user","content":"hello"}],"stream":%v}`, stream))
-					payload := `{"id":"chatcmpl_1","model":"` + returned + `","choices":[{"index":0,"delta":{"content":"keep alias"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`
+					// FORK-ANCHOR: cc-raw-nonstream-response-shape-validation（二开：非流式响应必须带 message，流式才用 delta）
+					choice := `{"index":0,"message":{"role":"assistant","content":"keep alias"},"finish_reason":"stop"}`
+					if stream {
+						choice = `{"index":0,"delta":{"content":"keep alias"},"finish_reason":"stop"}`
+					}
+					payload := `{"id":"chatcmpl_1","model":"` + returned + `","choices":[` + choice + `],"usage":{"prompt_tokens":1,"completion_tokens":1}}`
 					upstreamBody, contentType := payload, "application/json"
 					if stream {
 						upstreamBody = "data: " + payload + "\n\ndata: [DONE]\n\n"

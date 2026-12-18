@@ -377,6 +377,12 @@ func anthropicAssistantToResponses(raw json.RawMessage, model string) ([]Respons
 		if strings.HasPrefix(sig, "ccswitch-openai-reasoning-v1:") {
 			continue
 		}
+		// The bridge's own synthetic signature is a placeholder, not provider
+		// ciphertext. Replaying it as reasoning.encrypted_content is rejected.
+		// FORK-ANCHOR: synthetic-thinking-signature-request-strip（二开：合成 thinking 签名不得作为 encrypted_content 发往上游）
+		if sig == ccAnthropicBridgeSyntheticThinkingSignature {
+			continue
+		}
 		// The Responses wire format requires a summary array even when the
 		// provider returned only ciphertext. This visible summary supplements
 		// encrypted_content; it is not a substitute for the reasoning state.

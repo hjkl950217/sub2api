@@ -300,6 +300,16 @@ func anthropicAssistantToChatMessages(raw json.RawMessage) ([]ChatMessage, error
 
 	msg.ReasoningContent = anthropicThinkingToReasoningContent(blocks, len(msg.ToolCalls) > 0)
 
+	// A turn carrying only thinking (or nothing at all) has neither content nor
+	// tool_calls and would serialize to {"role":"assistant"}, which strict
+	// upstreams reject with 400. Skip the turn: no tool_use means no tool reply
+	// can legitimately follow it, and normalizeChatMessages already drops orphan
+	// tool replies, so the remaining role order stays valid.
+	// FORK-ANCHOR: cc-anthropic-bridge-empty-assistant-guard（二开：跳过无正文、无 tool_calls 的 assistant 空壳）
+	if len(msg.ToolCalls) == 0 && msg.ReasoningContent == "" && len(msg.Content) == 0 {
+		return nil, nil
+	}
+
 	return []ChatMessage{msg}, nil
 }
 
@@ -493,11 +503,24 @@ func chatMessageToAnthropicBlocks(message ChatMessage) []AnthropicContentBlock {
 	}
 
 	text := chatMessageContentText(message.Content)
-	// DeepSeek reasoning-only fallback: when there is no text and no tool calls,
-	// surface the reasoning content as visible text so the turn isn't empty.
-	if text == "" && strings.TrimSpace(reasoning) != "" && len(message.ToolCalls) == 0 {
-		text = reasoning
+	duplicatedReasoning := reasoning != "" && text == reasoning
+	var visibleText string
+	var leakedThinking []string
+	if !duplicatedReasoning {
+		visibleText, leakedThinking = ccSplitThinkingTagsFromText(text)
 	}
+	for _, thinking := range leakedThinking {
+		if strings.TrimSpace(thinking) == "" {
+			continue
+		}
+		blocks = append(blocks, AnthropicContentBlock{
+			Type:      "thinking",
+			Thinking:  thinking,
+			Signature: ccAnthropicThinkingSignature("", thinking),
+		})
+	}
+	text = visibleText
+	// 不再把无正文响应的 reasoning 复制成可见 text；推理内容只保留在 thinking 块。
 	if text != "" || len(message.ToolCalls) == 0 {
 		blocks = append(blocks, AnthropicContentBlock{Type: "text", Text: text})
 	}
@@ -606,6 +629,15 @@ type ChatCompletionsToAnthropicStreamState struct {
 	currentThinkingSigned  bool
 	currentThinkingHasText bool
 
+	// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard
+	// 部分上游把思考包在 content 的 <thinking> 等标签里返回；仅在正文以这些
+	// 标签开头时启用解析，把标签内容搬回 thinking 块，避免进入可见正文。
+	textGuard ccTextGuard
+
+	// FORK-ANCHOR: cc-anthropic-bridge-reasoning-copy-guard
+	// 整段推理被上游原样复制进 content 时，不再作为可见正文重复显示。
+	dupGuard ccReasoningDuplicateGuard
+
 	// Tool calls keyed by the upstream tool_call index. Anthropic SSE requires
 	// sequential content_block lifecycles: at most one tool_use block stays open
 	// and streams live deltas, while sibling parallel tool_calls announced
@@ -652,6 +684,35 @@ func NewChatCompletionsToAnthropicStreamState(model string) *ChatCompletionsToAn
 	}
 }
 
+// ccGuardEmitSpans 把通用思考标签守卫输出的文本片段映射到 Anthropic 事件：
+// thinking 片段进 thinking 块，其余进 text 块。
+func (s *ChatCompletionsToAnthropicStreamState) ccGuardEmitSpans(spans []ccTextSpan) []AnthropicStreamEvent {
+	var events []AnthropicStreamEvent
+	for _, span := range spans {
+		if span.Text == "" {
+			continue
+		}
+		if span.Kind == ccTextSpanThinking {
+			events = append(events, ensureCCAnthropicThinkingBlock(s)...)
+			if strings.TrimSpace(span.Text) != "" {
+				s.currentThinkingHasText = true
+			}
+			events = append(events, ccAnthropicDelta(s, &AnthropicDelta{
+				Type:     "thinking_delta",
+				Thinking: span.Text,
+			})...)
+			continue
+		}
+		events = append(events, closeCCAnthropicBlockIfOpen(s, "thinking")...)
+		events = append(events, ensureCCAnthropicTextBlock(s)...)
+		events = append(events, ccAnthropicDelta(s, &AnthropicDelta{
+			Type: "text_delta",
+			Text: span.Text,
+		})...)
+	}
+	return events
+}
+
 // ChatCompletionsChunkToAnthropicEvents converts one Chat Completions stream
 // chunk into zero or more Anthropic stream events, updating state as it goes.
 func ChatCompletionsChunkToAnthropicEvents(
@@ -682,9 +743,17 @@ func ChatCompletionsChunkToAnthropicEvents(
 	events = append(events, ensureCCAnthropicMessageStart(state)...)
 
 	for _, choice := range chunk.Choices {
+		// Anthropic Messages 单次请求只有一个输出流（对应上游 n=1）。上游 n>1 时
+		// 同一 chunk 会带多个候选，全部转换会让不同候选的文本块与工具块在一条流里
+		// 交错；只处理 index 0 的候选，与 C→R 方向的流式过滤保持一致（缺省 index
+		// 反序列化为 0，仍按首个候选处理）。usage-only chunk 没有 choices，不受影响。
+		if choice.Index != 0 {
+			continue
+		}
 		// Reasoning content → thinking block.
 		reasoning := choice.Delta.reasoningText()
 		if reasoning != nil && *reasoning != "" {
+			state.dupGuard.appendReasoning(*reasoning)
 			events = append(events, ensureCCAnthropicThinkingBlock(state)...)
 			if strings.TrimSpace(*reasoning) != "" {
 				state.currentThinkingHasText = true
@@ -695,18 +764,15 @@ func ChatCompletionsChunkToAnthropicEvents(
 			})...)
 		}
 
-		// Text content → text block (closes any open thinking block first).
+		// Text content → text block；以思考标签开头的 tracing 内容由 guard 搬入 thinking。
 		if choice.Delta.Content != nil && *choice.Delta.Content != "" {
-			events = append(events, closeCCAnthropicBlockIfOpen(state, "thinking")...)
-			events = append(events, ensureCCAnthropicTextBlock(state)...)
-			events = append(events, ccAnthropicDelta(state, &AnthropicDelta{
-				Type: "text_delta",
-				Text: *choice.Delta.Content,
-			})...)
+			events = append(events, state.dupGuard.feed(state, *choice.Delta.Content)...)
 		}
 
 		// Tool calls → tool_use blocks.
 		for _, toolCall := range choice.Delta.ToolCalls {
+			events = append(events, state.dupGuard.flush(state)...)
+			events = append(events, state.ccGuardEmitSpans(state.textGuard.finish())...)
 			events = append(events, closeCCAnthropicBlockIfOpen(state, "thinking")...)
 			events = append(events, handleCCAnthropicToolCall(state, &toolCall)...)
 		}
@@ -731,6 +797,8 @@ func FinalizeChatCompletionsAnthropicStream(state *ChatCompletionsToAnthropicStr
 	if !state.MessageStartSent {
 		events = append(events, ensureCCAnthropicMessageStart(state)...)
 	}
+	events = append(events, state.dupGuard.flush(state)...)
+	events = append(events, state.ccGuardEmitSpans(state.textGuard.finish())...)
 
 	if state.ContentBlockOpen && state.CurrentBlockType != "tool_use" {
 		events = append(events, closeCCAnthropicBlock(state)...)

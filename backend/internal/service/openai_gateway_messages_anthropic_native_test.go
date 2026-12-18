@@ -534,6 +534,27 @@ func TestNativeAnthropicThinkingSigGuard(t *testing.T) {
 			wantNeed:  false,
 		},
 		{
+			name: "empty signature_delta still needs backfill",
+			payloads: []string{
+				`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hi"}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":""}}`,
+				`{"type":"content_block_stop","index":0}`,
+			},
+			wantIndex: 0,
+			wantNeed:  true,
+		},
+		{
+			name: "whitespace-only thinking does not need backfill",
+			payloads: []string{
+				`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" "}}`,
+				`{"type":"content_block_stop","index":0}`,
+			},
+			wantIndex: 0,
+			wantNeed:  false,
+		},
+		{
 			name: "text block untouched",
 			payloads: []string{
 				`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
@@ -567,6 +588,26 @@ func TestNativeAnthropicThinkingSigGuard(t *testing.T) {
 			},
 			wantIndex: 0,
 			wantNeed:  true,
+		},
+		{
+			name: "thinking text in content_block_start without delta needs backfill",
+			payloads: []string{
+				`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"whole reasoning","signature":""}}`,
+				`{"type":"content_block_stop","index":0}`,
+			},
+			wantIndex: 0,
+			wantNeed:  true,
+		},
+		{
+			name: "non-thinking block start abandons unstopped thinking block",
+			payloads: []string{
+				`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"a"}}`,
+				`{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+				`{"type":"content_block_stop","index":0}`,
+			},
+			wantIndex: 0,
+			wantNeed:  false,
 		},
 		{
 			name:     "unrelated payloads skipped",

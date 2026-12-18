@@ -47,6 +47,12 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 		out.System = system
 	}
 
+	// FORK-ANCHOR: anthropic-stop-sequences-responses-mapping（Responses 的
+	// stop 是 string 或 []string；转成 Anthropic 的 stop_sequences，不再静默丢弃）
+	if stopSeqs := responsesStopToAnthropicStopSeqs(req.Stop); len(stopSeqs) > 0 {
+		out.StopSeqs = stopSeqs
+	}
+
 	// max_output_tokens → max_tokens
 	if req.MaxOutputTokens != nil && *req.MaxOutputTokens > 0 {
 		out.MaxTokens = *req.MaxOutputTokens
@@ -148,6 +154,11 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 
 	// reasoning.effort → output_config.effort + thinking
 	if req.Reasoning != nil && req.Reasoning.Effort != "" {
+		// FORK-ANCHOR: responses-to-anthropic-effort-none（二开：none/minimal 是
+		// OpenAI 语义里的关闭或最低推理，不能映射成开启 thinking 加 10240 预算）
+		if req.Reasoning.Effort == "none" || req.Reasoning.Effort == "minimal" {
+			return out, nil
+		}
 		effort := mapResponsesEffortToAnthropic(req.Reasoning.Effort)
 		out.OutputConfig = &AnthropicOutputConfig{Effort: effort}
 		// Enable thinking for non-low efforts. Adaptive-only models (Fable 5,
@@ -212,6 +223,33 @@ func defaultThinkingBudget(effort string) int {
 //	medium → medium
 //	high   → high
 //	xhigh  → max
+//
+// responsesStopToAnthropicStopSeqs 把 Responses 的 stop（string 或 []string）
+// 转成 Anthropic stop_sequences。空值与非法形态返回 nil。
+func responsesStopToAnthropicStopSeqs(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var single string
+	if err := json.Unmarshal(raw, &single); err == nil {
+		if single = strings.TrimSpace(single); single != "" {
+			return []string{single}
+		}
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal(raw, &list); err == nil {
+		out := make([]string, 0, len(list))
+		for _, s := range list {
+			if strings.TrimSpace(s) != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
 func mapResponsesEffortToAnthropic(effort string) string {
 	if effort == "xhigh" {
 		return "max"
@@ -264,10 +302,7 @@ func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw js
 
 		case item.Type == "function_call":
 			// function_call → assistant message with tool_use block
-			input := json.RawMessage("{}")
-			if item.Arguments != "" {
-				input = json.RawMessage(item.Arguments)
-			}
+			input := responsesFunctionArgumentsToAnthropicInput(item.Arguments)
 			block := AnthropicContentBlock{
 				Type:  "tool_use",
 				ID:    fromResponsesCallIDToAnthropic(item.CallID),
@@ -391,6 +426,29 @@ func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw js
 	}
 
 	return system, messages, nil
+}
+
+// responsesFunctionArgumentsToAnthropicInput 把 Responses 历史里的
+// function_call arguments 转成 Anthropic tool_use.input。
+//
+// 规则：先交给 chatToolArguments 处理（空串→{}，合法 JSON 字节不变，截断
+// 结构保守修复，不可修复的文本包成 {"input":"<原文>"}）。chatToolArguments
+// 的字节不变约定允许合法标量或数组（如 123、true、[1,2]、"text"）原样返回，
+// 但 Anthropic 要求 tool_use.input 必须是 JSON 对象。因此跳过前导空白后
+// 首字符不是 '{' 时，把该结果整体包成 {"input":"<结果>"}，保证原文可见且
+// 请求不会因 input 形态不合法被 400 拒绝。
+func responsesFunctionArgumentsToAnthropicInput(arguments string) json.RawMessage {
+	fixed := chatToolArguments(arguments)
+	if strings.HasPrefix(strings.TrimSpace(fixed), "{") {
+		return json.RawMessage(fixed)
+	}
+	wrapped, err := json.Marshal(struct {
+		Input string `json:"input"`
+	}{Input: fixed})
+	if err != nil {
+		return json.RawMessage("{}")
+	}
+	return json.RawMessage(wrapped)
 }
 
 func responsesFunctionOutputToAnthropicContent(item ResponsesInputItem) json.RawMessage {
@@ -614,8 +672,9 @@ func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessag
 	// Array of content parts → Anthropic content blocks.
 	var parts []ResponsesContentPart
 	if err := json.Unmarshal(raw, &parts); err != nil {
-		// Pass through as-is if we can't parse
-		return raw, nil
+		// 既不是 JSON 字符串也不是 parts 数组（对象、数字、布尔等）。原样透传
+		// 会让 Anthropic 拒收 content；降级成字符串，形态合法且原文对模型可见。
+		return json.Marshal(string(raw))
 	}
 
 	var blocks []AnthropicContentBlock
@@ -669,7 +728,9 @@ func convertResponsesAssistantToAnthropicContent(raw json.RawMessage) (json.RawM
 	// Array of content parts → Anthropic content blocks.
 	var parts []ResponsesContentPart
 	if err := json.Unmarshal(raw, &parts); err != nil {
-		return raw, nil
+		// 既不是 JSON 字符串也不是 parts 数组（对象、数字、布尔等）时降级成
+		// 字符串，避免把 Anthropic 不接受的 content 形态原样发出。
+		return json.Marshal(string(raw))
 	}
 
 	var blocks []AnthropicContentBlock
@@ -707,8 +768,14 @@ func fromResponsesCallIDToAnthropic(id string) string {
 	return id
 }
 
-// dataURIToAnthropicImageSource parses a data URI into an AnthropicImageSource.
+// dataURIToAnthropicImageSource parses a data URI or http(s) URL into an
+// AnthropicImageSource.
 func dataURIToAnthropicImageSource(dataURI string) *AnthropicImageSource {
+	// FORK-ANCHOR: responses-to-anthropic-image-url（二开：Anthropic 图片源支持
+	// url 类型，Chat→Responses 保留下来的 http(s) 图片地址不再被丢弃）
+	if strings.HasPrefix(dataURI, "https://") || strings.HasPrefix(dataURI, "http://") {
+		return &AnthropicImageSource{Type: "url", URL: dataURI}
+	}
 	if !strings.HasPrefix(dataURI, "data:") {
 		return nil
 	}
@@ -734,6 +801,9 @@ func dataURIToAnthropicImageSource(dataURI string) *AnthropicImageSource {
 // dataURIToAnthropicFileSource parses a data URI into a document source.
 // file_id-only parts are not convertible here and stay dropped.
 func dataURIToAnthropicFileSource(fileData string) *AnthropicImageSource {
+	if !strings.HasPrefix(fileData, "data:") {
+		return nil
+	}
 	return dataURIToAnthropicImageSource(fileData)
 }
 
@@ -871,7 +941,8 @@ func convertResponsesToAnthropicToolChoice(raw json.RawMessage) (json.RawMessage
 		case "none":
 			return json.Marshal(map[string]string{"type": "none"})
 		default:
-			return raw, nil
+			// Anthropic 只接受对象形态，未知字符串原样发出会被 400 拒绝。
+			return json.Marshal(map[string]string{"type": "auto"})
 		}
 	}
 
@@ -888,15 +959,31 @@ func convertResponsesToAnthropicToolChoice(raw json.RawMessage) (json.RawMessage
 		if name == "" {
 			name = strings.TrimSpace(tc.Function.Name)
 		}
-		if name == "" {
-			return raw, nil
+		if name != "" {
+			return json.Marshal(map[string]string{
+				"type": "tool",
+				"name": name,
+			})
 		}
-		return json.Marshal(map[string]string{
-			"type": "tool",
-			"name": name,
-		})
 	}
 
-	// Pass through unknown
-	return raw, nil
+	// 已经是 Anthropic 合法的 tool_choice 对象形态时保留。
+	var existing struct {
+		Type string `json:"type"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(raw, &existing); err == nil {
+		switch existing.Type {
+		case "auto", "none", "any":
+			return raw, nil
+		case "tool":
+			if strings.TrimSpace(existing.Name) != "" {
+				return raw, nil
+			}
+		}
+	}
+
+	// 其余形态（未知 type、function 缺 name、null 等）都会被 Anthropic 拒绝，
+	// 降级为 auto。
+	return json.Marshal(map[string]string{"type": "auto"})
 }

@@ -439,6 +439,23 @@ func (i *ResponsesInputItem) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// MarshalJSON 在 outputRaw 存在时原样写出它作为 output 字段值。Responses 的
+// function_call_output.output 既可以是字符串也可以是内容分片数组（工具结果里
+// 带图片时只能是数组）；UnmarshalJSON 已把数组形态存进 outputRaw，这里必须
+// 写回原始 JSON，否则数组会退化成 Output 字符串。未设置 outputRaw 时走默认
+// 编码，保证既有的字符串形态输出字节不变。
+func (i ResponsesInputItem) MarshalJSON() ([]byte, error) {
+	type alias ResponsesInputItem
+	if len(i.outputRaw) == 0 {
+		return json.Marshal((*alias)(&i))
+	}
+	// 外层 Output 字段遮蔽 alias 里的同名 omitempty 字段，把 outputRaw 写出去。
+	return json.Marshal(struct {
+		*alias
+		Output json.RawMessage `json:"output"`
+	}{alias: (*alias)(&i), Output: i.outputRaw})
+}
+
 // ResponsesAnnotation describes an inline annotation (such as a URL citation)
 // attached to an output_text content part in the Responses API.
 type ResponsesAnnotation struct {
@@ -894,6 +911,8 @@ type ChatInputAudio struct {
 type ChatImageURL struct {
 	URL    string `json:"url"`
 	Detail string `json:"detail,omitempty"` // "auto" | "low" | "high"
+	// FORK-ANCHOR: chat-image-file-id-bridge（二开：内部桥接承载 Anthropic image file source 的 file_id）
+	FileID string `json:"file_id,omitempty"`
 }
 
 // ChatFile contains the payload of a "file" content part (e.g. PDF input).
@@ -1068,6 +1087,13 @@ func (m ChatMessage) reasoningText() string {
 }
 
 func (d ChatDelta) reasoningText() *string {
+	// FORK-ANCHOR: cc-reasoning-alias-request-read（二开：空 reasoning_content 回退到 reasoning，与非流式 ChatMessage.reasoningText 的 != "" 行为一致）
+	if d.ReasoningContent != nil && *d.ReasoningContent != "" {
+		return d.ReasoningContent
+	}
+	if d.Reasoning != nil && *d.Reasoning != "" {
+		return d.Reasoning
+	}
 	if d.ReasoningContent != nil {
 		return d.ReasoningContent
 	}

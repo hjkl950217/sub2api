@@ -46,6 +46,9 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 		ServiceTier:        req.ServiceTier,
 		PromptCacheOptions: req.PromptCacheOptions,
 		ParallelToolCalls:  req.ParallelToolCalls,
+		// FORK-ANCHOR: anthropic-stop-sequences-responses-mapping（Chat stop →
+		// Responses 透传，最终由 Anthropic 转换写 stop_sequences 或在降级时原样回传）
+		Stop: req.Stop,
 	}
 
 	// Reasoning models (gpt-5.x) do not accept sampling parameters.
@@ -117,17 +120,45 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 // array into a Responses API input items array.
 func convertChatMessagesToResponsesInput(msgs []ChatMessage) ([]ResponsesInputItem, error) {
 	var out []ResponsesInputItem
-	legacyIDs := legacyFunctionCallIDs{msgs: msgs}
+	callIDs := legacyFunctionCallIDs{msgs: msgs}
 	for _, m := range msgs {
 		switch {
 		case m.Role == "assistant" && m.FunctionCall != nil && len(m.ToolCalls) == 0:
 			m.ToolCalls = []ChatToolCall{{
-				ID:       legacyIDs.assign(m.FunctionCall.Name),
+				ID:       callIDs.assign(m.FunctionCall.Name),
 				Type:     "function",
 				Function: *m.FunctionCall,
 			}}
-		case m.Role == "function" && m.ToolCallID == "":
-			m.ToolCallID = legacyIDs.claim(m.Name)
+		case m.Role == "assistant":
+			// Modern tool_calls may reach the gateway without an id (hand-built
+			// or replayed history). The Responses API pairs function_call and
+			// function_call_output by call_id, so an id-less call gets a
+			// deterministic id and is queued for its result in call order.
+			for i := range m.ToolCalls {
+				if m.ToolCalls[i].ID == "" {
+					m.ToolCalls[i].ID = callIDs.assign(m.ToolCalls[i].Function.Name)
+					continue
+				}
+				callIDs.register(m.ToolCalls[i].Function.Name, m.ToolCalls[i].ID)
+			}
+		case m.Role == "function":
+			// FORK-ANCHOR: tool-result-claim-explicit-id（二开：显式带 tool_call_id 的结果也要标记已领取，
+			// 避免后续缺失 id 的 tool 结果复用同一个 call_id）
+			if m.ToolCallID == "" {
+				m.ToolCallID = callIDs.claim(m.Name)
+			} else {
+				callIDs.markClaimed(m.ToolCallID)
+			}
+		case m.Role == "tool":
+			// FORK-ANCHOR: tool-result-claim-explicit-id（二开：显式 tool_call_id 的结果先标记已领取，
+			// 缺失 id 的 tool 结果只能领取下一个未应答的调用）
+			if m.ToolCallID == "" {
+				// A tool result without tool_call_id is paired by name first and by
+				// call order otherwise, mirroring the legacy function path.
+				m.ToolCallID = callIDs.claimTool(m.Name)
+			} else {
+				callIDs.markClaimed(m.ToolCallID)
+			}
 		}
 		items, err := chatMessageToResponsesItems(m)
 		if err != nil {
@@ -138,34 +169,46 @@ func convertChatMessagesToResponsesInput(msgs []ChatMessage) ([]ResponsesInputIt
 	return out, nil
 }
 
-// legacyFunctionCallIDs pairs legacy function calls with their results. Legacy
-// function calling carries no call IDs: the assistant turn has function_call
-// and the role=function result refers to it only by name, while the Responses
-// API pairs function_call and function_call_output by call_id. IDs follow
-// message order, so a replayed history converts to the same input, and skip
-// IDs already used by tool_calls in the same conversation.
+// legacyFunctionCallIDs assigns and pairs call IDs for replayed history. It
+// serves both legacy function calling (function_call / role=function, which
+// carries no IDs at all and refers to a call only by name) and modern
+// tool_calls that arrive without an id (paired by call order). The Responses
+// API pairs function_call and function_call_output by call_id, while the Chat
+// protocol may omit both sides of that pairing. IDs follow message order, so a
+// replayed history converts to the same input, and skip IDs already used by
+// tool_calls in the same conversation.
 type legacyFunctionCallIDs struct {
 	msgs    []ChatMessage
 	used    map[string]bool
 	next    int
 	pending map[string][]string
+	order   []string
+	claimed map[string]bool
 }
 
-// assign returns a new call ID for a legacy function call and queues it for
-// the next result with the same function name.
-func (ids *legacyFunctionCallIDs) assign(name string) string {
-	if ids.used == nil {
-		ids.used = make(map[string]bool)
-		ids.pending = make(map[string][]string)
-		for _, m := range ids.msgs {
-			for _, tc := range m.ToolCalls {
+func (ids *legacyFunctionCallIDs) init() {
+	if ids.used != nil {
+		return
+	}
+	ids.used = make(map[string]bool)
+	ids.pending = make(map[string][]string)
+	ids.claimed = make(map[string]bool)
+	for _, m := range ids.msgs {
+		for _, tc := range m.ToolCalls {
+			if tc.ID != "" {
 				ids.used[tc.ID] = true
 			}
-			if m.ToolCallID != "" {
-				ids.used[m.ToolCallID] = true
-			}
+		}
+		if m.ToolCallID != "" {
+			ids.used[m.ToolCallID] = true
 		}
 	}
+}
+
+// assign returns a new call ID for a call without one and queues it for the
+// next result with the same function name.
+func (ids *legacyFunctionCallIDs) assign(name string) string {
+	ids.init()
 	var id string
 	for {
 		ids.next++
@@ -174,20 +217,65 @@ func (ids *legacyFunctionCallIDs) assign(name string) string {
 			break
 		}
 	}
-	ids.used[id] = true
-	ids.pending[name] = append(ids.pending[name], id)
+	ids.register(name, id)
 	return id
 }
 
-// claim returns the oldest unanswered call ID for name, or "" when no legacy
-// call with that name precedes the result.
+// register queues an existing call ID under name so a result that lost its
+// tool_call_id can claim it. It does not change the call's own ID.
+func (ids *legacyFunctionCallIDs) register(name, id string) {
+	ids.init()
+	ids.used[id] = true
+	ids.pending[name] = append(ids.pending[name], id)
+	ids.order = append(ids.order, id)
+}
+
+// claim returns the oldest unanswered call ID for name, or "" when no call
+// with that name precedes the result.
 func (ids *legacyFunctionCallIDs) claim(name string) string {
-	queue := ids.pending[name]
-	if len(queue) == 0 {
-		return ""
+	ids.init()
+	for len(ids.pending[name]) > 0 {
+		id := ids.pending[name][0]
+		ids.pending[name] = ids.pending[name][1:]
+		if ids.claimed[id] {
+			continue
+		}
+		ids.claimed[id] = true
+		return id
 	}
-	ids.pending[name] = queue[1:]
-	return queue[0]
+	return ""
+}
+
+// markClaimed marks an explicit call ID as already answered so a later result
+// that lost its tool_call_id cannot claim it again.
+// FORK-ANCHOR: tool-result-claim-explicit-id
+func (ids *legacyFunctionCallIDs) markClaimed(id string) {
+	if id == "" {
+		return
+	}
+	ids.init()
+	ids.claimed[id] = true
+}
+
+// claimTool returns the oldest unanswered call ID for name, falling back to the
+// oldest unanswered call of any name. Standard Chat tool results carry no tool
+// name, so call order is the only pairing signal left when tool_call_id is
+// empty.
+func (ids *legacyFunctionCallIDs) claimTool(name string) string {
+	ids.init()
+	if id := ids.claim(name); id != "" {
+		return id
+	}
+	for len(ids.order) > 0 {
+		id := ids.order[0]
+		ids.order = ids.order[1:]
+		if ids.claimed[id] {
+			continue
+		}
+		ids.claimed[id] = true
+		return id
+	}
+	return ""
 }
 
 // chatMessageToResponsesItems converts a single ChatMessage into one or more
@@ -285,19 +373,140 @@ func chatAssistantToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
 
 	// Emit one function_call item per tool_call.
 	for _, tc := range m.ToolCalls {
-		args := tc.Function.Arguments
-		if args == "" {
-			args = "{}"
-		}
 		items = append(items, ResponsesInputItem{
 			Type:      "function_call",
 			CallID:    tc.ID,
 			Name:      tc.Function.Name,
-			Arguments: args,
+			Arguments: chatToolArguments(tc.Function.Arguments),
 		})
 	}
 
 	return items, nil
+}
+
+// chatToolArguments returns a legal JSON arguments string for a replayed
+// function_call.
+//
+// The upstream Responses API rejects arguments that are not valid JSON, while
+// Chat clients may store them verbatim in history. Compatibility rules:
+//   - an empty string becomes "{}" (the upstream default for no arguments);
+//   - arguments that already parse as JSON are returned byte-for-byte
+//     unchanged, never re-serialized, so key order and formatting survive a
+//     replay;
+//   - a JSON null parses but is not a usable argument object, so it follows the
+//     repair path;
+//   - invalid JSON is repaired conservatively only when closing unterminated
+//     structures (or dropping trailing junk after a complete value) yields
+//     valid JSON;
+//   - anything still invalid is wrapped as {"input":"<original>"}: the text is
+//     kept visible to the model instead of being sent as malformed JSON.
+func chatToolArguments(args string) string {
+	if args == "" {
+		return "{}"
+	}
+	if json.Valid([]byte(args)) && strings.TrimSpace(args) != "null" {
+		return args
+	}
+	if repaired, ok := repairTruncatedToolArguments(args); ok {
+		return repaired
+	}
+	return wrapToolArguments(args)
+}
+
+// wrapToolArguments keeps an unusable arguments string as the "input" field of
+// a valid JSON object.
+func wrapToolArguments(args string) string {
+	wrapped, err := json.Marshal(struct {
+		Input string `json:"input"`
+	}{Input: args})
+	if err != nil {
+		return "{}"
+	}
+	return string(wrapped)
+}
+
+// repairTruncatedToolArguments turns a malformed history arguments string into
+// valid JSON by closing unterminated structures, or by cutting trailing junk
+// after a complete value. It reports false unless the repaired text is
+// provably valid JSON: brackets must close in order, an open string may only be
+// closed when it does not end on a dangling backslash, and truncation only
+// keeps the last complete value.
+func repairTruncatedToolArguments(raw string) (string, bool) {
+	src := strings.TrimSpace(raw)
+	if src == "" {
+		return "", false
+	}
+
+	var stack []byte
+	inString := false
+	escaped := false
+	opened := false
+	lastBalanced := -1
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{':
+			opened = true
+			stack = append(stack, '}')
+		case '[':
+			opened = true
+			stack = append(stack, ']')
+		case '}', ']':
+			if len(stack) == 0 || stack[len(stack)-1] != c {
+				if opened && lastBalanced > 0 {
+					return trimToolArgumentsTail(src[:lastBalanced])
+				}
+				return "", false
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				lastBalanced = i + 1
+			}
+		}
+	}
+
+	if !opened {
+		return "", false
+	}
+	if inString {
+		if escaped {
+			return "", false
+		}
+		src += `"`
+	}
+	if len(stack) == 0 {
+		return trimToolArgumentsTail(src[:lastBalanced])
+	}
+	for i := len(stack) - 1; i >= 0; i-- {
+		src += string(stack[i])
+	}
+	if !json.Valid([]byte(src)) {
+		return "", false
+	}
+	return src, true
+}
+
+func trimToolArgumentsTail(candidate string) (string, bool) {
+	candidate = strings.TrimSpace(candidate)
+	if candidate == "" || !json.Valid([]byte(candidate)) {
+		return "", false
+	}
+	return candidate, true
 }
 
 // parseAssistantContent splits assistant content into visible text and reasoning.
@@ -362,19 +571,22 @@ func parseAssistantContent(raw json.RawMessage) (string, string, error) {
 }
 
 // chatToolToResponses converts a tool result message (role=tool) into a
-// function_call_output item.
+// function_call_output item. ToolCallID is either the client's own ID or one
+// claimed from the matching call when the message lost it (see
+// legacyFunctionCallIDs.claimTool).
 func chatToolToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
-	output, err := parseChatContent(m.Content)
+	output, outputRaw, err := chatToolResultOutput(m.Content)
 	if err != nil {
 		return nil, err
 	}
-	if output == "" {
+	if output == "" && len(outputRaw) == 0 {
 		output = "(empty)"
 	}
 	return []ResponsesInputItem{{
-		Type:   "function_call_output",
-		CallID: m.ToolCallID,
-		Output: output,
+		Type:      "function_call_output",
+		CallID:    m.ToolCallID,
+		Output:    output,
+		outputRaw: outputRaw,
 	}}, nil
 }
 
@@ -383,11 +595,11 @@ func chatToolToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
 // assigned to the matching legacy call (see legacyFunctionCallIDs); without a
 // matching call the Name field is used as call_id.
 func chatFunctionToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
-	output, err := parseChatContent(m.Content)
+	output, outputRaw, err := chatToolResultOutput(m.Content)
 	if err != nil {
 		return nil, err
 	}
-	if output == "" {
+	if output == "" && len(outputRaw) == 0 {
 		output = "(empty)"
 	}
 	callID := m.ToolCallID
@@ -395,24 +607,78 @@ func chatFunctionToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
 		callID = m.Name
 	}
 	return []ResponsesInputItem{{
-		Type:   "function_call_output",
-		CallID: callID,
-		Output: output,
+		Type:      "function_call_output",
+		CallID:    callID,
+		Output:    output,
+		outputRaw: outputRaw,
 	}}, nil
 }
 
-// parseChatContent returns the string value of a ChatMessage Content field.
-// Content can be a JSON string or an array of typed parts. Array content is
-// flattened to text by concatenating text parts and ignoring non-text parts.
-func parseChatContent(raw json.RawMessage) (string, error) {
-	parsed, err := parseChatMessageContent(raw)
+// chatToolResultOutput converts the content of a tool result into the
+// function_call_output payload. Plain text and text-only parts stay a string,
+// which is the shape clients send in practice. A parts array that carries media
+// (image_url) becomes a Responses output content array: flattening it to text
+// would drop the image and leave the model with "(empty)" or text only.
+func chatToolResultOutput(content json.RawMessage) (string, json.RawMessage, error) {
+	parsed, err := parseChatMessageContent(content)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if parsed.Text != nil {
-		return *parsed.Text, nil
+		return *parsed.Text, nil, nil
 	}
-	return flattenChatContentParts(parsed.Parts), nil
+	parts := chatToolOutputParts(parsed.Parts)
+	for _, p := range parts {
+		if p.Type == "input_text" {
+			continue
+		}
+		raw, err := json.Marshal(parts)
+		if err != nil {
+			return "", nil, err
+		}
+		// Output keeps a text view for consumers that only read the string
+		// field. MarshalJSON prefers outputRaw, so the wire value is the array.
+		return flattenChatContentParts(parsed.Parts), raw, nil
+	}
+	return flattenChatContentParts(parsed.Parts), nil, nil
+}
+
+// chatToolOutputParts maps Chat tool-result content parts to Responses content
+// parts. Text, image and file parts survive: the Responses output array accepts
+// input_text, input_image and input_file, while audio parts have no tool_result
+// equivalent. Images without a usable URL or file_id are dropped so no invalid
+// part is emitted. 二开：新增 file 分片支持（document 块转成 input_file）。
+func chatToolOutputParts(parts []ChatContentPart) []ResponsesContentPart {
+	var out []ResponsesContentPart
+	for _, p := range parts {
+		switch p.Type {
+		case "text":
+			if p.Text != "" {
+				out = append(out, ResponsesContentPart{Type: "input_text", Text: p.Text})
+			}
+		case "image_url":
+			if p.ImageURL == nil {
+				continue
+			}
+			// FORK-ANCHOR: chat-image-file-id-bridge（二开：image_url 分片支持 file_id，映射为 Responses input_image.file_id）
+			if p.ImageURL.URL != "" && !isEmptyBase64DataURI(p.ImageURL.URL) {
+				out = append(out, ResponsesContentPart{Type: "input_image", ImageURL: p.ImageURL.URL})
+			} else if p.ImageURL.FileID != "" {
+				out = append(out, ResponsesContentPart{Type: "input_image", FileID: p.ImageURL.FileID})
+			}
+		case "file":
+			// FORK-ANCHOR: chat-tool-output-file-part（二开：工具结果里的 document 转出的 file 分片映射为 input_file）
+			if p.File != nil && (p.File.FileData != "" || p.File.FileID != "") {
+				out = append(out, ResponsesContentPart{
+					Type:     "input_file",
+					Filename: p.File.Filename,
+					FileData: p.File.FileData,
+					FileID:   p.File.FileID,
+				})
+			}
+		}
+	}
+	return out
 }
 
 func parseChatMessageContent(raw json.RawMessage) (chatMessageContent, error) {
@@ -460,11 +726,22 @@ func convertChatContentPartsToResponses(parts []ChatContentPart) []ResponsesCont
 				})
 			}
 		case "image_url":
-			if p.ImageURL != nil && p.ImageURL.URL != "" && !isEmptyBase64DataURI(p.ImageURL.URL) {
+			if p.ImageURL == nil {
+				continue
+			}
+			// FORK-ANCHOR: chat-image-file-id-bridge（二开：image_url 分片支持 file_id，映射为 Responses input_image.file_id）
+			switch {
+			case p.ImageURL.URL != "" && !isEmptyBase64DataURI(p.ImageURL.URL):
 				responseParts = append(responseParts, ResponsesContentPart{
 					PromptCacheBreakpoint: p.PromptCacheBreakpoint,
 					Type:                  "input_image",
 					ImageURL:              p.ImageURL.URL,
+				})
+			case p.ImageURL.FileID != "":
+				responseParts = append(responseParts, ResponsesContentPart{
+					PromptCacheBreakpoint: p.PromptCacheBreakpoint,
+					Type:                  "input_image",
+					FileID:                p.ImageURL.FileID,
 				})
 			}
 		case "file":

@@ -17,9 +17,13 @@ var (
 	openAILegacyCommandsFieldBytes = []byte(`"commands"`)
 )
 
+// FORK-ANCHOR: legacy-messages-input-history-merge（二开：同步原生 input 与 legacy
+// messages 并存时的合并语义注释）
 // normalizeOpenAIResponsesLegacyIngress accepts the Chat Completions-shaped
-// payloads that a few Responses clients still emit. Native Responses input is
-// always authoritative because this path has no separate full-replay attempt.
+// payloads that a few Responses clients still emit. When native Responses input
+// and legacy messages coexist, both histories are merged with the legacy
+// messages history first and the native input after it; only an input shape
+// that cannot be merged keeps native input and drops the messages alias.
 func normalizeOpenAIResponsesLegacyIngress(body []byte) ([]byte, bool, error) {
 	return normalizeOpenAIResponsesLegacyIngressWithConfig(nil, body)
 }
@@ -97,10 +101,18 @@ func normalizeOpenAIResponsesLegacyIngressWithConfig(cfg *config.Config, body []
 				request["input"] = legacy.input
 				applyLegacyResponsesTopLevelFields(request, legacy)
 				delete(request, "previous_response_id")
+			} else if merged, mergedOK := mergeLegacyResponsesInput(legacy.input, input); mergedOK {
+				// FORK-ANCHOR: legacy-messages-input-history-merge（二开：input 与 messages 并存时
+				// 两侧历史合并，messages 的历史在前、原生 input 在后，不再整段丢弃 messages）
+				request["input"] = merged
+				// FORK-ANCHOR: legacy-messages-merge-top-level-fields（二开：混合分支也转换 legacy 顶层
+				// Chat 字段，并删除 previous_response_id，避免服务端历史与合并历史重复）
+				applyLegacyResponsesTopLevelFields(request, legacy)
+				delete(request, "previous_response_id")
 			}
 		}
-		// messages is not a Responses field. When native input is present but the
-		// two histories are ambiguous, retain input and drop only the legacy alias.
+		// messages is not a Responses field; only requests whose input shape cannot be
+		// merged keep the old behavior of retaining native input and dropping the alias.
 		delete(request, "messages")
 		changed = true
 	}
@@ -134,24 +146,42 @@ func normalizeOpenAIResponsesLegacyIngressWithConfig(cfg *config.Config, body []
 }
 
 type convertedLegacyResponsesMessages struct {
-	input              any
-	instructions       string
-	maxOutputTokens    *int
-	temperature        *float64
-	topP               *float64
-	tools              any
-	reasoning          any
-	toolChoice         any
-	serviceTier        string
-	hasChatTools       bool
-	hasChatToolChoice  bool
-	hasReasoningEffort bool
+	input               any
+	instructions        string
+	maxOutputTokens     *int
+	temperature         *float64
+	topP                *float64
+	tools               any
+	textFormat          json.RawMessage
+	reasoning           any
+	toolChoice          any
+	serviceTier         string
+	hasChatTools        bool
+	hasChatToolChoice   bool
+	hasWebSearchOptions bool
+	hasReasoningEffort  bool
 }
 
 func convertLegacyResponsesMessages(cfg *config.Config, body []byte) (convertedLegacyResponsesMessages, error) {
 	var converted convertedLegacyResponsesMessages
+	var rawRequest map[string]any
+	if err := decodeOpenAIJSONUseNumber(body, &rawRequest); err != nil {
+		return converted, fmt.Errorf("normalize legacy Responses messages: %w", err)
+	}
+	// FORK-ANCHOR: legacy-messages-anthropic-blocks（二开：legacy messages 可能混用
+	// Anthropic 风格的 tool_use / tool_result / image 内容块，Chat 解析会静默丢弃，
+	// 先改写成 Chat 等价形态再交给 ChatCompletionsToResponses）
+	if messages, ok := rawRequest["messages"].([]any); ok {
+		if rewritten, blocksChanged := rewriteLegacyResponsesMessageBlocks(messages); blocksChanged {
+			rawRequest["messages"] = rewritten
+		}
+	}
+	chatBody, err := marshalOpenAIUpstreamJSON(rawRequest)
+	if err != nil {
+		return converted, fmt.Errorf("normalize legacy Responses messages: %w", err)
+	}
 	var chatRequest apicompat.ChatCompletionsRequest
-	if err := json.Unmarshal(body, &chatRequest); err != nil {
+	if err := json.Unmarshal(chatBody, &chatRequest); err != nil {
 		return converted, fmt.Errorf("normalize legacy Responses messages: %w", err)
 	}
 	responsesRequest, err := chatCompletionsToResponses(cfg, &chatRequest)
@@ -174,11 +204,14 @@ func convertLegacyResponsesMessages(cfg *config.Config, body []byte) (convertedL
 	if responsesRequest.Reasoning != nil {
 		converted.reasoning = responsesRequest.Reasoning
 	}
-
-	var rawRequest map[string]any
-	if err := decodeOpenAIJSONUseNumber(body, &rawRequest); err != nil {
-		return converted, fmt.Errorf("inspect legacy Responses fields: %w", err)
+	// FORK-ANCHOR: legacy-messages-response-format-websearch（二开：legacy messages
+	// 归一化回写 ChatCompletionsToResponses 已产出的 text.format 与 web_search 工具，
+	// 并在顶层字段清理时删除 response_format / web_search_options）
+	if responsesRequest.Text != nil && len(responsesRequest.Text.Format) > 0 {
+		converted.textFormat = append(json.RawMessage(nil), responsesRequest.Text.Format...)
 	}
+	converted.hasWebSearchOptions = legacyWebSearchOptionsPresent(rawRequest["web_search_options"])
+
 	converted.hasChatTools = hasChatStyleTools(rawRequest) || rawRequest["functions"] != nil
 	if converted.hasChatTools && len(responsesRequest.Tools) > 0 {
 		converted.tools = responsesRequest.Tools
@@ -192,6 +225,37 @@ func convertLegacyResponsesMessages(cfg *config.Config, body []byte) (convertedL
 		converted.toolChoice = choice
 	}
 	return converted, nil
+}
+
+// mergeLegacyResponsesInput 把 legacy messages 转换出的历史项与原生 input 合并：
+// messages 视为较早的历史放在前面，原生 input 追加在后；字符串 input 按 Responses
+// 的字符串简写当作一条 user 消息。无法识别的 input 形状返回 false，调用方保持
+// 原有行为。
+// FORK-ANCHOR: legacy-messages-input-history-merge（二开：input 与 messages 并存时
+// 合并两侧历史，messages 历史在前、原生 input 在后）
+func mergeLegacyResponsesInput(legacyInput any, nativeInput any) ([]any, bool) {
+	legacyItems, ok := legacyInput.([]any)
+	if !ok || len(legacyItems) == 0 {
+		return nil, false
+	}
+	switch native := nativeInput.(type) {
+	case []any:
+		merged := make([]any, 0, len(legacyItems)+len(native))
+		merged = append(merged, legacyItems...)
+		merged = append(merged, native...)
+		return merged, true
+	case string:
+		merged := make([]any, 0, len(legacyItems)+1)
+		merged = append(merged, legacyItems...)
+		merged = append(merged, map[string]any{
+			"type":    "message",
+			"role":    "user",
+			"content": native,
+		})
+		return merged, true
+	default:
+		return nil, false
+	}
 }
 
 func hasChatStyleTools(request map[string]any) bool {
@@ -247,8 +311,21 @@ func applyLegacyResponsesTopLevelFields(request map[string]any, legacy converted
 	if legacy.topP != nil {
 		request["top_p"] = *legacy.topP
 	}
+	// FORK-ANCHOR: legacy-messages-response-format-websearch（二开：回写 response_format
+	// 生成的 text.format 与 web_search_options 生成的 web_search 工具，避免下游收到
+	// 残留的 Chat 顶层字段）
+	if len(legacy.textFormat) > 0 {
+		textObject, _ := request["text"].(map[string]any)
+		if textObject == nil {
+			textObject = map[string]any{}
+		}
+		textObject["format"] = legacy.textFormat
+		request["text"] = textObject
+	}
 	if legacy.hasChatTools && legacy.tools != nil {
 		request["tools"] = legacy.tools
+	} else if legacy.hasWebSearchOptions {
+		request["tools"] = appendLegacyWebSearchTool(request["tools"])
 	}
 	if legacy.hasReasoningEffort && legacy.reasoning != nil {
 		request["reasoning"] = legacy.reasoning
@@ -259,7 +336,31 @@ func applyLegacyResponsesTopLevelFields(request map[string]any, legacy converted
 	if legacy.serviceTier != "" {
 		request["service_tier"] = legacy.serviceTier
 	}
-	for _, key := range []string{"max_tokens", "max_completion_tokens", "reasoning_effort", "functions", "function_call"} {
+	for _, key := range []string{"max_tokens", "max_completion_tokens", "reasoning_effort", "functions", "function_call", "response_format", "web_search_options"} {
 		delete(request, key)
 	}
+}
+
+// legacyWebSearchOptionsPresent 判断 legacy 请求是否带了 web_search_options 对象。
+func legacyWebSearchOptionsPresent(value any) bool {
+	options, ok := value.(map[string]any)
+	return ok && options != nil
+}
+
+// appendLegacyWebSearchTool 在已有工具列表里补充 web_search 工具；已有 web_search
+// 类工具时不重复追加。
+func appendLegacyWebSearchTool(existing any) []any {
+	tools, _ := existing.([]any)
+	for _, rawTool := range tools {
+		tool, _ := rawTool.(map[string]any)
+		toolType, _ := tool["type"].(string)
+		toolType = strings.ToLower(strings.TrimSpace(toolType))
+		if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" {
+			return tools
+		}
+	}
+	updated := make([]any, 0, len(tools)+1)
+	updated = append(updated, tools...)
+	updated = append(updated, map[string]any{"type": "web_search"})
+	return updated
 }
