@@ -82,8 +82,9 @@ func ResponsesToAnthropic(resp *ResponsesResponse, model string) *AnthropicRespo
 			}
 		case "function_call":
 			blocks = append(blocks, AnthropicContentBlock{
-				Type:  "tool_use",
-				ID:    fromResponsesCallID(item.CallID),
+				Type: "tool_use",
+				// FORK-ANCHOR: anthropic-tool-use-id-fallback-responses-function-call（二开：非流式 function_call 缺 call_id 时兜底）
+				ID:    anthropicToolUseID(item.CallID),
 				Name:  item.Name,
 				Input: anthropicToolUseInput(item.Type, item.Name, item.Arguments),
 			})
@@ -92,8 +93,9 @@ func ResponsesToAnthropic(resp *ResponsesResponse, model string) *AnthropicRespo
 				continue
 			}
 			blocks = append(blocks, AnthropicContentBlock{
-				Type:  "tool_use",
-				ID:    fromResponsesCallID(item.CallID),
+				Type: "tool_use",
+				// FORK-ANCHOR: anthropic-tool-use-id-fallback-responses-custom-tool-call（二开：非流式 custom_tool_call 缺 call_id 时兜底）
+				ID:    anthropicToolUseID(item.CallID),
 				Name:  item.Name,
 				Input: anthropicToolUseInput(item.Type, item.Name, item.Input),
 			})
@@ -257,7 +259,11 @@ type ResponsesEventToAnthropicState struct {
 	// PendingThinkingSignature is filled from reasoning.encrypted_content and
 	// emitted as signature_delta before the thinking block is closed.
 	PendingThinkingSignature string
-	HasToolCall              bool
+	// FORK-ANCHOR: responses-anthropic-empty-thinking-no-synthetic-sig（二开：记录当前 thinking 块是否收到非空白正文）
+	// currentThinkingHasText 标记当前打开的 thinking 块是否收到过非空白思考正文；
+	// 空正文且无真签名的块关闭时不补合成签名。
+	currentThinkingHasText bool
+	HasToolCall            bool
 
 	// textGuard 把上游正文里的 <thinking> 等标签搬进 thinking 块。
 	// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（Responses 上游 → Anthropic 客户端）
@@ -469,8 +475,9 @@ func resToAnthHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesE
 			Type:  "content_block_start",
 			Index: &idx,
 			ContentBlock: &AnthropicContentBlock{
-				Type:  "tool_use",
-				ID:    fromResponsesCallID(evt.Item.CallID),
+				Type: "tool_use",
+				// FORK-ANCHOR: anthropic-tool-use-id-fallback-responses-stream-added（二开：流式 output_item.added 缺 call_id 时兜底）
+				ID:    anthropicToolUseID(evt.Item.CallID),
 				Name:  evt.Item.Name,
 				Input: json.RawMessage("{}"),
 			},
@@ -485,7 +492,9 @@ func resToAnthHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesE
 		state.OutputIndexToBlockIdx[evt.OutputIndex] = idx
 		state.ContentBlockOpen = true
 		state.CurrentBlockType = "thinking"
+		// FORK-ANCHOR: responses-anthropic-empty-thinking-no-synthetic-sig（二开：打开 reasoning 块时重置正文标记）
 		state.PendingThinkingSignature = strings.TrimSpace(evt.Item.EncryptedContent)
+		state.currentThinkingHasText = false
 
 		events = append(events, AnthropicStreamEvent{
 			Type:  "content_block_start",
@@ -548,6 +557,8 @@ func resToAnthEmitThinkingText(text string, state *ResponsesEventToAnthropicStat
 		idx := state.ContentBlockIndex
 		state.ContentBlockOpen = true
 		state.CurrentBlockType = "thinking"
+		// FORK-ANCHOR: responses-anthropic-empty-thinking-no-synthetic-sig（二开：新开 thinking 块时重置正文标记）
+		state.currentThinkingHasText = false
 
 		events = append(events, AnthropicStreamEvent{
 			Type:  "content_block_start",
@@ -556,6 +567,10 @@ func resToAnthEmitThinkingText(text string, state *ResponsesEventToAnthropicStat
 				Type: "thinking",
 			},
 		})
+	}
+	// FORK-ANCHOR: responses-anthropic-empty-thinking-no-synthetic-sig（二开：仅非空白思考正文才计入补签条件）
+	if strings.TrimSpace(text) != "" {
+		state.currentThinkingHasText = true
 	}
 
 	idx := state.ContentBlockIndex
@@ -754,6 +769,11 @@ func resToAnthHandleReasoningDelta(evt *ResponsesStreamEvent, state *ResponsesEv
 	if !ok {
 		return nil
 	}
+	// FORK-ANCHOR: responses-anthropic-empty-thinking-no-synthetic-sig（二开：收到非空白思考正文后标记当前 thinking 块）
+	if blockIdx == state.ContentBlockIndex && state.ContentBlockOpen && state.CurrentBlockType == "thinking" &&
+		strings.TrimSpace(evt.Delta) != "" {
+		state.currentThinkingHasText = true
+	}
 
 	return []AnthropicStreamEvent{{
 		Type:  "content_block_delta",
@@ -948,24 +968,27 @@ func closeCurrentBlock(state *ResponsesEventToAnthropicState) []AnthropicStreamE
 	idx := state.ContentBlockIndex
 	var events []AnthropicStreamEvent
 	if state.CurrentBlockType == "thinking" {
-		// FORK-ANCHOR: responses-anthropic-bridge-thinking-signature-backfill-stream (二开：thinking 块关闭时无真签名则补发合成签名 signature_delta)
+		// FORK-ANCHOR: responses-anthropic-empty-thinking-no-synthetic-sig（二开：空正文且无真签名的 thinking 块不补合成签名）
 		// Emit signature_delta before stop so Claude clients retain encrypted
 		// reasoning for the next turn (required for Grok multi-turn cache).
-		// 国产上游不返回 encrypted_content 时用合成签名占位，避免严格客户端
-		// 因空签名把 thinking 块回放改标成 text。
+		// 只有持有真实 encrypted_content 签名或收到过非空白思考正文时才发签名；
+		// 空正文块不再伪造合成签名（与 native / CC 路径空块不补签约定一致）。
 		sig := strings.TrimSpace(state.PendingThinkingSignature)
-		if sig == "" {
-			sig = responsesBridgeSyntheticThinkingSignature
+		if sig != "" || state.currentThinkingHasText {
+			if sig == "" {
+				sig = responsesBridgeSyntheticThinkingSignature
+			}
+			events = append(events, AnthropicStreamEvent{
+				Type:  "content_block_delta",
+				Index: &idx,
+				Delta: &AnthropicDelta{
+					Type:      "signature_delta",
+					Signature: sig,
+				},
+			})
 		}
-		events = append(events, AnthropicStreamEvent{
-			Type:  "content_block_delta",
-			Index: &idx,
-			Delta: &AnthropicDelta{
-				Type:      "signature_delta",
-				Signature: sig,
-			},
-		})
 		state.PendingThinkingSignature = ""
+		state.currentThinkingHasText = false
 	}
 	state.ContentBlockOpen = false
 	state.ContentBlockIndex++
@@ -974,6 +997,7 @@ func closeCurrentBlock(state *ResponsesEventToAnthropicState) []AnthropicStreamE
 	state.currentToolArgsBuffer = nil
 	state.currentToolArgsValidation = nil
 	state.CurrentToolHadDelta = false
+	state.currentThinkingHasText = false
 	events = append(events, AnthropicStreamEvent{
 		Type:  "content_block_stop",
 		Index: &idx,

@@ -66,6 +66,25 @@ func AnthropicToChatCompletionsRequestWithMinOutputTokens(req *AnthropicRequest,
 		Stream:   req.Stream,
 	}
 
+	// FORK-ANCHOR: anthropic-chat-bridge-stop-sequences（二开：Anthropic stop_sequences 映射为 Chat stop，过滤空串）
+	// Chat Completions 原生支持 stop（[]string）；过滤空串后为空则保持不写该字段。
+	if len(req.StopSeqs) > 0 {
+		stops := make([]string, 0, len(req.StopSeqs))
+		for _, seq := range req.StopSeqs {
+			if seq == "" {
+				continue
+			}
+			stops = append(stops, seq)
+		}
+		if len(stops) > 0 {
+			stopJSON, err := json.Marshal(stops)
+			if err != nil {
+				return nil, fmt.Errorf("marshal stop_sequences: %w", err)
+			}
+			out.Stop = stopJSON
+		}
+	}
+
 	// Sampling params: reasoning models (gpt-5.x) reject temperature/top_p.
 	if !isReasoningModel(req.Model) {
 		out.Temperature = req.Temperature
@@ -521,7 +540,10 @@ func chatMessageToAnthropicBlocks(message ChatMessage) []AnthropicContentBlock {
 	}
 	text = visibleText
 	// 不再把无正文响应的 reasoning 复制成可见 text；推理内容只保留在 thinking 块。
-	if text != "" || len(message.ToolCalls) == 0 {
+	// FORK-ANCHOR: anthropic-chat-bridge-empty-text-only-when-no-blocks（二开：仅无可见文本且没有任何其它块时才追加空 text 占位）
+	// 仅 reasoning 已有 thinking 块、或有 tool_calls 时不再追加 Text 为空的 text 块；
+	// 完全无块（无 reasoning、无泄露 thinking、无 tool_calls）时保留单条空 text 占位。
+	if text != "" || (len(blocks) == 0 && len(message.ToolCalls) == 0) {
 		blocks = append(blocks, AnthropicContentBlock{Type: "text", Text: text})
 	}
 
@@ -530,9 +552,10 @@ func chatMessageToAnthropicBlocks(message ChatMessage) []AnthropicContentBlock {
 		if strings.TrimSpace(arguments) == "" {
 			arguments = "{}"
 		}
+		// FORK-ANCHOR: anthropic-tool-use-id-fallback-cc-nonstream（二开：非流式 CC 响应缺 tool_call id 时兜底生成非空 tool_use id）
 		blocks = append(blocks, AnthropicContentBlock{
 			Type:  "tool_use",
-			ID:    fromResponsesCallID(toolCall.ID),
+			ID:    anthropicToolUseID(toolCall.ID),
 			Name:  toolCall.Function.Name,
 			Input: sanitizeAnthropicToolUseInput(toolCall.Function.Name, arguments),
 		})
@@ -1050,8 +1073,9 @@ func announceCCAnthropicToolBlock(state *ChatCompletionsToAnthropicStreamState, 
 		Type:  "content_block_start",
 		Index: &blockIdx,
 		ContentBlock: &AnthropicContentBlock{
-			Type:  "tool_use",
-			ID:    fromResponsesCallID(callID),
+			Type: "tool_use",
+			// FORK-ANCHOR: anthropic-tool-use-id-fallback-cc-stream-announce（二开：流式 announce 统一走空 id 兜底）
+			ID:    anthropicToolUseID(callID),
 			Name:  name,
 			Input: json.RawMessage("{}"),
 		},

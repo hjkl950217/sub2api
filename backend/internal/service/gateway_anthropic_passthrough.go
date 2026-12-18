@@ -533,6 +533,29 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 	inPartialEvent := false
 	clientModel := compositeClientModel(ctx, "")
+	// FORK-ANCHOR: anthropic-passthrough-sse-multiline-data（二开：按帧聚合多行 data 行，以换行拼接后再观测 usage/终止事件）
+	// transformEvent 只读首条 data 行、多行 data 不经 protocolGuard 文本转换的限制本轮保留；
+	// 这里只修正网关自身的 usage/终止判断。
+	var frameDataLines []string
+	flushFrameData := func() {
+		if len(frameDataLines) == 0 {
+			return
+		}
+		joined := strings.Join(frameDataLines, "\n")
+		trimmed := strings.TrimSpace(joined)
+		if anthropicSSEDataPayloadComplete(trimmed) {
+			observer.ObserveAnthropic([]byte(trimmed))
+			if anthropicStreamEventIsTerminal("", trimmed) {
+				sawTerminalEvent = true
+			}
+			if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" {
+				ms := int(time.Since(startTime).Milliseconds())
+				firstTokenMs = &ms
+			}
+			parseSSEUsagePassthrough(joined, usage)
+		}
+		frameDataLines = frameDataLines[:0]
+	}
 
 	for {
 		select {
@@ -541,6 +564,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				queueBudget.release(len(ev.line))
 			}
 			if !ok {
+				flushFrameData()
 				guardedLines, guardErr := protocolGuard.Flush()
 				if !clientDisconnected && len(guardedLines) > 0 {
 					disconnected, _ := writeAnthropicGuardedLines(w, c, flusher, guardedLines)
@@ -565,6 +589,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 			}
 			if ev.err != nil {
+				flushFrameData()
 				if sawTerminalEvent {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 				}
@@ -583,21 +608,37 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 
 			line := ev.line
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
-				trimmed := strings.TrimSpace(data)
-				observer.ObserveAnthropic([]byte(trimmed))
-				if anthropicStreamEventIsTerminal("", trimmed) {
-					sawTerminalEvent = true
+				// FORK-ANCHOR: anthropic-passthrough-sse-multiline-data（二开：多行 data 帧按规范以换行拼接后再观测）
+				if len(frameDataLines) > 0 {
+					prevJoined := strings.TrimSpace(strings.Join(frameDataLines, "\n"))
+					currentTrimmed := strings.TrimSpace(data)
+					if !anthropicSSEDataPayloadComplete(prevJoined) && anthropicSSEDataPayloadComplete(currentTrimmed) {
+						frameDataLines = frameDataLines[:0]
+					}
 				}
-				if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" {
-					ms := int(time.Since(startTime).Milliseconds())
-					firstTokenMs = &ms
+				frameDataLines = append(frameDataLines, data)
+				joined := strings.Join(frameDataLines, "\n")
+				trimmed := strings.TrimSpace(joined)
+				if anthropicSSEDataPayloadComplete(trimmed) {
+					observer.ObserveAnthropic([]byte(trimmed))
+					if anthropicStreamEventIsTerminal("", trimmed) {
+						sawTerminalEvent = true
+					}
+					if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" {
+						ms := int(time.Since(startTime).Milliseconds())
+						firstTokenMs = &ms
+					}
+					parseSSEUsagePassthrough(joined, usage)
+					frameDataLines = frameDataLines[:0]
 				}
-				parseSSEUsagePassthrough(data, usage)
 			} else {
 				trimmed := strings.TrimSpace(line)
 				if strings.HasPrefix(trimmed, "event:") && anthropicStreamEventIsTerminal(strings.TrimSpace(strings.TrimPrefix(trimmed, "event:")), "") {
 					sawTerminalEvent = true
 				}
+			}
+			if line == "" {
+				frameDataLines = frameDataLines[:0]
 			}
 
 			if data, ok := extractAnthropicSSEDataLine(line); ok && clientModel != "" && gjson.Get(data, "type").String() == "message_start" && gjson.Get(data, "message.model").Exists() {
@@ -675,6 +716,24 @@ func extractAnthropicSSEDataLine(line string) (string, bool) {
 		start++
 	}
 	return line[start:], true
+}
+
+// FORK-ANCHOR: anthropic-sse-data-payload-complete（二开：判断多行 data 聚合是否已构成完整事件载荷）
+// 完整载荷指 [DONE]、合法 JSON，或「以 { 开头且首个 JSON 值可解码」——兼容上游在
+// 合法事件对象后追加多余字段的畸形单行 data（gjson 解析仍可读 type/usage）；多行
+// data 的中间残片（如 `{"type":` 或 `"message":...`）均不满足，继续等待拼接。
+func anthropicSSEDataPayloadComplete(trimmed string) bool {
+	if trimmed == "" {
+		return false
+	}
+	if trimmed == "[DONE]" || json.Valid([]byte(trimmed)) {
+		return true
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		return false
+	}
+	var raw json.RawMessage
+	return json.NewDecoder(strings.NewReader(trimmed)).Decode(&raw) == nil
 }
 
 // parseSSEUsagePassthrough 从 Anthropic SSE data 行提取 usage（包级函数：

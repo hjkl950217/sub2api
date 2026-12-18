@@ -223,8 +223,9 @@ func chatStreamProducedAssistantOutput(d *openAIChatSilentRefusalDetector) bool 
 }
 
 // chatAnthropicResponseHasContent 报告非流式 Anthropic 响应里是否真有可交付内容。
-// 不能只看 len(resp.Content)：chatMessageToAnthropicBlocks 对空文本会补一个 Text 为空串的
-// text 块（reasoning-only 兜底也走同一条路），所以空回复的 Content 长度是 1 不是 0。
+// 不能只看 len(resp.Content)：完全无块的空回复会保留一个 Text 为空串的 text 占位块
+// （仅 reasoning 的响应只输出 thinking 块，不再追加空 text 块），所以空回复的 Content 长度是 1 不是 0。
+// FORK-ANCHOR: anthropic-chat-bridge-empty-text-only-when-no-blocks-service-comment（二开：同步空 text 占位注释）
 func chatAnthropicResponseHasContent(resp *apicompat.AnthropicResponse) bool {
 	if resp == nil {
 		return false

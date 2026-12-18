@@ -578,7 +578,8 @@ func TestFilterThinkingBlocksForRetry_StripsNestedEmptyTextInToolResult(t *testi
 }
 
 func TestFilterThinkingBlocksForRetry_NestedAllEmptyGetsEmptySlice(t *testing.T) {
-	// If all nested content blocks in tool_result are empty text, content becomes empty slice
+	// FORK-ANCHOR: empty-content-placeholder-strip-test（二开：嵌套 content 全空改为补占位文本块，不再输出空数组 []）
+	// 若所有嵌套 content 块都是空文本，tool_result 的 content 改为单个 "(content removed)" 文本块。
 	input := []byte(`{
 		"messages":[
 			{"role":"user","content":[
@@ -600,7 +601,10 @@ func TestFilterThinkingBlocksForRetry_NestedAllEmptyGetsEmptySlice(t *testing.T)
 	require.Len(t, content0, 2)
 	toolResult := content0[0].(map[string]any)
 	nestedContent := toolResult["content"].([]any)
-	require.Len(t, nestedContent, 0)
+	require.Len(t, nestedContent, 1)
+	placeholder := nestedContent[0].(map[string]any)
+	require.Equal(t, "text", placeholder["type"])
+	require.Equal(t, "(content removed)", placeholder["text"])
 }
 
 func TestStripEmptyTextBlocks(t *testing.T) {

@@ -448,6 +448,18 @@ func fromResponsesCallID(id string) string {
 	return id
 }
 
+// FORK-ANCHOR: anthropic-tool-use-id-fallback（二开：上游缺 tool call id 时兜底生成非空 Anthropic tool_use id）
+// anthropicToolUseID 返回 Anthropic tool_use 块使用的 id：保留 fromResponsesCallID 的
+// fc_ 前缀还原语义；空/纯空白时生成与流式 CC 路径同源的 item id，避免 ID 带 omitempty
+// 省略字段导致客户端无法配对 tool_result。
+func anthropicToolUseID(callID string) string {
+	id := fromResponsesCallID(callID)
+	if strings.TrimSpace(id) != "" {
+		return id
+	}
+	return generateItemID()
+}
+
 // anthropicImageToDataURI returns a URL source unchanged or encodes base64 data
 // as a data URI. Returns "" if the source is nil or has no image data.
 func anthropicImageToDataURI(src *AnthropicImageSource) string {

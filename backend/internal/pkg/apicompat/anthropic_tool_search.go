@@ -237,8 +237,9 @@ func toolSearchReveals(msgs []AnthropicMessage) map[string][]string {
 // tool_use id that the next turn's tool_result answers.
 func toolSearchCallToolUse(item ResponsesOutput) AnthropicContentBlock {
 	return AnthropicContentBlock{
-		Type:  "tool_use",
-		ID:    fromResponsesCallID(item.CallID),
+		Type: "tool_use",
+		// FORK-ANCHOR: anthropic-tool-use-id-fallback-tool-search（二开：tool_search_call 缺 call_id 时兜底生成非空 tool_use id）
+		ID:    anthropicToolUseID(item.CallID),
 		Name:  ToolSearchToolName,
 		Input: jsonObjectOrEmpty(item.Arguments),
 	}

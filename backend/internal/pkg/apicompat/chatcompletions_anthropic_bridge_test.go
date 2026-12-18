@@ -418,12 +418,13 @@ func TestChatCompletionsResponseToAnthropic_ReasoningOnlyFallback(t *testing.T) 
 	}
 
 	out := ChatCompletionsResponseToAnthropic(resp, "claude-sonnet-4-20250514")
-	// thinking block + empty text block: reasoning is no longer copied into visible text.
-	require.Len(t, out.Content, 2)
+	// FORK-ANCHOR: anthropic-chat-bridge-empty-text-only-when-no-blocks-test（二开：仅 reasoning 响应只输出 thinking 块，不再追加空 text 块）
+	require.Len(t, out.Content, 1)
 	require.Equal(t, "thinking", out.Content[0].Type)
 	require.Equal(t, "I should think about this", out.Content[0].Thinking)
-	require.Equal(t, "text", out.Content[1].Type)
-	require.Equal(t, "", out.Content[1].Text)
+	for _, block := range out.Content {
+		require.NotEqual(t, "text", block.Type, "仅 reasoning 时不得追加空 text 块")
+	}
 }
 
 func TestChatCompletionsResponseToAnthropic_FinishReasonLength(t *testing.T) {

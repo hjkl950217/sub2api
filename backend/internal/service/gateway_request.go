@@ -662,6 +662,10 @@ func stripEmptyTextBlocksFromSlice(blocks []any) ([]any, bool) {
 					for k, v := range blockMap {
 						blockCopy[k] = v
 					}
+					// FORK-ANCHOR: empty-content-placeholder-strip-tool-result（二开：tool_result 嵌套 content 清空后补占位文本块）
+					if len(cleaned) == 0 {
+						cleaned = []any{map[string]any{"type": "text", "text": "(content removed)"}}
+					}
 					blockCopy["content"] = cleaned
 					result = append(result, blockCopy)
 					continue
@@ -715,6 +719,15 @@ func StripEmptyTextBlocks(body []byte) []byte {
 		}
 		if cleaned, changed := stripEmptyTextBlocksFromSlice(content); changed {
 			modified = true
+			// FORK-ANCHOR: empty-content-placeholder-strip-top-level（二开：content 清空后按 role 补占位文本块，避免空数组）
+			if len(cleaned) == 0 {
+				role, _ := msgMap["role"].(string)
+				placeholder := "(content removed)"
+				if role == "assistant" {
+					placeholder = "(assistant content removed)"
+				}
+				cleaned = []any{map[string]any{"type": "text", "text": placeholder}}
+			}
 			msgMap["content"] = cleaned
 		}
 	}
@@ -1028,6 +1041,10 @@ func FilterThinkingBlocksForRetry(body []byte, mappedModel string) []byte {
 						blockCopy := make(map[string]any, len(blockMap))
 						for k, v := range blockMap {
 							blockCopy[k] = v
+						}
+						// FORK-ANCHOR: empty-content-placeholder-retry-tool-result（二开：retry 过滤清空 tool_result 嵌套 content 后补占位文本块）
+						if len(cleaned) == 0 {
+							cleaned = []any{map[string]any{"type": "text", "text": "(content removed)"}}
 						}
 						blockCopy["content"] = cleaned
 						newContent = append(newContent, blockCopy)
@@ -1758,6 +1775,14 @@ func filterThinkingBlocksDecoded(body []byte, alwaysThinking bool) []byte {
 		}
 
 		if filteredThisMessage {
+			// FORK-ANCHOR: empty-content-placeholder-thinking-filter（二开：thinking 过滤后 content 为空时按 role 补占位文本块）
+			if len(newContent) == 0 {
+				placeholder := "(content removed)"
+				if role == "assistant" {
+					placeholder = "(assistant content removed)"
+				}
+				newContent = []any{map[string]any{"type": "text", "text": placeholder}}
+			}
 			msgMap["content"] = newContent
 		}
 	}

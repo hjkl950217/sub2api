@@ -41,47 +41,15 @@ func TestRound5NativeSSEFrameBoundary(t *testing.T) {
 	_, err := svc.ForwardAsAnthropic(context.Background(), c, nativeAnthropicTestAccount(), body, "", "")
 	require.NoError(t, err)
 
-	type frameInfo struct {
-		event    string
-		dataType string
-		delta    string
-	}
-	var frames []frameInfo
-	for _, frame := range strings.Split(recorder.Body.String(), "\n\n") {
-		if strings.TrimSpace(frame) == "" {
-			continue
-		}
-		eventName := ""
-		data := ""
-		for _, line := range strings.Split(frame, "\n") {
-			if strings.HasPrefix(line, "event:") {
-				eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-			} else if strings.HasPrefix(line, "data:") {
-				data += strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			}
-		}
-		require.NotEmpty(t, eventName, "每个 SSE 帧都必须有 event 行: %q", frame)
-		require.NotEmpty(t, data, "每个 SSE 帧都必须有 data 行: %q", frame)
-		var payload struct {
-			Type  string `json:"type"`
-			Delta struct {
-				Type string `json:"type"`
-			} `json:"delta"`
-		}
-		require.NoError(t, json.Unmarshal([]byte(data), &payload), "frame=%q", frame)
-		require.NotEmpty(t, payload.Type)
-		require.Equal(t, eventName, payload.Type, "每帧 event 名必须与 data.type 相同: %q", frame)
-		frames = append(frames, frameInfo{event: eventName, dataType: payload.Type, delta: payload.Delta.Type})
-	}
-
+	events := parseNativeAnthropicSSEOutEvents(t, recorder.Body.String())
 	var kinds []string
 	sigIndex, stopIndex := -1, -1
-	for i, f := range frames {
-		kinds = append(kinds, f.dataType)
-		if f.delta == "signature_delta" {
+	for i, ev := range events {
+		kinds = append(kinds, ev.typ)
+		if ev.deltaType == "signature_delta" {
 			sigIndex = i
 		}
-		if f.dataType == "content_block_stop" {
+		if ev.typ == "content_block_stop" {
 			stopIndex = i
 		}
 	}
@@ -108,43 +76,75 @@ type nativeAnthropicSSEOutEvent struct {
 	signature string
 }
 
-// parseNativeAnthropicSSEOutEvents 按 event: 行切分输出事件，避免无空行分帧的
-// 输入把多个事件拼进同一个空行块时只能按字符串位置粗略判断。
+// parseNativeAnthropicSSEOutEvents 按 SSE 规范解析输出：以空行切分事件块，块内收集
+// 所有 data: 行（去掉前缀后可选一个空格）并以 "\n" 拼接后再 json.Unmarshal；event 行
+// 名必须与 data.type 一致。不再按 event: 行切分，避免把非法合并帧误判为合法事件。
 func parseNativeAnthropicSSEOutEvents(t *testing.T, body string) []nativeAnthropicSSEOutEvent {
 	t.Helper()
+	normalized := strings.ReplaceAll(body, "\r\n", "\n")
 	var events []nativeAnthropicSSEOutEvent
-	var current *nativeAnthropicSSEOutEvent
-	flushCurrent := func() {
-		if current != nil {
-			events = append(events, *current)
-			current = nil
+	for _, rawBlock := range strings.Split(normalized, "\n\n") {
+		if strings.TrimSpace(rawBlock) == "" {
+			continue
 		}
-	}
-	for _, line := range strings.Split(body, "\n") {
-		switch {
-		case strings.HasPrefix(line, "event:"):
-			flushCurrent()
-			current = &nativeAnthropicSSEOutEvent{eventName: strings.TrimSpace(strings.TrimPrefix(line, "event:"))}
-		case strings.HasPrefix(line, "data:") && current != nil:
-			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			var parsed struct {
-				Type  string `json:"type"`
-				Index int    `json:"index"`
-				Delta struct {
-					Type      string `json:"type"`
-					Signature string `json:"signature"`
-				} `json:"delta"`
+		var eventName string
+		var dataLines []string
+		for _, line := range strings.Split(rawBlock, "\n") {
+			switch {
+			case line == "":
+				continue
+			case strings.HasPrefix(line, ":"):
+				// 注释/心跳行。
+				continue
+			case strings.HasPrefix(line, "event:"):
+				eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			case strings.HasPrefix(line, "data:"):
+				payload := strings.TrimPrefix(line, "data:")
+				payload = strings.TrimPrefix(payload, " ")
+				dataLines = append(dataLines, payload)
 			}
-			require.NoError(t, json.Unmarshal([]byte(payload), &parsed), "payload=%q", payload)
-			current.typ = parsed.Type
-			current.index = parsed.Index
-			current.deltaType = parsed.Delta.Type
-			current.signature = parsed.Delta.Signature
-			require.Equal(t, current.eventName, parsed.Type, "event 名必须与 data.type 一致: %q", payload)
+		}
+		require.NotEmpty(t, eventName, "每个 SSE 事件块都必须有 event 行: %q", rawBlock)
+		require.NotEmpty(t, dataLines, "每个 SSE 事件块都必须有 data 行: %q", rawBlock)
+		payload := strings.Join(dataLines, "\n")
+		var parsed struct {
+			Type  string `json:"type"`
+			Index int    `json:"index"`
+			Delta struct {
+				Type      string `json:"type"`
+				Signature string `json:"signature"`
+			} `json:"delta"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(payload), &parsed), "payload=%q block=%q", payload, rawBlock)
+		require.Equal(t, eventName, parsed.Type, "event 名必须与 data.type 一致: %q", payload)
+		events = append(events, nativeAnthropicSSEOutEvent{
+			eventName: eventName,
+			typ:       parsed.Type,
+			index:     parsed.Index,
+			deltaType: parsed.Delta.Type,
+			signature: parsed.Delta.Signature,
+		})
+	}
+	return events
+}
+
+// requireSyntheticSignatureImmediatelyBeforeStop 断言每个 index 都在自己的
+// content_block_stop 之前紧邻一条合成 signature_delta 事件。
+func requireSyntheticSignatureImmediatelyBeforeStop(t *testing.T, events []nativeAnthropicSSEOutEvent, index int) {
+	t.Helper()
+	sigIdx, stopIdx := -1, -1
+	for i, ev := range events {
+		if ev.typ == "content_block_delta" && ev.deltaType == "signature_delta" &&
+			ev.index == index && ev.signature == nativeAnthropicSyntheticThinkingSignature {
+			sigIdx = i
+		}
+		if ev.typ == "content_block_stop" && ev.index == index {
+			stopIdx = i
 		}
 	}
-	flushCurrent()
-	return events
+	require.NotEqual(t, -1, sigIdx, "index=%d 缺少补签 signature_delta", index)
+	require.NotEqual(t, -1, stopIdx, "index=%d 缺少 content_block_stop", index)
+	require.Equal(t, stopIdx-1, sigIdx, "补签 signature_delta 必须紧邻 index=%d 的 content_block_stop 之前", index)
 }
 
 func nativeAnthropicStreamRecorder(t *testing.T, resp *http.Response) *httptest.ResponseRecorder {
@@ -201,24 +201,24 @@ func TestRound6NativeAnthropicThinkingSigGuardIndependentBlocks(t *testing.T) {
 	}
 }
 
-// FORK-ANCHOR: native-anthropic-thinking-signature-multi-slot-test（二开：同一帧缓冲内多个无签名 thinking 块各自补签）
-// 两个无签名 thinking 块的全部事件落在同一段尚未按空行刷出的缓冲里时，每个块都必须
-// 在自己的 content_block_stop 之前收到同 index 的合成 signature_delta。
+// FORK-ANCHOR: native-anthropic-thinking-signature-multi-slot-test（二开：多个无签名 thinking 块各自补签）
+// 两个无签名 thinking 块按标准空行分帧到达时，每个块都必须在自己的
+// content_block_stop 之前收到同 index 的合成 signature_delta。
 func TestRound6NativeSSEMultiThinkingBlocksInOneFrame(t *testing.T) {
-	// 事件之间只有单换行，整段直到 stop1 之后才出现空行，因此两个块共用一次帧刷出。
-	oneFrame := "event: content_block_start\n" +
-		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
+	// 标准空行分帧：每个事件块之间以空行结束。
+	frames := "event: content_block_start\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" +
 		"event: content_block_delta\n" +
-		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"first\"}}\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"first\"}}\n\n" +
 		"event: content_block_stop\n" +
-		"data: {\"type\":\"content_block_stop\",\"index\":0}\n" +
+		"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
 		"event: content_block_start\n" +
-		"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" +
 		"event: content_block_delta\n" +
-		"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"second\"}}\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"second\"}}\n\n" +
 		"event: content_block_stop\n" +
 		"data: {\"type\":\"content_block_stop\",\"index\":1}\n"
-	recorder := nativeAnthropicStreamRecorder(t, nativeAnthropicThinkingSigSSEBody(oneFrame))
+	recorder := nativeAnthropicStreamRecorder(t, nativeAnthropicThinkingSigSSEBody(frames))
 	events := parseNativeAnthropicSSEOutEvents(t, recorder.Body.String())
 
 	stopSeen := map[int]bool{}
@@ -247,92 +247,86 @@ func TestRound6NativeSSEMultiThinkingBlocksInOneFrame(t *testing.T) {
 // 注释/心跳行夹在 event 行与 data 行之间时，补签帧仍必须落在该 stop 事件之前，
 // 不能插进 event 行与 data 行之间把事件拆开。
 func TestRound8NativeSSECommentLineBetweenEventAndData(t *testing.T) {
-	oneFrame := "event: content_block_start\n" +
-		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
+	frames := "event: content_block_start\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" +
 		"event: content_block_delta\n" +
-		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hi\"}}\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hi\"}}\n\n" +
 		"event: content_block_stop\n" +
 		": ping\n" +
 		"data: {\"type\":\"content_block_stop\",\"index\":0}\n"
-	recorder := nativeAnthropicStreamRecorder(t, nativeAnthropicThinkingSigSSEBody(oneFrame))
+	recorder := nativeAnthropicStreamRecorder(t, nativeAnthropicThinkingSigSSEBody(frames))
 
-	want := nativeAnthropicSyntheticSigSSE(0) +
-		"event: content_block_stop\n" +
+	events := parseNativeAnthropicSSEOutEvents(t, recorder.Body.String())
+	requireSyntheticSignatureImmediatelyBeforeStop(t, events, 0)
+
+	wantStopFrame := "event: content_block_stop\n" +
 		": ping\n" +
-		"data: {\"type\":\"content_block_stop\",\"index\":0}\n"
-	require.Contains(t, recorder.Body.String(), want,
-		"注释行夹在 event 与 data 之间时补签帧必须仍在 stop 事件之前")
+		"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+	require.Contains(t, recorder.Body.String(), nativeAnthropicSyntheticSigSSE(0)+wantStopFrame,
+		"注释行夹在 event 与 data 之间时补签帧必须仍在 stop 事件之前，且不得拆散事件块")
 }
 
-// FORK-ANCHOR: native-anthropic-thinking-signature-insert-pos-test（二开：data 先于 event 且连续同类型事件不串位）
-// data 先于 event、事件之间又没有空行时，前一个 content_block_stop 的 event 行
-// 不能被误认成当前 content_block_stop 的 event 行，否则补签帧会插进上一个事件
-// 的 data 与 event 之间，并把当前块的签名挂到错误的块上。
+// FORK-ANCHOR: native-anthropic-thinking-signature-insert-pos-test（二开：data 先于 event 的连续同类型事件不串位）
+// 标准空行分帧下，每个事件块内 data 行仍在 event 行之前；每个 content_block_stop
+// 必须各自在自己的事件块之前收到同 index 的合成 signature_delta，且 data-before-event
+// 顺序保持不变，不能把补签帧插进 data 与 event 之间。
 func TestRound8NativeSSEDataBeforeEventConsecutiveStops(t *testing.T) {
-	oneFrame := "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
-		"event: content_block_start\n" +
+	frames := "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
+		"event: content_block_start\n\n" +
 		"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
-		"event: content_block_start\n" +
+		"event: content_block_start\n\n" +
 		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"first\"}}\n" +
-		"event: content_block_delta\n" +
+		"event: content_block_delta\n\n" +
 		"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"second\"}}\n" +
-		"event: content_block_delta\n" +
+		"event: content_block_delta\n\n" +
 		"data: {\"type\":\"content_block_stop\",\"index\":0}\n" +
-		"event: content_block_stop\n" +
+		"event: content_block_stop\n\n" +
 		"data: {\"type\":\"content_block_stop\",\"index\":1}\n" +
 		"event: content_block_stop\n"
-	recorder := nativeAnthropicStreamRecorder(t, nativeAnthropicThinkingSigSSEBody(oneFrame))
+	recorder := nativeAnthropicStreamRecorder(t, nativeAnthropicThinkingSigSSEBody(frames))
+	body := recorder.Body.String()
 
-	want := "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
-		"event: content_block_start\n" +
-		"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
-		"event: content_block_start\n" +
-		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"first\"}}\n" +
-		"event: content_block_delta\n" +
-		"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"second\"}}\n" +
-		"event: content_block_delta\n" +
-		nativeAnthropicSyntheticSigSSE(0) +
-		"data: {\"type\":\"content_block_stop\",\"index\":0}\n" +
-		"event: content_block_stop\n" +
-		nativeAnthropicSyntheticSigSSE(1) +
-		"data: {\"type\":\"content_block_stop\",\"index\":1}\n" +
-		"event: content_block_stop\n"
-	require.Contains(t, recorder.Body.String(), want,
-		"连续的 data+event 形式 content_block_stop 必须各自在自己的 data 行之前补签，不能插入上一事件的 data 与 event 之间")
+	events := parseNativeAnthropicSSEOutEvents(t, body)
+	requireSyntheticSignatureImmediatelyBeforeStop(t, events, 0)
+	requireSyntheticSignatureImmediatelyBeforeStop(t, events, 1)
+
+	// data 先于 event 的上游顺序必须保持，补签帧不得插入同一事件块的 data 与 event 之间。
+	for _, wantPair := range []string{
+		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\nevent: content_block_start\n",
+		"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\nevent: content_block_start\n",
+		"data: {\"type\":\"content_block_stop\",\"index\":0}\nevent: content_block_stop\n",
+		"data: {\"type\":\"content_block_stop\",\"index\":1}\nevent: content_block_stop\n",
+	} {
+		require.Contains(t, body, wantPair, "data-before-event 顺序必须保持")
+	}
+	require.Contains(t, body, "\n\n"+nativeAnthropicSyntheticSigSSE(0)+"data: {\"type\":\"content_block_stop\",\"index\":0}\n",
+		"补签帧必须作为独立事件块出现在 stop 事件块之前")
 }
 
-// FORK-ANCHOR: native-anthropic-thinking-signature-insert-pos-event-first-test（二开：event 先于 data 且连续 stop 不串位）
-// 与上一条相反的顺序（event 先于 data，事件间无空行）原本就应正确，改造后不得回归。
+// FORK-ANCHOR: native-anthropic-thinking-signature-insert-pos-event-first-test（二开：event 先于 data 的连续 stop 不串位）
+// 标准空行分帧、event 先于 data 时，连续两个 stop 必须各自在自己的 event 行之前补签。
 func TestRound8NativeSSEEventBeforeDataConsecutiveStops(t *testing.T) {
-	oneFrame := "event: content_block_start\n" +
-		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
+	frames := "event: content_block_start\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" +
 		"event: content_block_start\n" +
-		"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" +
 		"event: content_block_delta\n" +
-		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"first\"}}\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"first\"}}\n\n" +
 		"event: content_block_delta\n" +
-		"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"second\"}}\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"second\"}}\n\n" +
 		"event: content_block_stop\n" +
-		"data: {\"type\":\"content_block_stop\",\"index\":0}\n" +
+		"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
 		"event: content_block_stop\n" +
 		"data: {\"type\":\"content_block_stop\",\"index\":1}\n"
-	recorder := nativeAnthropicStreamRecorder(t, nativeAnthropicThinkingSigSSEBody(oneFrame))
+	recorder := nativeAnthropicStreamRecorder(t, nativeAnthropicThinkingSigSSEBody(frames))
+	body := recorder.Body.String()
 
-	want := "event: content_block_start\n" +
-		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
-		"event: content_block_start\n" +
-		"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
-		"event: content_block_delta\n" +
-		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"first\"}}\n" +
-		"event: content_block_delta\n" +
-		"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"second\"}}\n" +
-		nativeAnthropicSyntheticSigSSE(0) +
-		"event: content_block_stop\n" +
-		"data: {\"type\":\"content_block_stop\",\"index\":0}\n" +
-		nativeAnthropicSyntheticSigSSE(1) +
-		"event: content_block_stop\n" +
-		"data: {\"type\":\"content_block_stop\",\"index\":1}\n"
-	require.Contains(t, recorder.Body.String(), want,
+	events := parseNativeAnthropicSSEOutEvents(t, body)
+	requireSyntheticSignatureImmediatelyBeforeStop(t, events, 0)
+	requireSyntheticSignatureImmediatelyBeforeStop(t, events, 1)
+	require.Contains(t, body, "\n\n"+nativeAnthropicSyntheticSigSSE(0)+"event: content_block_stop\n",
+		"event 先于 data 的连续 stop 必须在各自的 event 行之前补签")
+	require.Contains(t, body, "\n\n"+nativeAnthropicSyntheticSigSSE(1)+"event: content_block_stop\n",
 		"event 先于 data 的连续 stop 必须在各自的 event 行之前补签")
 }
 
@@ -365,41 +359,71 @@ func TestRound7NativeSSEBackfillsStartBlockThinkingBody(t *testing.T) {
 }
 
 // FORK-ANCHOR: native-anthropic-thinking-signature-multi-slot-test（二开：data 先于 event 的帧不拆散事件）
-// 上游把 data 写在 event 之前时，补签帧不得插进上一个事件 data 行与其 event 行之间，
-// 必须整帧落在对应 content_block_stop 事件之前。
+// 上游把 data 写在 event 之前时，补签帧不得插进同一事件块的 data 行与其 event 行之间，
+// 必须作为独立事件整帧落在对应 content_block_stop 事件块之前。
 func TestRound7NativeSSEDataBeforeEventOrderPreserved(t *testing.T) {
-	oneFrame := "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
-		"event: content_block_start\n" +
+	frames := "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
+		"event: content_block_start\n\n" +
 		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"first\"}}\n" +
-		"event: content_block_delta\n" +
+		"event: content_block_delta\n\n" +
 		"data: {\"type\":\"content_block_stop\",\"index\":0}\n" +
-		"event: content_block_stop\n" +
+		"event: content_block_stop\n\n" +
 		"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
-		"event: content_block_start\n" +
+		"event: content_block_start\n\n" +
 		"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"second\"}}\n" +
-		"event: content_block_delta\n" +
+		"event: content_block_delta\n\n" +
 		"data: {\"type\":\"content_block_stop\",\"index\":1}\n" +
 		"event: content_block_stop\n"
+	recorder := nativeAnthropicStreamRecorder(t, nativeAnthropicThinkingSigSSEBody(frames))
+	body := recorder.Body.String()
+
+	events := parseNativeAnthropicSSEOutEvents(t, body)
+	requireSyntheticSignatureImmediatelyBeforeStop(t, events, 0)
+	requireSyntheticSignatureImmediatelyBeforeStop(t, events, 1)
+
+	for _, wantPair := range []string{
+		"data: {\"type\":\"content_block_stop\",\"index\":0}\nevent: content_block_stop\n",
+		"data: {\"type\":\"content_block_stop\",\"index\":1}\nevent: content_block_stop\n",
+	} {
+		require.Contains(t, body, wantPair, "data 先于 event 的顺序必须保持，补签帧不得插进同一事件块")
+	}
+	require.Contains(t, body, "\n\n"+nativeAnthropicSyntheticSigSSE(0)+"data: {\"type\":\"content_block_stop\",\"index\":0}\n",
+		"index 0 的补签帧必须作为独立事件块落在 stop 事件块之前")
+	require.Contains(t, body, "\n\n"+nativeAnthropicSyntheticSigSSE(1)+"data: {\"type\":\"content_block_stop\",\"index\":1}\n",
+		"index 1 的补签帧必须作为独立事件块落在 stop 事件块之前")
+}
+
+// FORK-ANCHOR: native-anthropic-synthetic-frame-boundary-test（二开：畸形无空行上游中，帧中间插入补签帧前必须补空行边界）
+// 上游事件之间没有空行、整段直到最后一个事件之后才有空行时，补签帧会落在帧中间；
+// 必须在合成帧之前补一个空行终止前一个事件，保证规范解析器不会把合成帧并入前一个事件。
+func TestRound8NativeSSEMalformedFrameInsertsBoundaryBeforeSyntheticSignature(t *testing.T) {
+	// 事件之间只有单换行，整段直到 stop 之后才出现空行，因此补签帧需要插进帧中间。
+	oneFrame := "event: content_block_start\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
+		"event: content_block_delta\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hi\"}}\n" +
+		"event: content_block_stop\n" +
+		"data: {\"type\":\"content_block_stop\",\"index\":0}\n"
 	recorder := nativeAnthropicStreamRecorder(t, nativeAnthropicThinkingSigSSEBody(oneFrame))
 
-	sig0 := nativeAnthropicSyntheticSigSSE(0)
-	sig1 := nativeAnthropicSyntheticSigSSE(1)
-	want := "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
-		"event: content_block_start\n" +
-		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"first\"}}\n" +
-		"event: content_block_delta\n" +
-		sig0 +
-		"data: {\"type\":\"content_block_stop\",\"index\":0}\n" +
-		"event: content_block_stop\n" +
-		"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n" +
-		"event: content_block_start\n" +
-		"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"second\"}}\n" +
-		"event: content_block_delta\n" +
-		sig1 +
-		"data: {\"type\":\"content_block_stop\",\"index\":1}\n" +
-		"event: content_block_stop\n"
-	require.Contains(t, recorder.Body.String(), want,
-		"data 先于 event 时必须保持「data+event 相邻」并在 stop 事件前插入整帧补签")
+	body := recorder.Body.String()
+	sig := nativeAnthropicSyntheticSigSSE(0)
+	require.Contains(t, body, "\n\n"+sig,
+		"帧中间插入补签帧前必须写空行边界，否则合成帧会并入前一事件的 data: 行")
+	require.Contains(t, body, sig+"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n",
+		"补空行后合成帧必须是独立事件且其后紧跟原 stop 事件")
+
+	blocks := strings.Split(body, "\n\n")
+	foundSynthetic := false
+	for i, block := range blocks {
+		if block == strings.TrimSuffix(sig, "\n\n") {
+			foundSynthetic = true
+			require.Less(t, i+1, len(blocks), "合成帧之后缺少 stop 事件块")
+			require.Equal(t, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}",
+				blocks[i+1], "合成帧的下一个完整事件块必须是 content_block_stop")
+		}
+	}
+	require.True(t, foundSynthetic, "输出中必须存在独立的合成 signature_delta 事件块: %q", body)
 }
 
 // FORK-ANCHOR: native-anthropic-thinking-signature-multi-slot-test（二开：标准分帧多块混合不回归）

@@ -684,6 +684,9 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 	var sigGuard nativeAnthropicThinkingSigGuard
 	var pendingFrame []string
 	var sigSlots []nativeAnthropicThinkingSigSlot
+	// FORK-ANCHOR: native-anthropic-sse-multiline-data（二开：流内按帧聚合多行 data 行后再观测 usage/终止/补签）
+	var frameDataLines []string
+	frameDataStart := 0
 
 	scanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
@@ -776,6 +779,11 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 		keepaliveTimer.Reset(keepaliveInterval)
 	}
 	inPartialEvent := false
+	// FORK-ANCHOR: native-anthropic-synthetic-frame-boundary（二开：在帧中间插入补签帧前先写空行边界，保证合成帧是独立 SSE 事件）
+	// atFrameBoundary 表示输出流当前位置是否位于 SSE 事件边界（流首或上一行刚写出空行）。
+	// 标准空行分帧下补签帧本就位于事件边界，不追加任何字节；只有畸形无空行上游导致
+	// 补签帧落在帧中间（linePos>0）时才需要先补空行终止前一事件。
+	atFrameBoundary := true
 	// FORK-ANCHOR: native-anthropic-sse-frame-buffering（二开：按完整 SSE 帧缓冲写出，
 	// 补签帧必须整体插在 stop 帧之前，不能拆开 event 行与其 data 行）
 	// FORK-ANCHOR: native-anthropic-thinking-signature-multi-slot（二开：按记录的位置逐块插入补签帧）
@@ -785,10 +793,19 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				if clientDisconnected {
 					return
 				}
+				if !atFrameBoundary {
+					if _, err := io.WriteString(w, "\n"); err != nil {
+						clientDisconnected = true
+						logger.LegacyPrintf("service.gateway", "[CN Anthropic 直通] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
+						return
+					}
+				}
 				if _, err := io.WriteString(w, nativeAnthropicSyntheticSigSSE(slot.index)); err != nil {
 					clientDisconnected = true
 					logger.LegacyPrintf("service.gateway", "[CN Anthropic 直通] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
+					return
 				}
+				atFrameBoundary = true
 			}
 			slotIdx := 0
 			for i, frameLine := range pendingFrame {
@@ -806,6 +823,8 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				} else if _, err := io.WriteString(w, "\n"); err != nil {
 					clientDisconnected = true
 					logger.LegacyPrintf("service.gateway", "[CN Anthropic 直通] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
+				} else {
+					atFrameBoundary = frameLine == ""
 				}
 			}
 			for ; slotIdx < len(sigSlots); slotIdx++ {
@@ -820,6 +839,8 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 		}
 		pendingFrame = pendingFrame[:0]
 		sigSlots = sigSlots[:0]
+		// 帧结束即事件边界：丢弃未闭合的残缺 data 残片，恢复正常分帧读取。
+		frameDataLines = frameDataLines[:0]
 	}
 
 	for {
@@ -862,30 +883,50 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 
 			line := ev.line
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
-				trimmed := strings.TrimSpace(data)
-				observer.ObserveAnthropic([]byte(trimmed))
-				if anthropicStreamEventIsTerminal("", trimmed) {
-					sawTerminalEvent = true
+				// FORK-ANCHOR: native-anthropic-sse-multiline-data（二开：多行 data 帧按规范以换行拼接后再解析）
+				// 前面积累了拼不成合法 JSON 的残片时，若当前行自身是完整 JSON/[DONE]，
+				// 丢弃残片并按单行事件处理，避免坏行长期占据缓冲。
+				if len(frameDataLines) > 0 {
+					prevJoined := strings.TrimSpace(strings.Join(frameDataLines, "\n"))
+					currentTrimmed := strings.TrimSpace(data)
+					if !anthropicSSEDataPayloadComplete(prevJoined) && anthropicSSEDataPayloadComplete(currentTrimmed) {
+						frameDataLines = frameDataLines[:0]
+					}
 				}
-				// Anthropic 标准的 error 事件也是流的终止：上游报错后不会再发
-				// message_stop。不识别时会误报 missing terminal event 并按账号
-				// 调度失败上报，导致错误分类失真。
-				if trimmed != "" && gjson.Get(trimmed, "type").String() == "error" {
-					sawTerminalEvent = true
+				if len(frameDataLines) == 0 {
+					frameDataStart = len(pendingFrame)
 				}
-				if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" {
-					ms := int(time.Since(startTime).Milliseconds())
-					firstTokenMs = &ms
-				}
-				parseSSEUsagePassthrough(data, usage)
-				// FORK-ANCHOR: native-anthropic-thinking-signature-backfill
-				// FORK-ANCHOR: native-anthropic-thinking-signature-multi-slot
-				// 跟踪 thinking 块签名状态；发现无签名块即将 stop 时按块追加补签槽位。
-				if idx, need := sigGuard.observeData(trimmed); need {
-					sigSlots = append(sigSlots, nativeAnthropicThinkingSigSlot{
-						linePos: nativeAnthropicThinkingSigInsertPos(pendingFrame, gjson.Get(trimmed, "type").String()),
-						index:   idx,
-					})
+				frameDataLines = append(frameDataLines, data)
+				joined := strings.Join(frameDataLines, "\n")
+				trimmed := strings.TrimSpace(joined)
+				if anthropicSSEDataPayloadComplete(trimmed) {
+					observer.ObserveAnthropic([]byte(trimmed))
+					if anthropicStreamEventIsTerminal("", trimmed) {
+						sawTerminalEvent = true
+					}
+					// Anthropic 标准的 error 事件也是流的终止：上游报错后不会再发
+					// message_stop。不识别时会误报 missing terminal event 并按账号
+					// 调度失败上报，导致错误分类失真。
+					if trimmed != "" && gjson.Get(trimmed, "type").String() == "error" {
+						sawTerminalEvent = true
+					}
+					if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" {
+						ms := int(time.Since(startTime).Milliseconds())
+						firstTokenMs = &ms
+					}
+					parseSSEUsagePassthrough(joined, usage)
+					// FORK-ANCHOR: native-anthropic-thinking-signature-backfill
+					// FORK-ANCHOR: native-anthropic-thinking-signature-multi-slot
+					// 跟踪 thinking 块签名状态；发现无签名块即将 stop 时按块追加补签槽位。
+					// 插入点按事件首条 data 行之前（frameDataStart）计算：单行时等同于
+					// 旧行为，多行时跳过本事件的 data 行，落点仍在 event 行/首条 data 行之前。
+					if idx, need := sigGuard.observeData(trimmed); need {
+						sigSlots = append(sigSlots, nativeAnthropicThinkingSigSlot{
+							linePos: nativeAnthropicThinkingSigInsertPos(pendingFrame[:frameDataStart], gjson.Get(trimmed, "type").String()),
+							index:   idx,
+						})
+					}
+					frameDataLines = frameDataLines[:0]
 				}
 			} else {
 				trimmed := strings.TrimSpace(line)
