@@ -145,7 +145,7 @@ func TestNormalizeOpenAIResponsesLegacyIngressUnmappedAnthropicBlocksDegradeToTe
 	require.True(t, assistant.IsArray(), "%s", normalized)
 	var text strings.Builder
 	for _, part := range assistant.Array() {
-		text.WriteString(part.Get("text").String())
+		_, _ = text.WriteString(part.Get("text").String())
 	}
 	require.Contains(t, text.String(), "code_execution")
 	require.Contains(t, text.String(), "print(1)")
@@ -496,8 +496,8 @@ func TestNormalizeOpenAIResponsesLegacyIngressAssistantUnknownAnthropicBlocksDeg
 
 	var text strings.Builder
 	for _, part := range gjson.GetBytes(normalized, "input.1.content").Array() {
-		text.WriteString(part.Get("text").String())
-		text.WriteString("\n")
+		_, _ = text.WriteString(part.Get("text").String())
+		_, _ = text.WriteString("\n")
 	}
 	got := text.String()
 	for _, want := range []string{
@@ -532,8 +532,8 @@ func TestNormalizeOpenAIResponsesLegacyIngressUserUnknownAnthropicBlocksDegradeT
 
 	var text strings.Builder
 	for _, part := range gjson.GetBytes(normalized, "input.0.content").Array() {
-		text.WriteString(part.Get("text").String())
-		text.WriteString("\n")
+		_, _ = text.WriteString(part.Get("text").String())
+		_, _ = text.WriteString("\n")
 	}
 	got := text.String()
 	for _, want := range []string{
@@ -569,8 +569,8 @@ func TestNormalizeOpenAIResponsesLegacyIngressPairedWebSearchResultWithoutURLKee
 
 	var text strings.Builder
 	for _, part := range gjson.GetBytes(normalized, "input.3.content").Array() {
-		text.WriteString(part.Get("text").String())
-		text.WriteString("\n")
+		_, _ = text.WriteString(part.Get("text").String())
+		_, _ = text.WriteString("\n")
 	}
 	got := text.String()
 	require.Contains(t, got, "No URL Title", "已配对的无 url 搜索结果不能静默丢弃：%s", normalized)
@@ -675,8 +675,8 @@ func TestNormalizeOpenAIResponsesLegacyIngressToolResultUnknownAnthropicBlocksDe
 func legacyRound2InputContentText(normalized []byte, index int) string {
 	var text strings.Builder
 	for _, part := range gjson.GetBytes(normalized, fmt.Sprintf("input.%d.content", index)).Array() {
-		text.WriteString(part.Get("text").String())
-		text.WriteString("\n")
+		_, _ = text.WriteString(part.Get("text").String())
+		_, _ = text.WriteString("\n")
 	}
 	return text.String()
 }
