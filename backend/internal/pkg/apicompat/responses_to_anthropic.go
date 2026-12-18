@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // FORK-ANCHOR: responses-anthropic-bridge-thinking-signature-backfill-const (二开：Responses 桥空 thinking 签名补合成值)
@@ -29,7 +30,7 @@ func ResponsesToAnthropic(resp *ResponsesResponse, model string) *AnthropicRespo
 		Usage: anthropicUsageFromResponsesUsage(nil),
 	}
 
-	var blocks []AnthropicContentBlock
+	blocks := make([]AnthropicContentBlock, 0)
 
 	for _, item := range resp.Output {
 		switch item.Type {
@@ -125,9 +126,7 @@ func ResponsesToAnthropic(resp *ResponsesResponse, model string) *AnthropicRespo
 		}
 	}
 
-	if len(blocks) == 0 {
-		blocks = append(blocks, AnthropicContentBlock{Type: "text", Text: ""})
-	}
+	// FORK-ANCHOR: mtr-empty-output-content-array（二开：空 Responses output 返回空 content 数组，不再兜底空 text 块）
 	out.Content = blocks
 
 	out.StopReason = AnthropicStopReasonPtr(responsesStatusToAnthropicStopReason(resp.Status, resp.IncompleteDetails, blocks))
@@ -263,7 +262,14 @@ type ResponsesEventToAnthropicState struct {
 	// currentThinkingHasText 标记当前打开的 thinking 块是否收到过非空白思考正文；
 	// 空正文且无真签名的块关闭时不补合成签名。
 	currentThinkingHasText bool
-	HasToolCall            bool
+	// FORK-ANCHOR: mtr-thinking-terminal-signature-backfill-state（二开：记录当前 thinking 块的 reasoning item id，供终止 output 回填真签名）
+	currentThinkingItemID string
+	// FORK-ANCHOR: mtr-tool-args-backfill-item-done-state（二开：记录当前 tool_use 块的 item id，output_index 映射缺失时兜底匹配）
+	currentToolItemID string
+	// FORK-ANCHOR: mtr-refusal-prefix-once-state（二开：流式 refusal 的 "Refusal: " 前缀只加一次）
+	// refusalPrefixSent 标记当前消息已发出 refusal 可见前缀，后续 refusal.delta 原样透传。
+	refusalPrefixSent bool
+	HasToolCall       bool
 
 	// textGuard 把上游正文里的 <thinking> 等标签搬进 thinking 块。
 	// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（Responses 上游 → Anthropic 客户端）
@@ -309,34 +315,33 @@ func ResponsesEventToAnthropicEvents(
 	evt *ResponsesStreamEvent,
 	state *ResponsesEventToAnthropicState,
 ) []AnthropicStreamEvent {
+	var events []AnthropicStreamEvent
 	switch evt.Type {
 	case "response.created":
 		return resToAnthHandleCreated(evt, state)
 	case "response.output_item.added":
-		return resToAnthHandleOutputItemAdded(evt, state)
+		events = resToAnthHandleOutputItemAdded(evt, state)
 	case "response.output_text.delta":
-		return resToAnthHandleTextDelta(evt, state)
+		events = resToAnthHandleTextDelta(evt, state)
 	case "response.output_text.done":
-		return resToAnthHandleTextDone(evt, state)
+		events = resToAnthHandleTextDone(evt, state)
 	case "response.refusal.delta":
-		if evt.Delta != "" {
-			evt.Delta = visibleOpenAIRefusal(evt.Delta)
-		}
-		return resToAnthHandleTextDelta(evt, state)
+		// FORK-ANCHOR: mtr-refusal-prefix-once（二开：流式 refusal 前缀只加一次，后续 delta 原样透传）
+		events = resToAnthHandleRefusalDelta(evt, state)
 	case "response.refusal.done":
-		return resToAnthHandleBlockDone(state)
+		events = resToAnthHandleBlockDone(state)
 	case "response.function_call_arguments.delta",
 		// custom/freeform 工具的输入增量与 function_call 参数增量同形。
 		"response.custom_tool_call_input.delta":
-		return resToAnthHandleFuncArgsDelta(evt, state)
+		events = resToAnthHandleFuncArgsDelta(evt, state)
 	case "response.function_call_arguments.done":
-		return resToAnthHandleFuncArgsDone(evt, state)
+		events = resToAnthHandleFuncArgsDone(evt, state)
 	case "response.output_item.done":
-		return resToAnthHandleOutputItemDone(evt, state)
+		events = resToAnthHandleOutputItemDone(evt, state)
 	case "response.reasoning_summary_text.delta",
 		// 原始推理文本增量，与 reasoning summary 一样映射为 thinking。
 		"response.reasoning_text.delta":
-		return resToAnthHandleReasoningDelta(evt, state)
+		events = resToAnthHandleReasoningDelta(evt, state)
 	case "response.reasoning_summary_text.done":
 		// Keep the thinking block open until response.output_item.done.
 		// Grok/Codex attach encrypted_content on the finished reasoning item;
@@ -345,10 +350,35 @@ func ResponsesEventToAnthropicEvents(
 	// response.done 是 Realtime/WS 与项目透传路径使用的终止别名；
 	// 普通 Responses HTTP SSE 的公开终止事件仍以 response.completed 为主。
 	case "response.completed", "response.done", "response.incomplete", "response.failed":
-		return resToAnthHandleCompleted(evt, state)
+		events = resToAnthHandleCompleted(evt, state)
 	default:
 		return nil
 	}
+	// FORK-ANCHOR: mtr-message-start-fallback（二开：上游省略 response.created 时，首个输出事件前补发 message_start）
+	if len(events) > 0 && !state.MessageStartSent {
+		state.MessageStartSent = true
+		events = append([]AnthropicStreamEvent{resToAnthMessageStartEvent(state)}, events...)
+	}
+	return events
+}
+
+// FORK-ANCHOR: mtr-refusal-prefix-once-helper（二开：流式 refusal 一次性前缀；全空白前缀前 delta 丢弃，保留首块尾部空白）
+func resToAnthHandleRefusalDelta(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
+	if evt.Delta == "" {
+		return nil
+	}
+	text := evt.Delta
+	if !state.refusalPrefixSent {
+		trimmed := strings.TrimLeftFunc(text, unicode.IsSpace)
+		if trimmed == "" {
+			return nil
+		}
+		text = "Refusal: " + trimmed
+		state.refusalPrefixSent = true
+	}
+	deltaEvt := *evt
+	deltaEvt.Delta = text
+	return resToAnthHandleTextDelta(&deltaEvt, state)
 }
 
 func visibleOpenAIRefusal(text string) string {
@@ -426,7 +456,13 @@ func resToAnthHandleCreated(evt *ResponsesStreamEvent, state *ResponsesEventToAn
 	// input_tokens when known. We leave StopReason nil (JSON null) and usage
 	// zeros until response.completed; never emit stop_reason:"" which breaks
 	// strict clients' turn-finalization / session usage accounting.
-	return []AnthropicStreamEvent{{
+	// FORK-ANCHOR: mtr-message-start-fallback-created（二开：复用抽出的 message_start 构造 helper）
+	return []AnthropicStreamEvent{resToAnthMessageStartEvent(state)}
+}
+
+// FORK-ANCHOR: mtr-message-start-fallback-helper（二开：message_start 构造逻辑抽出，供 response.created 与省略 created 的兜底共用）
+func resToAnthMessageStartEvent(state *ResponsesEventToAnthropicState) AnthropicStreamEvent {
+	return AnthropicStreamEvent{
 		Type: "message_start",
 		Message: &AnthropicResponse{
 			ID:         state.ResponseID,
@@ -442,7 +478,7 @@ func resToAnthHandleCreated(evt *ResponsesStreamEvent, state *ResponsesEventToAn
 				CacheReadInputTokensPresent:     true,
 			},
 		},
-	}}
+	}
 }
 
 func resToAnthHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
@@ -465,6 +501,8 @@ func resToAnthHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesE
 		state.ContentBlockOpen = true
 		state.CurrentBlockType = "tool_use"
 		state.CurrentToolName = evt.Item.Name
+		// FORK-ANCHOR: mtr-tool-args-backfill-item-done-added（二开：记录当前 tool_use 块的 item id）
+		state.currentToolItemID = evt.Item.ID
 		state.CurrentToolArgs = ""
 		state.currentToolArgsBuffer = nil
 		state.currentToolArgsValidation = nil
@@ -493,8 +531,10 @@ func resToAnthHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesE
 		state.ContentBlockOpen = true
 		state.CurrentBlockType = "thinking"
 		// FORK-ANCHOR: responses-anthropic-empty-thinking-no-synthetic-sig（二开：打开 reasoning 块时重置正文标记）
+		// FORK-ANCHOR: mtr-thinking-terminal-signature-backfill-added（二开：记录 reasoning item id 供终止签名回填匹配）
 		state.PendingThinkingSignature = strings.TrimSpace(evt.Item.EncryptedContent)
 		state.currentThinkingHasText = false
+		state.currentThinkingItemID = evt.Item.ID
 
 		events = append(events, AnthropicStreamEvent{
 			Type:  "content_block_start",
@@ -558,7 +598,9 @@ func resToAnthEmitThinkingText(text string, state *ResponsesEventToAnthropicStat
 		state.ContentBlockOpen = true
 		state.CurrentBlockType = "thinking"
 		// FORK-ANCHOR: responses-anthropic-empty-thinking-no-synthetic-sig（二开：新开 thinking 块时重置正文标记）
+		// FORK-ANCHOR: mtr-thinking-terminal-signature-backfill-tag-open（二开：标签改道开启的 thinking 块没有对应 reasoning item）
 		state.currentThinkingHasText = false
+		state.currentThinkingItemID = ""
 
 		events = append(events, AnthropicStreamEvent{
 			Type:  "content_block_start",
@@ -703,6 +745,10 @@ func resToAnthHandleFuncArgsDelta(evt *ResponsesStreamEvent, state *ResponsesEve
 	if !ok {
 		return nil
 	}
+	// FORK-ANCHOR: mtr-tool-args-stream-repair-delta（二开：非 Read 工具流式分片边发边累积原始参数，供关闭前合法性校验与修复）
+	if state.CurrentBlockType == "tool_use" && blockIdx == state.ContentBlockIndex {
+		state.CurrentToolArgs = appendStreamString(&state.currentToolArgsBuffer, state.CurrentToolArgs, evt.Delta)
+	}
 
 	return []AnthropicStreamEvent{{
 		Type:  "content_block_delta",
@@ -729,6 +775,8 @@ func resToAnthHandleFuncArgsDone(evt *ResponsesStreamEvent, state *ResponsesEven
 	if raw == "" || state.CurrentToolHadDelta {
 		return closeCurrentBlock(state)
 	}
+	// FORK-ANCHOR: mtr-tool-args-stream-repair-done（二开：done-only 工具参数先规范为合法 JSON 再下发，非法可修复则修复，否则回退 {}）
+	raw = resToAnthNormalizeDoneToolArguments(raw)
 	if state.CurrentToolName == "Read" {
 		sanitized := sanitizeAnthropicToolUseInput(state.CurrentToolName, raw)
 		if len(sanitized) == 0 {
@@ -810,13 +858,82 @@ func resToAnthHandleOutputItemDone(evt *ResponsesStreamEvent, state *ResponsesEv
 	if evt.Item.Type == "reasoning" {
 		if sig := strings.TrimSpace(evt.Item.EncryptedContent); sig != "" {
 			state.PendingThinkingSignature = sig
+		} else if strings.TrimSpace(state.PendingThinkingSignature) == "" &&
+			state.ContentBlockOpen && state.CurrentBlockType == "thinking" &&
+			resToAnthOutputItemMatchesCurrentBlock(evt, state) {
+			// FORK-ANCHOR: mtr-thinking-terminal-signature-backfill-defer（二开：done 无签名时延后关闭 thinking 块，
+			// 等终止 output 的真 encrypted_content 回填，或由下一事件/收尾关闭）
+			return nil
 		}
 	}
 
-	if state.ContentBlockOpen {
-		return closeCurrentBlock(state)
+	var events []AnthropicStreamEvent
+	// FORK-ANCHOR: mtr-tool-args-backfill-item-done（二开：output_item.done 携带完整参数时补发 input_json_delta）
+	if evt.Item.Type == "function_call" || evt.Item.Type == "custom_tool_call" {
+		events = append(events, resToAnthBackfillToolArgsOnItemDone(evt, state)...)
 	}
-	return nil
+	if state.ContentBlockOpen {
+		events = append(events, closeCurrentBlock(state)...)
+	}
+	return events
+}
+
+// FORK-ANCHOR: mtr-output-item-matches-current-block（二开：判断 output_item 是否对应当前打开的块，优先 output_index 映射，缺失时按记录的 item id 兜底）
+func resToAnthOutputItemMatchesCurrentBlock(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) bool {
+	if evt == nil || evt.Item == nil {
+		return false
+	}
+	if blockIdx, ok := state.OutputIndexToBlockIdx[evt.OutputIndex]; ok && blockIdx == state.ContentBlockIndex {
+		return true
+	}
+	if evt.Item.ID == "" {
+		return false
+	}
+	switch state.CurrentBlockType {
+	case "tool_use":
+		return state.currentToolItemID == evt.Item.ID
+	case "thinking":
+		return state.currentThinkingItemID == evt.Item.ID
+	}
+	return false
+}
+
+// FORK-ANCHOR: mtr-tool-args-backfill-item-done-helper（二开：done-only 工具参数回填，归一为合法 JSON 对象）
+func resToAnthBackfillToolArgsOnItemDone(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
+	if !state.ContentBlockOpen || state.CurrentBlockType != "tool_use" || state.CurrentToolHadDelta {
+		return nil
+	}
+	if evt.Item.Type != "function_call" && evt.Item.Type != "custom_tool_call" {
+		return nil
+	}
+	if !resToAnthOutputItemMatchesCurrentBlock(evt, state) {
+		return nil
+	}
+	raw := ""
+	switch evt.Item.Type {
+	case "function_call":
+		raw = evt.Item.Arguments
+	case "custom_tool_call":
+		raw = evt.Item.Input
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	normalized := anthropicToolUseInput(evt.Item.Type, evt.Item.Name, raw)
+	if len(normalized) == 0 {
+		return nil
+	}
+	state.CurrentToolHadDelta = true
+	state.CurrentToolArgs = string(normalized)
+	idx := state.ContentBlockIndex
+	return []AnthropicStreamEvent{{
+		Type:  "content_block_delta",
+		Index: &idx,
+		Delta: &AnthropicDelta{
+			Type:        "input_json_delta",
+			PartialJSON: string(normalized),
+		},
+	}}
 }
 
 // resToAnthHandleWebSearchDone converts an OpenAI web_search_call output item
@@ -908,6 +1025,9 @@ func resToAnthHandleCompleted(evt *ResponsesStreamEvent, state *ResponsesEventTo
 		return nil
 	}
 
+	// FORK-ANCHOR: mtr-thinking-terminal-signature-backfill-completed（二开：关闭 thinking 块前用终止 output 的真 encrypted_content 回填签名）
+	resToAnthBackfillThinkingSignatureFromTerminal(evt, state)
+
 	var events []AnthropicStreamEvent
 	events = append(events, closeCurrentBlock(state)...)
 	events = append(events, resToAnthRecoverTerminalText(evt, state)...)
@@ -961,6 +1081,74 @@ func resToAnthHandleCompleted(evt *ResponsesStreamEvent, state *ResponsesEventTo
 	return events
 }
 
+// FORK-ANCHOR: mtr-thinking-terminal-signature-backfill-helper（二开：按 output_index 映射或 reasoning item id，从终止 output 回填当前 thinking 块的真签名）
+func resToAnthBackfillThinkingSignatureFromTerminal(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) {
+	if evt == nil || evt.Response == nil || !state.ContentBlockOpen || state.CurrentBlockType != "thinking" ||
+		strings.TrimSpace(state.PendingThinkingSignature) != "" {
+		return
+	}
+	for outputIndex, item := range evt.Response.Output {
+		if item.Type != "reasoning" {
+			continue
+		}
+		sig := strings.TrimSpace(item.EncryptedContent)
+		if sig == "" {
+			continue
+		}
+		if blockIdx, ok := state.OutputIndexToBlockIdx[outputIndex]; ok && blockIdx == state.ContentBlockIndex {
+			state.PendingThinkingSignature = sig
+			return
+		}
+		if state.currentThinkingItemID != "" && item.ID == state.currentThinkingItemID {
+			state.PendingThinkingSignature = sig
+			return
+		}
+	}
+}
+
+// FORK-ANCHOR: mtr-tool-args-stream-repair-helper（二开：计算截断工具参数缺失的后缀；仅在修复串以已发送内容为前缀且拼接后合法时返回）
+func resToAnthRepairTruncatedToolArgsSuffix(raw string) (string, bool) {
+	if raw == "" || json.Valid([]byte(raw)) {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	repaired, ok := repairTruncatedToolArguments(raw)
+	if !ok {
+		return "", false
+	}
+	if len(repaired) <= len(trimmed) || !strings.HasPrefix(repaired, trimmed) {
+		return "", false
+	}
+	suffix := repaired[len(trimmed):]
+	if suffix == "" || !json.Valid([]byte(raw+suffix)) {
+		return "", false
+	}
+	return suffix, true
+}
+
+// FORK-ANCHOR: mtr-tool-args-stream-repair-normalize-helper（二开：done-only 工具参数的合法化：合法对象原样、可修复的截断 JSON 取修复结果、否则回退 {}）
+func resToAnthNormalizeDoneToolArguments(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "{}"
+	}
+	if strings.HasPrefix(trimmed, "{") && json.Valid([]byte(trimmed)) {
+		return raw
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		if repaired, ok := repairTruncatedToolArguments(raw); ok {
+			repairedTrimmed := strings.TrimSpace(repaired)
+			if strings.HasPrefix(repairedTrimmed, "{") && json.Valid([]byte(repairedTrimmed)) {
+				return repairedTrimmed
+			}
+		}
+	}
+	return "{}"
+}
+
 func closeCurrentBlock(state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
 	if !state.ContentBlockOpen {
 		return nil
@@ -990,6 +1178,19 @@ func closeCurrentBlock(state *ResponsesEventToAnthropicState) []AnthropicStreamE
 		state.PendingThinkingSignature = ""
 		state.currentThinkingHasText = false
 	}
+	// FORK-ANCHOR: mtr-tool-args-stream-repair-close（二开：非 Read tool_use 关闭前校验累积参数，可补缀的截断 JSON 在 stop 前补发缺失后缀）
+	if state.CurrentBlockType == "tool_use" && state.CurrentToolName != "Read" && state.CurrentToolHadDelta {
+		if suffix, ok := resToAnthRepairTruncatedToolArgsSuffix(state.CurrentToolArgs); ok {
+			events = append(events, AnthropicStreamEvent{
+				Type:  "content_block_delta",
+				Index: &idx,
+				Delta: &AnthropicDelta{
+					Type:        "input_json_delta",
+					PartialJSON: suffix,
+				},
+			})
+		}
+	}
 	state.ContentBlockOpen = false
 	state.ContentBlockIndex++
 	state.CurrentToolName = ""
@@ -998,6 +1199,9 @@ func closeCurrentBlock(state *ResponsesEventToAnthropicState) []AnthropicStreamE
 	state.currentToolArgsValidation = nil
 	state.CurrentToolHadDelta = false
 	state.currentThinkingHasText = false
+	// FORK-ANCHOR: mtr-close-reset-item-ids（二开：关闭块时重置 item id 追踪）
+	state.currentToolItemID = ""
+	state.currentThinkingItemID = ""
 	events = append(events, AnthropicStreamEvent{
 		Type:  "content_block_stop",
 		Index: &idx,

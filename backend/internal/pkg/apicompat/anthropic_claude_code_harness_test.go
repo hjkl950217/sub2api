@@ -76,9 +76,10 @@ func TestResponsesToAnthropic_StreamingRefusalRemainsVisibleToClaudeCode(t *test
 		Delta: "sanitized refusal reason",
 	}, state)
 
-	require.Len(t, events, 2)
-	require.Equal(t, "content_block_start", events[0].Type)
-	require.Equal(t, "content_block_delta", events[1].Type)
-	require.Equal(t, "text_delta", events[1].Delta.Type)
-	require.Equal(t, "Refusal: sanitized refusal reason", events[1].Delta.Text)
+	require.Len(t, events, 3)
+	require.Equal(t, "message_start", events[0].Type)
+	require.Equal(t, "content_block_start", events[1].Type)
+	require.Equal(t, "content_block_delta", events[2].Type)
+	require.Equal(t, "text_delta", events[2].Delta.Type)
+	require.Equal(t, "Refusal: sanitized refusal reason", events[2].Delta.Text)
 }

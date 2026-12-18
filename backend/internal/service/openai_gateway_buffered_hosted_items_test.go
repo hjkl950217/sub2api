@@ -605,7 +605,8 @@ func TestBufferedCompat_WebSearchNotCompletedIsNotRebuilt(t *testing.T) {
 		want   []string
 	}{
 		{"completed", []string{"server_tool_use", "web_search_tool_result"}},
-		{"in_progress", []string{"text"}},
+		// FORK-ANCHOR: mtr-empty-output-content-array-buffered-test（二开：空 Responses output 返回空 content 数组，不再兜底空 text 块）
+		{"in_progress", nil},
 	} {
 		t.Run(tc.status, func(t *testing.T) {
 			sse := bufferedItemsSSE(

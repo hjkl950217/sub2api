@@ -297,9 +297,14 @@ func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error)
 			continue
 		}
 		outputText, imageParts := convertToolResultOutput(b)
+		// FORK-ANCHOR: mtr-request-tool-result-call-id-fallback（二开：空 tool_result.tool_use_id 兜底非空 call_id）
+		callID := toResponsesCallID(b.ToolUseID)
+		if strings.TrimSpace(callID) == "" {
+			callID = anthropicToolUseID("")
+		}
 		out = append(out, ResponsesInputItem{
 			Type:   "function_call_output",
-			CallID: toResponsesCallID(b.ToolUseID),
+			CallID: callID,
 			Output: outputText,
 		})
 		toolResultImageParts = append(toolResultImageParts, imageParts...)
@@ -418,6 +423,10 @@ func anthropicAssistantToResponses(raw json.RawMessage, model string) ([]Respons
 			args = string(b.Input)
 		}
 		fcID := toResponsesCallID(b.ID)
+		// FORK-ANCHOR: mtr-request-tool-use-call-id-fallback（二开：空 tool_use.id 兜底非空 call_id）
+		if strings.TrimSpace(fcID) == "" {
+			fcID = anthropicToolUseID("")
+		}
 		items = append(items, ResponsesInputItem{
 			Type:      "function_call",
 			CallID:    fcID,

@@ -26,7 +26,10 @@ func TestShouldMapAnthropicStopSequencesToResponses(t *testing.T) {
 		want    bool
 	}{
 		{name: "nil account", account: nil, want: false},
-		{name: "openai api key", account: &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, want: true},
+		{name: "openai api key", account: &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, want: false},
+		{name: "openai api key official base", account: &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://api.openai.com"}}, want: false},
+		{name: "openai api key official base v1", account: &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "https://api.openai.com/v1"}}, want: false},
+		{name: "openai api key custom base", account: &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "http://upstream.example"}}, want: true},
 		{name: "openai oauth codex", account: &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth}, want: false},
 		{name: "openai setup token codex", account: &Account{Platform: PlatformOpenAI, Type: AccountTypeSetupToken}, want: false},
 		{name: "grok api key", account: &Account{Platform: PlatformGrok, Type: AccountTypeAPIKey}, want: false},
@@ -54,6 +57,13 @@ func TestForwardAsAnthropic_MapsStopSequencesToResponsesStop(t *testing.T) {
 			a := rawChatCompletionsTestAccount()
 			a.Credentials["api_protocol"] = APIProtocolResponses
 			a.Credentials["api_base_urls"] = map[string]any{APIProtocolResponses: "http://upstream.example"}
+			return a
+		}},
+		{name: "openai api key official base", wantStop: false, account: func() *Account {
+			a := rawChatCompletionsTestAccount()
+			a.Credentials["api_protocol"] = APIProtocolResponses
+			a.Credentials["base_url"] = "https://api.openai.com/v1"
+			a.Credentials["api_base_urls"] = map[string]any{APIProtocolResponses: "https://api.openai.com/v1"}
 			return a
 		}},
 		{name: "kimi api key", wantStop: true, account: func() *Account {

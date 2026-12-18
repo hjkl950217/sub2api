@@ -72,8 +72,8 @@ func TestResponsesToAnthropicAndChatSkipDeliveredCustomToolCall(t *testing.T) {
 	resp := &ResponsesResponse{ID: "resp_1", Status: "completed", Output: []ResponsesOutput{
 		{Type: "custom_tool_call", CallID: "xs_123", Name: "x_keyword_search", Input: "{}"},
 	}}
-	require.Len(t, ResponsesToAnthropic(resp, "m").Content, 1)
-	require.Equal(t, "text", ResponsesToAnthropic(resp, "m").Content[0].Type)
+	require.NotNil(t, ResponsesToAnthropic(resp, "m").Content)
+	require.Empty(t, ResponsesToAnthropic(resp, "m").Content)
 	chat := ResponsesToChatCompletions(resp, "m")
 	require.Empty(t, chat.Choices[0].Message.ToolCalls)
 	require.Equal(t, "stop", chat.Choices[0].FinishReason)

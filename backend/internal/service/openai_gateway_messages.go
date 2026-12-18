@@ -22,14 +22,34 @@ import (
 )
 
 // FORK-ANCHOR: anthropic-stop-sequences-responses-mapping
+// FORK-ANCHOR: mtr-responses-stop-official-base-gate（二开：按实际 Responses 上游基址门控 stop 映射，官方 OpenAI 端点不发 Responses 没有的 stop 字段）
 // shouldMapAnthropicStopSequencesToResponses 判断该账号能否把 Anthropic stop_sequences
 // 映射成 Responses 的 stop 字段：Codex/ChatGPT internal 上游的剥离清单不含 stop，
-// 发出去会原样透传并 400；grok 平台会剥掉或拒绝 stop。其余（含国产 openai 协议上游）打开。
+// 发出去会原样透传并 400；grok 平台会剥掉或拒绝 stop；官方 OpenAI Responses 端点
+// 没有 stop 字段，会以 Unknown parameter: 'stop' 返回 400。其余（第三方/国产兼容上游）打开。
 func shouldMapAnthropicStopSequencesToResponses(account *Account) bool {
 	if account == nil {
 		return false
 	}
-	return !account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok
+	if account.UsesOpenAICodexProtocol() || account.Platform == PlatformGrok {
+		return false
+	}
+	baseURL := anthropicStopSequencesResponsesBaseURL(account)
+	if baseURL == "" || isOfficialOpenAIModelsBaseURL(baseURL) {
+		return false
+	}
+	return true
+}
+
+// FORK-ANCHOR: mtr-responses-stop-official-base-gate-base（二开：与 buildUpstreamRequest 同源解析实际 Responses 上游基址）
+// anthropicStopSequencesResponsesBaseURL 按 buildUpstreamRequest 的规则解析该账号
+// 实际发送 Responses 请求的 base URL，供 stop 映射门控判断是否官方 OpenAI 端点。
+func anthropicStopSequencesResponsesBaseURL(account *Account) string {
+	baseURL := account.GetOpenAIBaseURL()
+	if account.UsesNativeCNResponses() && (account.IsAdaptiveAPIProtocol() || account.HasExplicitAPIProtocols()) {
+		baseURL = account.GetCNProtocolBaseURL(APIProtocolResponses)
+	}
+	return strings.TrimSpace(baseURL)
 }
 
 // ForwardAsAnthropic accepts an Anthropic Messages request body, converts it
@@ -211,6 +231,12 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	if responsesReq.Reasoning != nil && !shouldRequestResponsesReasoningSummary(account) {
 		responsesReq.Reasoning.Summary = ""
 	}
+	// FORK-ANCHOR: mtr-responses-text-verbosity-gating（二开：与 /v1/responses 入站同规，仅官方 OpenAI/Codex 端点且模型支持 verbosity 时保留 text.verbosity）
+	// AnthropicToResponses 默认写 text.verbosity=medium；旧模型或严格第三方 Responses
+	// 上游可能因未知字段 400，按上游模型能力与端点身份剔除。
+	if responsesReq.Text != nil && (!SupportsVerbosity(upstreamModel) || !shouldRequestResponsesReasoningSummary(account)) {
+		responsesReq.Text = nil
+	}
 	if shouldAutoInjectPromptCacheKeyForCompat(upstreamModel) && !account.UsesOpenAICodexProtocol() {
 		appendOpenAICompatClaudeCodeTodoGuard(responsesReq)
 	}
@@ -287,6 +313,10 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		}
 		if codexResult.NormalizedModel != "" {
 			upstreamModel = codexResult.NormalizedModel
+			// FORK-ANCHOR: mtr-responses-text-verbosity-gating-codex（二开：Codex transform 归一模型后按最终模型能力同步剔除 text.verbosity）
+			if !SupportsVerbosity(upstreamModel) {
+				stripResponsesTextVerbosityFromBodyMap(reqBody)
+			}
 		}
 		if codexResult.PromptCacheKey != "" {
 			promptCacheKey = codexResult.PromptCacheKey
@@ -601,6 +631,21 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 
 	stampOpenAIResponsesUpstreamEndpoint(c, result)
 	return result, handleErr
+}
+
+// FORK-ANCHOR: mtr-responses-text-verbosity-gating-helper（二开：从已解码的 Responses 请求体移除 text.verbosity，text 仅剩该字段时一并移除）
+func stripResponsesTextVerbosityFromBodyMap(reqBody map[string]any) {
+	if reqBody == nil {
+		return
+	}
+	text, ok := reqBody["text"].(map[string]any)
+	if !ok {
+		return
+	}
+	delete(text, "verbosity")
+	if len(text) == 0 {
+		delete(reqBody, "text")
+	}
 }
 
 func ensureCodexOAuthInstructionsField(reqBody map[string]any) {
