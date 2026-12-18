@@ -359,6 +359,10 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	if !scan.SawDone {
 		logCCStreamMissingDoneSentinel("openai responses chat fallback", requestID)
 	}
+	// FORK-ANCHOR: cc-fallback-stream-missing-usage-warn-responses（二开：R→C 流成功收尾但全程无有效 usage 时记 warn，仍按 0 计费）
+	if !scan.UsageSeen {
+		logCCFallbackMissingUsage(c, account, resp, "openai responses chat fallback: upstream stream missing usage", requestID, upstreamModel)
+	}
 
 	return &OpenAIForwardResult{
 		RequestID:                     requestID,
