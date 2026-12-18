@@ -86,6 +86,9 @@ func normalizeOpenAIResponsesLegacyIngressWithConfig(cfg *config.Config, body []
 	}
 
 	changed := false
+	// FORK-ANCHOR: legacy-messages-chat-only-top-level-strip（二开：记录是否已通过 messages 分支回写顶层字段，
+	// 决定后续是否仍需独立清理 Chat-only 顶层字段）
+	topLevelApplied := false
 	messagesValue, hasMessages := request["messages"]
 	if hasMessages {
 		messages, messagesAreArray := messagesValue.([]any)
@@ -100,6 +103,8 @@ func normalizeOpenAIResponsesLegacyIngressWithConfig(cfg *config.Config, body []
 			if !hasNativeInput {
 				request["input"] = legacy.input
 				applyLegacyResponsesTopLevelFields(request, legacy)
+				// FORK-ANCHOR: legacy-messages-chat-only-top-level-strip（二开：无原生 input 分支已回写顶层字段）
+				topLevelApplied = true
 				delete(request, "previous_response_id")
 			} else if merged, mergedOK := mergeLegacyResponsesInput(legacy.input, input); mergedOK {
 				// FORK-ANCHOR: legacy-messages-input-history-merge（二开：input 与 messages 并存时
@@ -108,6 +113,8 @@ func normalizeOpenAIResponsesLegacyIngressWithConfig(cfg *config.Config, body []
 				// FORK-ANCHOR: legacy-messages-merge-top-level-fields（二开：混合分支也转换 legacy 顶层
 				// Chat 字段，并删除 previous_response_id，避免服务端历史与合并历史重复）
 				applyLegacyResponsesTopLevelFields(request, legacy)
+				// FORK-ANCHOR: legacy-messages-chat-only-top-level-strip（二开：混合分支已回写顶层字段）
+				topLevelApplied = true
 				delete(request, "previous_response_id")
 			}
 		}
@@ -135,6 +142,12 @@ func normalizeOpenAIResponsesLegacyIngressWithConfig(cfg *config.Config, body []
 		changed = true
 	}
 
+	// FORK-ANCHOR: legacy-messages-chat-only-top-level-strip（二开：prompt 别名、messages 为空
+	// 或 input 不可合并分支没有走字段回写，同样清理 Chat-only 顶层字段与推理模型采样参数）
+	if changed && !topLevelApplied {
+		stripLegacyResponsesChatOnlyTopLevelFields(request, legacyResponsesSamplingAllowed(request))
+	}
+
 	if !changed {
 		return body, false, nil
 	}
@@ -160,6 +173,8 @@ type convertedLegacyResponsesMessages struct {
 	hasChatToolChoice   bool
 	hasWebSearchOptions bool
 	hasReasoningEffort  bool
+	// FORK-ANCHOR: legacy-messages-reasoning-strip-sampling（二开：记录当前模型是否允许 temperature/top_p）
+	samplingAllowed bool
 }
 
 func convertLegacyResponsesMessages(cfg *config.Config, body []byte) (convertedLegacyResponsesMessages, error) {
@@ -201,6 +216,17 @@ func convertLegacyResponsesMessages(cfg *config.Config, body []byte) (convertedL
 	converted.topP = responsesRequest.TopP
 	converted.serviceTier = strings.TrimSpace(responsesRequest.ServiceTier)
 	converted.hasReasoningEffort = strings.TrimSpace(chatRequest.ReasoningEffort) != ""
+	// FORK-ANCHOR: legacy-messages-reasoning-strip-sampling（二开：复用 ChatCompletionsToResponses
+	// 的推理模型判定，推理模型在顶层字段清理阶段剥离 temperature/top_p；Chat reasoning_effort
+	// 为空时回退读取原生 reasoning.effort，与非 messages 分支一致）
+	legacyReasoningEffort := strings.TrimSpace(chatRequest.ReasoningEffort)
+	if legacyReasoningEffort == "" {
+		if reasoning, ok := rawRequest["reasoning"].(map[string]any); ok {
+			legacyReasoningEffort, _ = reasoning["effort"].(string)
+			legacyReasoningEffort = strings.TrimSpace(legacyReasoningEffort)
+		}
+	}
+	converted.samplingAllowed = apicompat.ChatSamplingParamsAllowed(chatRequest.Model, legacyReasoningEffort)
 	if responsesRequest.Reasoning != nil {
 		converted.reasoning = responsesRequest.Reasoning
 	}
@@ -311,9 +337,7 @@ func applyLegacyResponsesTopLevelFields(request map[string]any, legacy converted
 	if legacy.topP != nil {
 		request["top_p"] = *legacy.topP
 	}
-	// FORK-ANCHOR: legacy-messages-response-format-websearch（二开：回写 response_format
-	// 生成的 text.format 与 web_search_options 生成的 web_search 工具，避免下游收到
-	// 残留的 Chat 顶层字段）
+	// FORK-ANCHOR: legacy-messages-response-format-websearch（二开：回写 response_format 生成的 text.format）
 	if len(legacy.textFormat) > 0 {
 		textObject, _ := request["text"].(map[string]any)
 		if textObject == nil {
@@ -325,6 +349,7 @@ func applyLegacyResponsesTopLevelFields(request map[string]any, legacy converted
 	if legacy.hasChatTools && legacy.tools != nil {
 		request["tools"] = legacy.tools
 	} else if legacy.hasWebSearchOptions {
+		// FORK-ANCHOR: legacy-messages-websearch-tool-append（二开：web_search_options 生成的 web_search 工具追加到 tools）
 		request["tools"] = appendLegacyWebSearchTool(request["tools"])
 	}
 	if legacy.hasReasoningEffort && legacy.reasoning != nil {
@@ -336,17 +361,66 @@ func applyLegacyResponsesTopLevelFields(request map[string]any, legacy converted
 	if legacy.serviceTier != "" {
 		request["service_tier"] = legacy.serviceTier
 	}
-	for _, key := range []string{"max_tokens", "max_completion_tokens", "reasoning_effort", "functions", "function_call", "response_format", "web_search_options"} {
+	// FORK-ANCHOR: legacy-messages-chat-only-top-level-strip（二开：删除已转换或 Responses
+	// 协议不接受的 Chat-only 顶层字段，避免带到 Responses 上游）
+	stripLegacyResponsesChatOnlyTopLevelFields(request, legacy.samplingAllowed)
+}
+
+// FORK-ANCHOR: legacy-messages-reasoning-strip-sampling（二开：推理模型不接受 temperature/top_p，剥离顶层采样参数）
+// FORK-ANCHOR: legacy-messages-chat-only-top-level-strip（二开：删除已转换或 Responses
+// 协议不接受的 Chat-only 顶层字段，避免带到 Responses 上游）
+func stripLegacyResponsesChatOnlyTopLevelFields(request map[string]any, samplingAllowed bool) {
+	// FORK-ANCHOR: legacy-messages-reasoning-effort-to-reasoning（二开：顶层 reasoning_effort
+	// 转成 Responses 的 reasoning.effort，避免非 messages 分支直接删除导致推理档位丢失）
+	if effort, ok := request["reasoning_effort"].(string); ok {
+		if trimmed := strings.TrimSpace(effort); trimmed != "" {
+			switch reasoning := request["reasoning"].(type) {
+			case nil:
+				request["reasoning"] = map[string]any{"effort": trimmed, "summary": "auto"}
+			case map[string]any:
+				if existing, _ := reasoning["effort"].(string); strings.TrimSpace(existing) == "" {
+					reasoning["effort"] = trimmed
+				}
+			}
+		}
+	}
+	if !samplingAllowed {
+		delete(request, "temperature")
+		delete(request, "top_p")
+	}
+	for _, key := range []string{
+		"max_tokens", "max_completion_tokens", "reasoning_effort",
+		"functions", "function_call", "response_format", "web_search_options",
+		"frequency_penalty", "presence_penalty", "logprobs", "seed", "stream_options",
+		"logit_bias", "n",
+	} {
 		delete(request, key)
 	}
 }
 
+// FORK-ANCHOR: legacy-messages-reasoning-strip-sampling（二开：非 messages 分支按请求自身判定
+// 是否保留 temperature/top_p）
+// legacyResponsesSamplingAllowed 在没有经过 convertLegacyResponsesMessages 的分支里，
+// 从请求本身读取模型与推理档位，判断是否应保留 temperature/top_p。
+func legacyResponsesSamplingAllowed(request map[string]any) bool {
+	model, _ := request["model"].(string)
+	effort, _ := request["reasoning_effort"].(string)
+	if strings.TrimSpace(effort) == "" {
+		if reasoning, ok := request["reasoning"].(map[string]any); ok {
+			effort, _ = reasoning["effort"].(string)
+		}
+	}
+	return apicompat.ChatSamplingParamsAllowed(model, strings.TrimSpace(effort))
+}
+
+// FORK-ANCHOR: legacy-messages-websearch-options-present（二开：判断 legacy 请求是否带 web_search_options 对象）
 // legacyWebSearchOptionsPresent 判断 legacy 请求是否带了 web_search_options 对象。
 func legacyWebSearchOptionsPresent(value any) bool {
 	options, ok := value.(map[string]any)
 	return ok && options != nil
 }
 
+// FORK-ANCHOR: legacy-messages-websearch-tool-append（二开：在已有工具列表里补充 web_search 工具）
 // appendLegacyWebSearchTool 在已有工具列表里补充 web_search 工具；已有 web_search
 // 类工具时不重复追加。
 func appendLegacyWebSearchTool(existing any) []any {

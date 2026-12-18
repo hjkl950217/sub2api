@@ -114,8 +114,32 @@ func rewriteLegacyResponsesMessage(message map[string]any) ([]any, bool) {
 		case "tool_result":
 			toolMessages = append(toolMessages, legacyResponsesAnthropicToolResultMessage(block))
 			changed = true
+		case "thinking", "redacted_thinking", "server_tool_use", "web_search_tool_result",
+			"mcp_tool_use", "mcp_tool_result", "web_fetch_tool_result", "code_execution_tool_result",
+			"container_upload", "tool_reference":
+			// FORK-ANCHOR: legacy-messages-anthropic-block-fallback（二开：assistant 的 thinking /
+			// redacted_thinking / 服务端工具块交给 ChatCompletionsToResponses 的 parseAssistantContent
+			// 映射为 reasoning / web_search_call 或降级文本）
+			if isAssistant {
+				// assistant 的这些块交给 ChatCompletionsToResponses 的
+				// parseAssistantContent 映射为 reasoning / web_search_call 或降级文本。
+				remaining = append(remaining, rawBlock)
+				continue
+			}
+			// FORK-ANCHOR: legacy-messages-anthropic-block-fallback（二开：非 assistant 消息里的
+			// Anthropic 专有块在 Chat 分片里无法表达，降级为可读文本而不是整块丢失）
+			remaining = append(remaining, legacyResponsesAnthropicBlockFallbackPart(block))
+			changed = true
 		default:
-			remaining = append(remaining, rawBlock)
+			// FORK-ANCHOR: legacy-messages-anthropic-block-fallback（二开：default 改为白名单，
+			// 只放行 ChatContentPart 支持、下游能保留的分片；其余未列出的 Anthropic 块一律
+			// 降级为可读文本并置 changed，避免 Chat 转换阶段按未知类型静默丢弃）
+			if isLegacyChatContentPartType(blockType) {
+				remaining = append(remaining, rawBlock)
+				continue
+			}
+			remaining = append(remaining, legacyResponsesAnthropicBlockFallbackPart(block))
+			changed = true
 		}
 	}
 	if !changed {
@@ -163,6 +187,20 @@ func rewriteLegacyResponsesMessage(message map[string]any) ([]any, bool) {
 		})
 	}
 	return result, true
+}
+
+// FORK-ANCHOR: legacy-messages-anthropic-block-fallback（二开：判断内容块是否为 ChatContentPart
+// 支持的形态，只有 text/image_url/file/input_audio 能安全透传给 Chat 转换）
+// isLegacyChatContentPartType 判断内容块类型是否属于 Chat 能表达、下游能保留的分片。
+// input_image / input_file 不在其中：ChatContentPart 不识别它们，透传会在 Chat 转换阶段
+// 再次被静默丢弃，因此这类块要走 fallback 降级。
+func isLegacyChatContentPartType(blockType string) bool {
+	switch strings.TrimSpace(blockType) {
+	case "text", "image_url", "file", "input_audio":
+		return true
+	default:
+		return false
+	}
 }
 
 // legacyResponsesAnthropicToolCall 把 Anthropic tool_use 块转成 Chat 的
@@ -220,6 +258,11 @@ func legacyResponsesAnthropicToolResultContent(raw any, isError bool) any {
 		for _, rawBlock := range value {
 			block, ok := rawBlock.(map[string]any)
 			if !ok {
+				// FORK-ANCHOR: legacy-messages-tool-result-non-map（二开：tool_result content 数组里的
+				// 非对象元素转成文本分片，不再静默跳过）
+				if part, ok := legacyResponsesToolResultScalarPart(rawBlock); ok {
+					parts = append(parts, part)
+				}
 				continue
 			}
 			switch blockType, _ := block["type"].(string); blockType {
@@ -235,6 +278,16 @@ func legacyResponsesAnthropicToolResultContent(raw any, isError bool) any {
 				if part, ok := legacyResponsesAnthropicSearchResultPart(block); ok {
 					parts = append(parts, part)
 				}
+			case "tool_reference":
+				// FORK-ANCHOR: legacy-messages-tool-result-tool-reference（二开：tool_result 里的
+				// Anthropic tool_reference 块降级为可读文本标记，不再被静默跳过）
+				if part, ok := legacyResponsesAnthropicToolReferencePart(block); ok {
+					parts = append(parts, part)
+				}
+			default:
+				// FORK-ANCHOR: legacy-messages-anthropic-block-fallback（二开：tool_result 里其它
+				// 无法映射的 Anthropic 内容块降级为可读文本，不再被静默跳过）
+				parts = append(parts, legacyResponsesAnthropicBlockFallbackPart(block))
 			}
 		}
 		if isError {
@@ -288,10 +341,12 @@ func markLegacyResponsesToolResultErrorParts(parts []any) []any {
 	return append([]any{map[string]any{"type": "text", "text": "Error: (empty)"}}, parts...)
 }
 
+// FORK-ANCHOR: legacy-messages-media-file-id（二开：image/document 的 file source
+// 以 file_id 保留，下游还原为 source.type=file）
 // legacyResponsesAnthropicImagePart 把 Anthropic image 块转成 Chat 的 image_url
 // 分片；image_url 之后会被映射为 Responses 的 input_image。source 为 file 时写
-// file_id 字段（Responses input_image 支持 file_id 引用）。source 不可用或
-// base64 无效时返回文本占位，避免图片块被静默丢弃。
+// file_id 字段（Responses input_image 支持 file_id 引用，下游转 Anthropic 时
+// 还原为 source.type=file）。source 不可用或 base64 无效时返回文本占位，避免图片块被静默丢弃。
 func legacyResponsesAnthropicImagePart(block map[string]any) map[string]any {
 	source, ok := block["source"].(map[string]any)
 	if !ok || source == nil {
@@ -391,6 +446,177 @@ func legacyResponsesAnthropicDocumentPart(block map[string]any) map[string]any {
 	return legacyResponsesTextPart(legacyResponsesDocumentUnsupportedPlaceholder)
 }
 
+// FORK-ANCHOR: legacy-messages-anthropic-block-fallback（二开：非 assistant 消息的未知
+// Anthropic 内容块降级为可读文本分片，避免 Chat 转换阶段整块丢失）
+func legacyResponsesAnthropicBlockFallbackPart(block map[string]any) map[string]any {
+	blockType, _ := block["type"].(string)
+	blockType = strings.TrimSpace(blockType)
+	switch blockType {
+	case "mcp_tool_use", "server_tool_use":
+		name, _ := block["name"].(string)
+		name = strings.TrimSpace(name)
+		if name == "" {
+			name = "unknown"
+		}
+		args := "{}"
+		if input := block["input"]; input != nil {
+			if raw, err := marshalOpenAIUpstreamJSON(input); err == nil && len(bytes.TrimSpace(raw)) > 0 && string(bytes.TrimSpace(raw)) != "null" {
+				args = string(bytes.TrimSpace(raw))
+			}
+		}
+		return legacyResponsesTextPart("[" + blockType + ": " + name + " " + args + "]")
+	case "mcp_tool_result", "web_fetch_tool_result", "code_execution_tool_result":
+		if content, ok := block["content"]; ok && content != nil {
+			if raw, err := marshalOpenAIUpstreamJSON(legacyResponsesSanitizeAnthropicMediaValue(content)); err == nil && len(bytes.TrimSpace(raw)) > 0 && string(bytes.TrimSpace(raw)) != "null" {
+				return legacyResponsesTextPart("[" + blockType + ": " + string(bytes.TrimSpace(raw)) + "]")
+			}
+		}
+	case "bash_code_execution_tool_result", "text_editor_code_execution_tool_result", "tool_search_tool_result":
+		// FORK-ANCHOR: legacy-messages-anthropic-block-fallback（二开：代码执行 / 工具搜索类结果块
+		// 输出含 stdout / content / tool_references 的可读文本，不再整块丢失）
+		value := legacyResponsesToolResultReadableText(block["content"])
+		if value == "" {
+			return legacyResponsesTextPart("[" + blockType + "]")
+		}
+		return legacyResponsesTextPart("[" + blockType + ": " + value + "]")
+	case "container_upload":
+		if fileID, _ := block["file_id"].(string); strings.TrimSpace(fileID) != "" {
+			return legacyResponsesTextPart("[container_upload: " + strings.TrimSpace(fileID) + "]")
+		}
+	case "tool_reference":
+		if part, ok := legacyResponsesAnthropicToolReferencePart(block); ok {
+			return part
+		}
+	case "redacted_thinking", "thinking":
+		if text, _ := block["thinking"].(string); strings.TrimSpace(text) != "" {
+			return legacyResponsesTextPart("[thinking: " + strings.TrimSpace(text) + "]")
+		}
+		if data, _ := block["data"].(string); strings.TrimSpace(data) != "" {
+			return legacyResponsesTextPart("[redacted_thinking: " + strings.TrimSpace(data) + "]")
+		}
+	case "web_search_tool_result":
+		if raw, err := marshalOpenAIUpstreamJSON(legacyResponsesSanitizeAnthropicMediaValue(block["content"])); err == nil && len(bytes.TrimSpace(raw)) > 0 && string(bytes.TrimSpace(raw)) != "null" {
+			return legacyResponsesTextPart("[web_search_tool_result: " + string(bytes.TrimSpace(raw)) + "]")
+		}
+	case "image", "image_url", "input_image":
+		// FORK-ANCHOR: legacy-messages-media-block-placeholder（二开：媒体分片降级为占位文本，
+		// 不把 data URI / base64 载荷倒进正文；image_url/input_image 与 image 统一占位）
+		return legacyResponsesTextPart("[image block]")
+	case "document":
+		// FORK-ANCHOR: legacy-messages-media-block-placeholder（二开：文档块占位，不倾倒载荷）
+		return legacyResponsesTextPart("[document block]")
+	case "file", "input_file":
+		// FORK-ANCHOR: legacy-messages-media-block-placeholder（二开：文件块保留文件名占位，不倾倒载荷）
+		return legacyResponsesTextPart(legacyResponsesFileBlockPlaceholder(block))
+	case "input_audio":
+		// FORK-ANCHOR: legacy-messages-media-block-placeholder（二开：音频块占位，不倾倒 base64）
+		return legacyResponsesTextPart("[input_audio block]")
+	}
+	if blockType == "" {
+		blockType = "unknown"
+	}
+	if raw, err := marshalOpenAIUpstreamJSON(legacyResponsesSanitizeAnthropicMediaValue(block)); err == nil && len(bytes.TrimSpace(raw)) > 0 &&
+		string(bytes.TrimSpace(raw)) != "null" && string(bytes.TrimSpace(raw)) != "{}" {
+		return legacyResponsesTextPart("[" + blockType + ": " + string(bytes.TrimSpace(raw)) + "]")
+	}
+	return legacyResponsesTextPart("[" + blockType + "]")
+}
+
+// FORK-ANCHOR: legacy-messages-anthropic-block-fallback（二开：从代码执行 / 工具搜索结果 content
+// 提取 stdout、stderr、content 与 tool_references 的可读文本，嵌套媒体已换成占位）
+func legacyResponsesToolResultReadableText(content any) string {
+	if text, ok := content.(string); ok {
+		return strings.TrimSpace(text)
+	}
+	if object, ok := content.(map[string]any); ok {
+		var parts []string
+		for _, key := range []string{"stdout", "stderr", "content"} {
+			if value, _ := object[key].(string); strings.TrimSpace(value) != "" {
+				parts = append(parts, strings.TrimSpace(value))
+			}
+		}
+		if refs, ok := object["tool_references"].([]any); ok {
+			for _, raw := range refs {
+				ref, _ := raw.(map[string]any)
+				if name, _ := ref["tool_name"].(string); strings.TrimSpace(name) != "" {
+					parts = append(parts, "tool_reference: "+strings.TrimSpace(name))
+				}
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "; ")
+		}
+	}
+	if raw, err := marshalOpenAIUpstreamJSON(legacyResponsesSanitizeAnthropicMediaValue(content)); err == nil {
+		text := string(bytes.TrimSpace(raw))
+		if text != "" && text != "null" && text != "{}" {
+			return text
+		}
+	}
+	return ""
+}
+
+// FORK-ANCHOR: legacy-messages-media-block-placeholder（二开：文件块从 Chat file.filename
+// 或 Responses filename 读取文件名，输出 "[file block: <name>]" 占位）
+func legacyResponsesFileBlockPlaceholder(block map[string]any) string {
+	name := ""
+	if file, ok := block["file"].(map[string]any); ok {
+		name, _ = file["filename"].(string)
+	}
+	if strings.TrimSpace(name) == "" {
+		name, _ = block["filename"].(string)
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "[file block]"
+	}
+	return "[file block: " + name + "]"
+}
+
+// FORK-ANCHOR: legacy-messages-media-block-placeholder（二开：递归把嵌套媒体块换成占位文本，
+// 避免 mcp_tool_result / web_fetch_tool_result 等的 content 把 data URI / base64 倒进正文）
+func legacyResponsesSanitizeAnthropicMediaValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		if typ, _ := v["type"].(string); strings.TrimSpace(typ) != "" {
+			switch strings.TrimSpace(typ) {
+			case "image", "image_url", "input_image":
+				return "[image block]"
+			case "document":
+				return "[document block]"
+			case "file", "input_file":
+				return legacyResponsesFileBlockPlaceholder(v)
+			case "input_audio":
+				return "[input_audio block]"
+			}
+		}
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			out[key] = legacyResponsesSanitizeAnthropicMediaValue(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = legacyResponsesSanitizeAnthropicMediaValue(item)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+// FORK-ANCHOR: legacy-messages-tool-result-tool-reference（二开：tool_reference 降级为
+// "[tool_reference: <tool_name>]" 文本，保留 ToolSearch 揭示的工具名）
+func legacyResponsesAnthropicToolReferencePart(block map[string]any) (map[string]any, bool) {
+	name, _ := block["tool_name"].(string)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return legacyResponsesTextPart("[tool_reference]"), true
+	}
+	return legacyResponsesTextPart("[tool_reference: " + name + "]"), true
+}
+
 // legacyResponsesAnthropicSearchResultPart 把 Anthropic search_result 块压平成一条
 // 文本分片：标题、来源链接与内容文本逐行拼接。
 func legacyResponsesAnthropicSearchResultPart(block map[string]any) (map[string]any, bool) {
@@ -450,4 +676,25 @@ func legacyResponsesImageURLPart(url string) map[string]any {
 
 func legacyResponsesTextPart(text string) map[string]any {
 	return map[string]any{"type": "text", "text": text}
+}
+
+// FORK-ANCHOR: legacy-messages-tool-result-non-map（二开：tool_result content 数组里的
+// 字符串/数字等非对象元素转成 text 分片，保留原顺序；nil 跳过避免噪声）
+func legacyResponsesToolResultScalarPart(value any) (map[string]any, bool) {
+	switch v := value.(type) {
+	case nil:
+		return nil, false
+	case string:
+		return legacyResponsesTextPart(v), true
+	default:
+		raw, err := marshalOpenAIUpstreamJSON(v)
+		if err != nil {
+			return nil, false
+		}
+		text := string(bytes.TrimSpace(raw))
+		if text == "" || text == "null" {
+			return nil, false
+		}
+		return legacyResponsesTextPart(text), true
+	}
 }

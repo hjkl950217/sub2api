@@ -125,10 +125,26 @@ func TestResponsesToAnthropic_InputFileDataURIBecomesDocument(t *testing.T) {
 	require.Contains(t, string(messages[0].Content), `"data":"JVBERi0="`)
 }
 
-// 只有 file_id、没有 data URI 的 input_file 仍然无法转换，整条消息丢掉。
-func TestResponsesToAnthropic_UserMessageWithOnlyUnknownPartsIsDropped(t *testing.T) {
+// FORK-ANCHOR: responses-to-anthropic-file-id-source（二开：只带 file_id 的 input_file
+// 还原为 Anthropic document 的 source.type=file 引用，不再整条消息丢弃）
+// 只有 file_id、没有 data URI 的 input_file 还原为 Anthropic document 的
+// source.type=file 引用，不再整条消息丢弃。
+// FORK: 原断言（整条消息丢弃）锁定的正是 file_id 引用被静默丢弃的行为，按保留引用改写。
+func TestResponsesToAnthropic_UserMessageWithOnlyFileIDIsKeptAsFileSource(t *testing.T) {
 	messages := responsesToAnthropicMessages(t, `[
 		{"type":"message","role":"user","content":[{"type":"input_file","file_id":"file_1"}]}
+	]`)
+
+	requireAnthropicMessagesAreSendable(t, messages)
+	require.Len(t, messages, 1)
+	require.Contains(t, string(messages[0].Content), `"type":"document"`)
+	require.Contains(t, string(messages[0].Content), `"type":"file","file_id":"file_1"`)
+}
+
+// 未知分片（非 file_id 引用）仍然无法转换，整条消息丢掉。
+func TestResponsesToAnthropic_UserMessageWithOnlyUnknownPartsIsDropped(t *testing.T) {
+	messages := responsesToAnthropicMessages(t, `[
+		{"type":"message","role":"user","content":[{"type":"future_unknown_part","payload":"x"}]}
 	]`)
 
 	requireAnthropicMessagesAreSendable(t, messages)

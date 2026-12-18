@@ -290,7 +290,8 @@ func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw js
 
 	var messages []AnthropicMessage
 
-	for _, item := range items {
+	// FORK-ANCHOR: web-search-call-legacy-id-convention（二开：保留输入项下标，用于空 ID 的确定性回退）
+	for itemIndex, item := range items {
 		switch {
 		case item.Role == "system" || item.Role == "developer":
 			text := extractTextFromContent(item.Content)
@@ -352,6 +353,30 @@ func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw js
 				}
 				messages = append(messages, AnthropicMessage{Role: "assistant", Content: content})
 			}
+
+		// FORK-ANCHOR: responses-to-anthropic-web-search-call-input（二开：Responses 历史里的
+		// web_search_call 输入项还原成 Anthropic server_tool_use + web_search_tool_result 块）
+		case item.Type == "web_search_call":
+			if item.Status != "completed" {
+				continue
+			}
+			// FORK-ANCHOR: web-search-call-legacy-id-convention（二开：legacy ws_legacy_ 前缀还原
+			// 原始 srvtoolu_ ID；native 沿用 srvtoolu_+item.ID 约定，空 ID 用确定性非空回退）
+			toolUseID := restoreWebSearchCallToolUseID(item.ID, itemIndex)
+			query := ""
+			if item.Action != nil {
+				query = item.Action.Query
+			}
+			inputJSON, _ := json.Marshal(map[string]string{"query": query})
+			blocks := []AnthropicContentBlock{
+				{Type: "server_tool_use", ID: toolUseID, Name: "web_search", Input: inputJSON},
+				{Type: "web_search_tool_result", ToolUseID: toolUseID, Content: webSearchCallResults(&ResponsesOutput{Action: item.Action})},
+			}
+			content, err := json.Marshal(blocks)
+			if err != nil {
+				return nil, nil, err
+			}
+			messages = append(messages, AnthropicMessage{Role: "assistant", Content: content})
 
 		case item.Role == "user":
 			content, err := convertResponsesUserToAnthropicContent(item.Content)
@@ -430,6 +455,27 @@ func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw js
 	return system, messages, nil
 }
 
+// FORK-ANCHOR: web-search-call-legacy-id-convention（二开：web_search_call.id 还原为
+// Anthropic server_tool_use.id；legacy ws_legacy_ 前缀取回原始 ID，native 沿用
+// srvtoolu_+item.ID 约定，空 ID 用确定性非空回退，绝不输出裸 srvtoolu_）
+func restoreWebSearchCallToolUseID(id string, index int) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Sprintf("srvtoolu_ws_index_%d", index)
+	}
+	if legacyID, ok := strings.CutPrefix(id, "ws_legacy_"); ok {
+		legacyID = strings.TrimSpace(legacyID)
+		if legacyID == "" {
+			return fmt.Sprintf("srvtoolu_legacy_index_%d", index)
+		}
+		if strings.HasPrefix(legacyID, "srvtoolu_") {
+			return legacyID
+		}
+		return "srvtoolu_" + legacyID
+	}
+	return "srvtoolu_" + id
+}
+
 // responsesFunctionArgumentsToAnthropicInput 把 Responses 历史里的
 // function_call arguments 转成 Anthropic tool_use.input。
 //
@@ -473,8 +519,18 @@ func responsesFunctionOutputToAnthropicContent(item ResponsesInputItem) json.Raw
 					blocks = append(blocks, AnthropicContentBlock{Type: "text", Text: part.Text})
 				}
 			case "input_image":
+				// FORK-ANCHOR: responses-to-anthropic-file-id-source（二开：工具结果里的 input_image 同样保留 file_id 引用）
 				if source := dataURIToAnthropicImageSource(part.ImageURL); source != nil {
 					blocks = append(blocks, AnthropicContentBlock{Type: "image", Source: source})
+				} else if source := fileIDAnthropicSource(part.FileID); source != nil {
+					blocks = append(blocks, AnthropicContentBlock{Type: "image", Source: source})
+				}
+			case "input_file":
+				// FORK-ANCHOR: responses-to-anthropic-file-id-source（二开：工具结果里的 input_file 保留 data URI 或 file_id 引用，不再静默丢弃）
+				if source := dataURIToAnthropicFileSource(part.FileData); source != nil {
+					blocks = append(blocks, AnthropicContentBlock{Type: "document", Source: source})
+				} else if source := fileIDAnthropicSource(part.FileID); source != nil {
+					blocks = append(blocks, AnthropicContentBlock{Type: "document", Title: strings.TrimSpace(part.Filename), Source: source})
 				}
 			}
 		}
@@ -690,18 +746,29 @@ func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessag
 				})
 			}
 		case "input_image":
-			src := dataURIToAnthropicImageSource(p.ImageURL)
-			if src != nil {
+			// FORK-ANCHOR: responses-to-anthropic-file-id-source（二开：只带 file_id 的 input_image 还原为 Anthropic file source，不再整块丢弃）
+			if src := dataURIToAnthropicImageSource(p.ImageURL); src != nil {
+				blocks = append(blocks, AnthropicContentBlock{
+					Type:   "image",
+					Source: src,
+				})
+			} else if src := fileIDAnthropicSource(p.FileID); src != nil {
 				blocks = append(blocks, AnthropicContentBlock{
 					Type:   "image",
 					Source: src,
 				})
 			}
 		case "input_file":
-			src := dataURIToAnthropicFileSource(p.FileData)
-			if src != nil {
+			// FORK-ANCHOR: responses-to-anthropic-file-id-source（二开：只带 file_id 的 input_file 还原为 Anthropic document file source，filename 保留为 title）
+			if src := dataURIToAnthropicFileSource(p.FileData); src != nil {
 				blocks = append(blocks, AnthropicContentBlock{
 					Type:   "document",
+					Source: src,
+				})
+			} else if src := fileIDAnthropicSource(p.FileID); src != nil {
+				blocks = append(blocks, AnthropicContentBlock{
+					Type:   "document",
+					Title:  strings.TrimSpace(p.Filename),
 					Source: src,
 				})
 			}
@@ -800,13 +867,24 @@ func dataURIToAnthropicImageSource(dataURI string) *AnthropicImageSource {
 	}
 }
 
+// FORK-ANCHOR: responses-to-anthropic-file-id-source（二开：file_id 形态由 fileIDAnthropicSource 单独处理）
 // dataURIToAnthropicFileSource parses a data URI into a document source.
-// file_id-only parts are not convertible here and stay dropped.
+// file_id-only parts are handled separately by fileIDAnthropicSource.
 func dataURIToAnthropicFileSource(fileData string) *AnthropicImageSource {
 	if !strings.HasPrefix(fileData, "data:") {
 		return nil
 	}
 	return dataURIToAnthropicImageSource(fileData)
+}
+
+// FORK-ANCHOR: responses-to-anthropic-file-id-source（二开：file_id 形态还原为
+// Anthropic source.type=file，保留已上传文件的引用）
+func fileIDAnthropicSource(fileID string) *AnthropicImageSource {
+	fileID = strings.TrimSpace(fileID)
+	if fileID == "" {
+		return nil
+	}
+	return &AnthropicImageSource{Type: "file", FileID: fileID}
 }
 
 // mergeConsecutiveMessages merges consecutive messages with the same role

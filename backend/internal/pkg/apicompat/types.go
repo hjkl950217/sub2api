@@ -72,6 +72,10 @@ type AnthropicContentBlock struct {
 	// type=image
 	Source *AnthropicImageSource `json:"source,omitempty"`
 
+	// FORK-ANCHOR: anthropic-content-block-document-title（二开：保留 document 块标题，file_id 回放时随 document 块还原）
+	// type=document
+	Title string `json:"title,omitempty"`
+
 	// type=tool_use
 	ID    string          `json:"id,omitempty"`
 	Name  string          `json:"name,omitempty"`
@@ -113,11 +117,14 @@ func (b AnthropicContentBlock) MarshalJSON() ([]byte, error) {
 }
 
 // AnthropicImageSource describes the source data for an image content block.
+// FORK-ANCHOR: anthropic-image-source-file-id（二开：支持 source.type=file 承载 file_id；
+// 空 media_type/data 不再序列化，file/url source 的线格式保持干净）
 type AnthropicImageSource struct {
-	Type      string `json:"type"` // "base64" or "url"
-	MediaType string `json:"media_type"`
-	Data      string `json:"data"`
+	Type      string `json:"type"` // "base64" or "url" or "file"
+	MediaType string `json:"media_type,omitempty"`
+	Data      string `json:"data,omitempty"`
 	URL       string `json:"url,omitempty"`
+	FileID    string `json:"file_id,omitempty"`
 }
 
 // AnthropicTool describes a tool available to the model.
@@ -400,6 +407,12 @@ type ResponsesInputItem struct {
 	Name      string `json:"name,omitempty"`
 	Arguments string `json:"arguments,omitempty"`
 	ID        string `json:"id,omitempty"`
+
+	// FORK-ANCHOR: responses-input-web-search-call-fields（二开：input 数组可承载 web_search_call 项，
+	// 保留 legacy Anthropic server_tool_use / web_search_tool_result 历史并支持回传 Anthropic）
+	// type=web_search_call
+	Status string           `json:"status,omitempty"`
+	Action *WebSearchAction `json:"action,omitempty"`
 
 	// type=function_call_output
 	Output    string `json:"output,omitempty"`

@@ -22,13 +22,23 @@ func ChatCompletionsToResponses(req *ChatCompletionsRequest) (*ResponsesRequest,
 	return ChatCompletionsToResponsesWithMinOutputTokens(req, DefaultMinMaxOutputTokens)
 }
 
+// FORK-ANCHOR: chat-sampling-reasoning-gate（二开：导出推理模型是否接受 temperature/top_p 的判定，
+// 供 legacy messages 入口复用；沿用 isGPTReasoningResponsesTarget 的供应商前缀剥离规则，避免
+// openai/gpt-5.4、openai/gpt-6-astra 等前缀形态绕过推理模型门控）
+// ChatSamplingParamsAllowed reports whether model accepts sampling parameters.
+func ChatSamplingParamsAllowed(model, reasoningEffort string) bool {
+	return !isGPTReasoningResponsesTarget(model) || (openai.IsGPT6SolOrLunaModelSpelling(model) && reasoningEffort == "none")
+}
+
 // ChatCompletionsToResponsesWithMinOutputTokens converts a Chat Completions
 // request using the supplied max_output_tokens floor.
 func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, minOutputTokens int) (*ResponsesRequest, error) {
 	if err := openai.ValidateGPT61ReasoningEffort(req.Model, req.ReasoningEffort); err != nil {
 		return nil, err
 	}
-	input, err := convertChatMessagesToResponsesInput(req.Messages)
+	// FORK-ANCHOR: assistant-anthropic-blocks-input-items（二开：把目标模型透传到 assistant 内容解析，
+	// 供 gAAAA 密文按目标模型分流）
+	input, err := convertChatMessagesToResponsesInput(req.Model, req.Messages)
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +68,8 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 
 	// Reasoning models (gpt-5.x) do not accept sampling parameters.
 	// See isReasoningModel in anthropic_to_responses.go.
-	if !isReasoningModel(req.Model) || (openai.IsGPT6SolOrLunaModelSpelling(req.Model) && req.ReasoningEffort == "none") {
+	// FORK-ANCHOR: chat-sampling-reasoning-gate（二开：改用共享判定，供 legacy messages 入口复用）
+	if ChatSamplingParamsAllowed(req.Model, req.ReasoningEffort) {
 		out.Temperature = req.Temperature
 		out.TopP = req.TopP
 	}
@@ -123,7 +134,8 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 
 // convertChatMessagesToResponsesInput converts the Chat Completions messages
 // array into a Responses API input items array.
-func convertChatMessagesToResponsesInput(msgs []ChatMessage) ([]ResponsesInputItem, error) {
+// FORK-ANCHOR: legacy-thinking-gpt-ciphertext-split（二开：传入目标模型，供 assistant thinking 密文按目标分流）
+func convertChatMessagesToResponsesInput(model string, msgs []ChatMessage) ([]ResponsesInputItem, error) {
 	var out []ResponsesInputItem
 	callIDs := legacyFunctionCallIDs{msgs: msgs}
 	for _, m := range msgs {
@@ -165,7 +177,8 @@ func convertChatMessagesToResponsesInput(msgs []ChatMessage) ([]ResponsesInputIt
 				callIDs.markClaimed(m.ToolCallID)
 			}
 		}
-		items, err := chatMessageToResponsesItems(m)
+		// FORK-ANCHOR: legacy-thinking-gpt-ciphertext-split（二开：向单条消息转换透传目标模型）
+		items, err := chatMessageToResponsesItems(model, m)
 		if err != nil {
 			return nil, err
 		}
@@ -285,14 +298,16 @@ func (ids *legacyFunctionCallIDs) claimTool(name string) string {
 
 // chatMessageToResponsesItems converts a single ChatMessage into one or more
 // ResponsesInputItem values.
-func chatMessageToResponsesItems(m ChatMessage) ([]ResponsesInputItem, error) {
+// FORK-ANCHOR: legacy-thinking-gpt-ciphertext-split（二开：透传目标模型到 assistant 分支）
+func chatMessageToResponsesItems(model string, m ChatMessage) ([]ResponsesInputItem, error) {
 	switch m.Role {
 	case "system", "developer":
 		return chatSystemToResponses(m)
 	case "user":
 		return chatUserToResponses(m)
 	case "assistant":
-		return chatAssistantToResponses(m)
+		// FORK-ANCHOR: legacy-thinking-gpt-ciphertext-split（二开：透传目标模型到 assistant 内容解析）
+		return chatAssistantToResponses(model, m)
 	case "tool":
 		return chatToolToResponses(m)
 	case "function":
@@ -335,17 +350,20 @@ func chatUserToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
 // text content and tool_calls, the text is emitted as an assistant message
 // first, then each tool_call becomes a function_call item. If the content is
 // empty/nil and there are tool_calls, only function_call items are emitted.
-func chatAssistantToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
+// FORK-ANCHOR: legacy-thinking-gpt-ciphertext-split（二开：assistant 内容解析接收目标模型）
+func chatAssistantToResponses(model string, m ChatMessage) ([]ResponsesInputItem, error) {
 	var items []ResponsesInputItem
 
-	var text, reasoning string
+	// FORK-ANCHOR: assistant-anthropic-blocks-input-items（二开：parseAssistantContent 返回文本、推理与结构化输入项）
+	var parsed parsedAssistantContent
 	if len(m.Content) > 0 {
 		var err error
-		text, reasoning, err = parseAssistantContent(m.Content)
+		parsed, err = parseAssistantContent(model, m.Content)
 		if err != nil {
 			return nil, err
 		}
 	}
+	text, reasoning := parsed.text, parsed.reasoning
 	// FORK-ANCHOR: cc-reasoning-alias-request-read (二开：请求方向 assistant 推理统一走 reasoningText()，兼容 reasoning 别名回传)
 	if msgReasoning := m.reasoningText(); msgReasoning != "" {
 		if reasoning != "" {
@@ -365,6 +383,9 @@ func chatAssistantToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
 			Summary: &[]ResponsesSummary{{Type: "summary_text", Text: reasoning}},
 		})
 	}
+	// FORK-ANCHOR: assistant-anthropic-blocks-input-items（二开：assistant 内容里的签名 thinking /
+	// redacted_thinking / Anthropic 服务端工具块转为 reasoning 与 web_search_call 输入项，避免整块丢失）
+	items = append(items, parsed.items...)
 
 	// Emit assistant message with output_text if content is non-empty.
 	if text != "" {
@@ -514,28 +535,48 @@ func trimToolArgumentsTail(candidate string) (string, bool) {
 	return candidate, true
 }
 
-// parseAssistantContent splits assistant content into visible text and reasoning.
+// parsedAssistantContent holds the Responses input items derivable from an
+// assistant content array.
+// FORK-ANCHOR: assistant-anthropic-blocks-input-items（二开：assistant 内容解析同时产出
+// 签名 thinking 的 reasoning 项、redacted_thinking 信封与 web_search_call 项）
+type parsedAssistantContent struct {
+	text      string
+	reasoning string
+	items     []ResponsesInputItem
+}
+
+// parseAssistantContent splits assistant content into visible text, plain
+// reasoning text, and structured Responses input items.
 //
 // Supported formats:
 //   - JSON string → text
 //   - JSON array of typed parts → "text" parts become text; "thinking"/"reasoning"
 //     parts become reasoning, which the caller replays as a standard reasoning item.
-func parseAssistantContent(raw json.RawMessage) (string, string, error) {
+//   - Signed Anthropic thinking / redacted_thinking blocks become reasoning items
+//     carrying the anthropic-thinking-v1 envelope so the signature survives.
+//   - Anthropic server_tool_use (web_search) / web_search_tool_result pairs become
+//     web_search_call items; unmappable blocks degrade to readable text.
+//
+// FORK-ANCHOR: assistant-anthropic-blocks-input-items（二开：解析 Anthropic thinking /
+// redacted_thinking / server_tool_use / web_search_tool_result，不再整块丢弃）
+func parseAssistantContent(model string, raw json.RawMessage) (parsedAssistantContent, error) {
 	// FORK-ANCHOR: assistant-content-split (二开：assistant 内容拆成正文与推理两路)
+	var out parsedAssistantContent
 	if len(raw) == 0 {
-		return "", "", nil
+		return out, nil
 	}
 
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
-		return s, "", nil
+		out.text = s
+		return out, nil
 	}
 
 	var parts []map[string]any
 	if err := json.Unmarshal(raw, &parts); err != nil {
 		// Keep compatibility with prior behavior: unsupported assistant content
 		// formats are ignored instead of failing the whole request conversion.
-		return "", "", nil
+		return out, nil
 	}
 
 	var textBuilder, reasoningBuilder strings.Builder
@@ -551,7 +592,29 @@ func parseAssistantContent(raw json.RawMessage) (string, string, error) {
 		_, err := b.WriteString(v)
 		return err
 	}
-	for _, p := range parts {
+	// FORK-ANCHOR: assistant-anthropic-blocks-input-items（二开：降级文本拼接闭包，未知 Anthropic 内容块降级为可读文本而不静默消失）
+	// degradeText 把无法映射成结构化项的内容写成可读文本，避免整块静默消失。
+	trailingDegraded := false
+	writeDegraded := func(v string) error {
+		if v == "" {
+			return nil
+		}
+		if textBuilder.Len() > 0 && !strings.HasSuffix(textBuilder.String(), "\n") {
+			if _, err := textBuilder.WriteString("\n"); err != nil {
+				return err
+			}
+		}
+		if _, err := textBuilder.WriteString(v); err != nil {
+			return err
+		}
+		if _, err := textBuilder.WriteString("\n"); err != nil {
+			return err
+		}
+		trailingDegraded = true
+		return nil
+	}
+	pendingWebSearch := make(map[string]int)
+	for i, p := range parts {
 		typ, _ := p["type"].(string)
 		partText, _ := p["text"].(string)
 		thinking, _ := p["thinking"].(string)
@@ -562,17 +625,494 @@ func parseAssistantContent(raw json.RawMessage) (string, string, error) {
 			if v == "" {
 				v = partText
 			}
+			signature, _ := p["signature"].(string)
+			signature = strings.TrimSpace(signature)
+			// FORK-ANCHOR: assistant-anthropic-blocks-input-items（二开：合成 thinking 签名
+			// sub2api-native-thought-v1 与 ccswitch 信封不是可回放密文，不得封进 anthropic-thinking-v1 信封）
+			if signature != "" &&
+				signature != ccAnthropicBridgeSyntheticThinkingSignature &&
+				!strings.HasPrefix(signature, "ccswitch-openai-reasoning-v1:") {
+				// FORK-ANCHOR: legacy-thinking-gpt-ciphertext-split（二开：gAAAA 密文按目标模型分流，
+				// 只有 GPT 推理目标才原样回放，非 GPT 目标丢弃外来密文只保留 summary）
+				if strings.HasPrefix(signature, "gAAAA") {
+					summary := []ResponsesSummary{}
+					if v != "" {
+						summary = append(summary, ResponsesSummary{Type: "summary_text", Text: v})
+					}
+					item := ResponsesInputItem{Type: "reasoning", Summary: &summary}
+					if isGPTReasoningResponsesTarget(model) {
+						item.EncryptedContent = signature
+					}
+					out.items = append(out.items, item)
+					continue
+				}
+				summary := []ResponsesSummary{}
+				if v != "" {
+					summary = append(summary, ResponsesSummary{Type: "summary_text", Text: v})
+				}
+				out.items = append(out.items, ResponsesInputItem{
+					Type:             "reasoning",
+					EncryptedContent: encodeAnthropicThinking(AnthropicContentBlock{Type: "thinking", Thinking: v, Signature: signature}),
+					Summary:          &summary,
+				})
+				continue
+			}
 			if err := write(&reasoningBuilder, v, true); err != nil {
-				return "", "", err
+				return parsedAssistantContent{}, err
+			}
+		case "redacted_thinking":
+			data, _ := p["data"].(string)
+			if strings.TrimSpace(data) == "" {
+				// FORK-ANCHOR: assistant-anthropic-blocks-input-items（二开：空 data 的
+				// redacted_thinking 无可回放内容，降级为可读文本而不是静默丢弃）
+				if err := writeDegraded("[redacted_thinking]"); err != nil {
+					return parsedAssistantContent{}, err
+				}
+				continue
+			}
+			summary := []ResponsesSummary{}
+			out.items = append(out.items, ResponsesInputItem{
+				Type:             "reasoning",
+				EncryptedContent: encodeAnthropicThinking(AnthropicContentBlock{Type: "redacted_thinking", Data: data}),
+				Summary:          &summary,
+			})
+		case "server_tool_use":
+			id, _ := p["id"].(string)
+			name, _ := p["name"].(string)
+			if isLegacyWebSearchToolName(name) {
+				action := &WebSearchAction{
+					Type:  "search",
+					Query: legacyWebSearchQuery(p["input"]),
+				}
+				out.items = append(out.items, ResponsesInputItem{
+					Type:   "web_search_call",
+					ID:     legacyWebSearchCallID(id, i),
+					Status: "completed",
+					Action: action,
+				})
+				if strings.TrimSpace(id) != "" {
+					pendingWebSearch[id] = len(out.items) - 1
+				}
+				continue
+			}
+			if err := writeDegraded(legacyServerToolUseText(name, p["input"])); err != nil {
+				return parsedAssistantContent{}, err
+			}
+		case "web_search_tool_result":
+			toolUseID, _ := p["tool_use_id"].(string)
+			if idx, ok := pendingWebSearch[toolUseID]; ok {
+				if sources := legacyWebSearchSources(p["content"]); len(sources) > 0 {
+					out.items[idx].Action.Sources = sources
+				}
+				if errText := legacyWebSearchResultErrorText(p["content"]); errText != "" {
+					out.items[idx].Status = "failed"
+					if err := writeDegraded(errText); err != nil {
+						return parsedAssistantContent{}, err
+					}
+				} else if extra := legacyWebSearchUnrepresentedText(p["content"]); extra != "" {
+					// FORK-ANCHOR: assistant-anthropic-blocks-input-items（二开：已配对但无可用 url、
+					// 也非错误对象的搜索结果降级为可读文本，不再在配对分支静默丢弃）
+					if err := writeDegraded(extra); err != nil {
+						return parsedAssistantContent{}, err
+					}
+				}
+				continue
+			}
+			if err := writeDegraded(legacyWebSearchToolResultText(p["content"])); err != nil {
+				return parsedAssistantContent{}, err
 			}
 		default:
-			if err := write(&textBuilder, partText, false); err != nil {
-				return "", "", err
+			if partText != "" {
+				trailingDegraded = false
+				if err := write(&textBuilder, partText, false); err != nil {
+					return parsedAssistantContent{}, err
+				}
+				continue
+			}
+			if typ == "" || typ == "text" {
+				continue
+			}
+			// FORK-ANCHOR: assistant-anthropic-blocks-input-items（二开：未知 Anthropic 内容块
+			// 没有 text 字段时降级为可读文本，不再整块静默消失）
+			if err := writeDegraded(legacyAnthropicBlockFallbackText(p)); err != nil {
+				return parsedAssistantContent{}, err
 			}
 		}
 	}
 
-	return textBuilder.String(), reasoningBuilder.String(), nil
+	out.text = textBuilder.String()
+	if trailingDegraded {
+		out.text = strings.TrimSuffix(out.text, "\n")
+	}
+	out.reasoning = reasoningBuilder.String()
+	return out, nil
+}
+
+// FORK-ANCHOR: legacy-websearch-block-input-items（二开：Anthropic server_tool_use 的 name
+// 判定是否为 web_search 服务端工具）
+// isLegacyWebSearchToolName 判断 Anthropic server_tool_use 的 name 是否是 web_search 服务端工具。
+func isLegacyWebSearchToolName(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	return n == "web_search" || strings.HasPrefix(n, "web_search_")
+}
+
+// FORK-ANCHOR: web-search-call-legacy-id-convention（二开：legacy 生成的 web_search_call.id
+// 统一用 ws_legacy_ 前缀原样保留原始 tool_use_id，空 ID 用确定性非空回退）
+// legacyWebSearchCallID 把 Anthropic server_tool_use 的 id 转成 Responses
+// web_search_call.id；统一加 ws_legacy_ 前缀保留原始 ID，避免与 native
+// srvtoolu_ws_ 约定混淆。
+func legacyWebSearchCallID(toolUseID string, index int) string {
+	id := strings.TrimSpace(toolUseID)
+	if id == "" {
+		return fmt.Sprintf("ws_legacy_index_%d", index)
+	}
+	return "ws_legacy_" + id
+}
+
+// FORK-ANCHOR: legacy-websearch-block-input-items（二开：从 server_tool_use.input 读取搜索词）
+// legacyWebSearchQuery 从 server_tool_use.input 读取搜索词。
+func legacyWebSearchQuery(input any) string {
+	params, ok := input.(map[string]any)
+	if !ok {
+		return ""
+	}
+	if query, _ := params["query"].(string); strings.TrimSpace(query) != "" {
+		return strings.TrimSpace(query)
+	}
+	if queries, ok := params["queries"].([]any); ok {
+		for _, raw := range queries {
+			if query, _ := raw.(string); strings.TrimSpace(query) != "" {
+				return strings.TrimSpace(query)
+			}
+		}
+	}
+	return ""
+}
+
+// FORK-ANCHOR: legacy-websearch-block-input-items（二开：把 web_search_tool_result 结果列表
+// 压成 Responses web_search_call.action.sources 的 url 数组）
+// legacyWebSearchSources 把 web_search_tool_result 的结果列表压成 Responses
+// web_search_call.action.sources 的 url 数组。
+func legacyWebSearchSources(content any) json.RawMessage {
+	results, ok := content.([]any)
+	if !ok {
+		return nil
+	}
+	sources := make([]map[string]any, 0, len(results))
+	seen := make(map[string]bool, len(results))
+	for _, raw := range results {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		url, _ := item["url"].(string)
+		url = strings.TrimSpace(url)
+		if url == "" || seen[url] {
+			continue
+		}
+		seen[url] = true
+		sources = append(sources, map[string]any{"type": "url", "url": url})
+	}
+	if len(sources) == 0 {
+		return nil
+	}
+	encoded, err := json.Marshal(sources)
+	if err != nil {
+		return nil
+	}
+	return encoded
+}
+
+// FORK-ANCHOR: legacy-websearch-block-input-items（二开：识别 Anthropic web_search_tool_result 的错误对象）
+// legacyWebSearchResultErrorText 识别 Anthropic web_search_tool_result 的错误对象。
+func legacyWebSearchResultErrorText(content any) string {
+	errObj, ok := content.(map[string]any)
+	if !ok {
+		return ""
+	}
+	if code, _ := errObj["error_code"].(string); strings.TrimSpace(code) != "" {
+		return "[web_search_tool_result error: " + strings.TrimSpace(code) + "]"
+	}
+	if typ, _ := errObj["type"].(string); typ == "web_search_tool_result_error" {
+		return "[web_search_tool_result error]"
+	}
+	return ""
+}
+
+// FORK-ANCHOR: legacy-websearch-block-input-items（二开：未配对的 web_search_tool_result
+// 降级为可读文本）
+// legacyWebSearchToolResultText 把没有配对的 web_search_tool_result 降级成可读文本。
+func legacyWebSearchToolResultText(content any) string {
+	if text, ok := content.(string); ok {
+		if trimmed := strings.TrimSpace(text); trimmed != "" {
+			return "[web_search_tool_result: " + trimmed + "]"
+		}
+	}
+	if errText := legacyWebSearchResultErrorText(content); errText != "" {
+		return errText
+	}
+	if entries := legacyWebSearchResultEntries(content); len(entries) > 0 {
+		return "[web_search_tool_result: " + strings.Join(entries, "; ") + "]"
+	}
+	if content != nil {
+		if encoded, err := json.Marshal(legacySanitizeAnthropicMediaValue(content)); err == nil && len(encoded) > 0 &&
+			string(encoded) != "null" && string(encoded) != "[]" && string(encoded) != "{}" {
+			return "[web_search_tool_result: " + string(encoded) + "]"
+		}
+	}
+	return "[web_search_tool_result]"
+}
+
+// FORK-ANCHOR: legacy-websearch-block-input-items（二开：把单条搜索结果压成可读文本）
+// legacyWebSearchResultEntryText 把单条搜索结果压成可读文本。
+func legacyWebSearchResultEntryText(item map[string]any) string {
+	title, _ := item["title"].(string)
+	url, _ := item["url"].(string)
+	text, _ := item["text"].(string)
+	title, url, text = strings.TrimSpace(title), strings.TrimSpace(url), strings.TrimSpace(text)
+	switch {
+	case title != "" && url != "":
+		return title + " " + url
+	case url != "":
+		return url
+	case title != "" && text != "":
+		return title + " " + text
+	case title != "":
+		return title
+	case text != "":
+		return text
+	}
+	return ""
+}
+
+// FORK-ANCHOR: legacy-websearch-block-input-items（二开：汇总多条搜索结果的可读文本）
+func legacyWebSearchResultEntries(content any) []string {
+	results, ok := content.([]any)
+	if !ok {
+		return nil
+	}
+	entries := make([]string, 0, len(results))
+	for _, raw := range results {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if entry := legacyWebSearchResultEntryText(item); entry != "" {
+			entries = append(entries, entry)
+		}
+	}
+	return entries
+}
+
+// FORK-ANCHOR: assistant-anthropic-blocks-input-items（二开：已配对搜索结果的剩余可读内容降级文本）
+// legacyWebSearchUnrepresentedText 返回已配对 web_search_tool_result 中未被 url
+// sources 承载的可读内容（例如只有 title/text 的结果或非错误对象），用于降级，
+// 避免配对分支直接 continue 丢掉信息。
+func legacyWebSearchUnrepresentedText(content any) string {
+	switch value := content.(type) {
+	case string:
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return "[web_search_tool_result: " + trimmed + "]"
+		}
+	case []any:
+		var entries []string
+		for _, raw := range value {
+			item, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if url, _ := item["url"].(string); strings.TrimSpace(url) != "" {
+				continue
+			}
+			if entry := legacyWebSearchResultEntryText(item); entry != "" {
+				entries = append(entries, entry)
+			}
+		}
+		if len(entries) > 0 {
+			return "[web_search_tool_result: " + strings.Join(entries, "; ") + "]"
+		}
+	case map[string]any:
+		if errText := legacyWebSearchResultErrorText(value); errText != "" {
+			return errText
+		}
+		if encoded, err := json.Marshal(legacySanitizeAnthropicMediaValue(value)); err == nil && len(encoded) > 0 &&
+			string(encoded) != "null" && string(encoded) != "{}" {
+			return "[web_search_tool_result: " + string(encoded) + "]"
+		}
+	}
+	return ""
+}
+
+// FORK-ANCHOR: assistant-anthropic-blocks-input-items（二开：未知 Anthropic 内容块降级可读文本）
+// legacyAnthropicBlockFallbackText 把无法映射为 Responses 结构化输入项的 Anthropic
+// 内容块（mcp_tool_use / mcp_tool_result / web_fetch_tool_result /
+// code_execution_tool_result / container_upload 等）降级为可读文本。
+// FORK-ANCHOR: legacy-messages-media-block-placeholder（二开：媒体分片（image_url /
+// input_image / file / input_file / input_audio）降级为不含载荷的占位文本，避免把
+// data URI / base64 整段倒进正文）
+func legacyAnthropicBlockFallbackText(block map[string]any) string {
+	blockType, _ := block["type"].(string)
+	blockType = strings.TrimSpace(blockType)
+	switch blockType {
+	case "mcp_tool_use", "server_tool_use":
+		name, _ := block["name"].(string)
+		name = strings.TrimSpace(name)
+		if name == "" {
+			name = "unknown"
+		}
+		args := "{}"
+		if input := block["input"]; input != nil {
+			if encoded, err := json.Marshal(input); err == nil && len(encoded) > 0 && string(encoded) != "null" {
+				args = string(encoded)
+			}
+		}
+		return "[" + blockType + ": " + name + " " + args + "]"
+	case "mcp_tool_result", "web_fetch_tool_result", "code_execution_tool_result":
+		if content, ok := block["content"]; ok && content != nil {
+			if encoded, err := json.Marshal(legacySanitizeAnthropicMediaValue(content)); err == nil && len(encoded) > 0 && string(encoded) != "null" {
+				return "[" + blockType + ": " + string(encoded) + "]"
+			}
+		}
+	case "bash_code_execution_tool_result", "text_editor_code_execution_tool_result", "tool_search_tool_result":
+		// FORK-ANCHOR: legacy-messages-anthropic-block-fallback（二开：代码执行 / 工具搜索类结果块
+		// 输出含 stdout / content / tool_references 的可读文本，不再整块丢失）
+		if value := legacyToolResultReadableText(block["content"]); value != "" {
+			return "[" + blockType + ": " + value + "]"
+		}
+		return "[" + blockType + "]"
+	case "container_upload":
+		if fileID, _ := block["file_id"].(string); strings.TrimSpace(fileID) != "" {
+			return "[container_upload: " + strings.TrimSpace(fileID) + "]"
+		}
+	case "tool_reference":
+		if name, _ := block["tool_name"].(string); strings.TrimSpace(name) != "" {
+			return "[tool_reference: " + strings.TrimSpace(name) + "]"
+		}
+	case "image", "image_url", "input_image":
+		// FORK-ANCHOR: legacy-messages-media-block-placeholder（二开：图片块统一占位，不区分来源类型）
+		return "[image block]"
+	case "document":
+		// FORK-ANCHOR: legacy-messages-media-block-placeholder（二开：文档块占位，不倾倒载荷）
+		return "[document block]"
+	case "file", "input_file":
+		// FORK-ANCHOR: legacy-messages-media-block-placeholder（二开：文件块保留文件名占位，不倾倒载荷）
+		return legacyAnthropicFileBlockPlaceholder(block)
+	case "input_audio":
+		// FORK-ANCHOR: legacy-messages-media-block-placeholder（二开：音频块占位，不倾倒 base64）
+		return "[input_audio block]"
+	}
+	if blockType == "" {
+		blockType = "unknown"
+	}
+	if encoded, err := json.Marshal(legacySanitizeAnthropicMediaValue(block)); err == nil && len(encoded) > 0 &&
+		string(encoded) != "null" && string(encoded) != "{}" {
+		return "[" + blockType + ": " + string(encoded) + "]"
+	}
+	return "[" + blockType + "]"
+}
+
+// FORK-ANCHOR: legacy-messages-anthropic-block-fallback（二开：从代码执行 / 工具搜索结果 content
+// 提取 stdout、stderr、content 与 tool_references 的可读文本，嵌套媒体已换成占位）
+// legacyToolResultReadableText 提取工具结果块的可读文本。
+func legacyToolResultReadableText(content any) string {
+	if text, ok := content.(string); ok {
+		return strings.TrimSpace(text)
+	}
+	if object, ok := content.(map[string]any); ok {
+		var parts []string
+		for _, key := range []string{"stdout", "stderr", "content"} {
+			if value, _ := object[key].(string); strings.TrimSpace(value) != "" {
+				parts = append(parts, strings.TrimSpace(value))
+			}
+		}
+		if refs, ok := object["tool_references"].([]any); ok {
+			for _, raw := range refs {
+				ref, _ := raw.(map[string]any)
+				if name, _ := ref["tool_name"].(string); strings.TrimSpace(name) != "" {
+					parts = append(parts, "tool_reference: "+strings.TrimSpace(name))
+				}
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "; ")
+		}
+	}
+	if encoded, err := json.Marshal(legacySanitizeAnthropicMediaValue(content)); err == nil {
+		text := strings.TrimSpace(string(encoded))
+		if text != "" && text != "null" && text != "{}" {
+			return text
+		}
+	}
+	return ""
+}
+
+// FORK-ANCHOR: legacy-messages-media-block-placeholder（二开：文件块从 Chat file.filename
+// 或 Responses filename 读取文件名，输出 "[file block: <name>]" 占位）
+// legacyAnthropicFileBlockPlaceholder 输出文件块的占位文本，保留文件名。
+func legacyAnthropicFileBlockPlaceholder(block map[string]any) string {
+	name := ""
+	if file, ok := block["file"].(map[string]any); ok {
+		name, _ = file["filename"].(string)
+	}
+	if strings.TrimSpace(name) == "" {
+		name, _ = block["filename"].(string)
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "[file block]"
+	}
+	return "[file block: " + name + "]"
+}
+
+// FORK-ANCHOR: legacy-messages-media-block-placeholder（二开：递归把嵌套媒体块换成占位文本，
+// 避免 mcp_tool_result / web_fetch_tool_result 等的 content 把 data URI / base64 倒进正文）
+// legacySanitizeAnthropicMediaValue 递归遍历 JSON 值，把其中的媒体块替换成占位文本。
+func legacySanitizeAnthropicMediaValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		if typ, _ := v["type"].(string); strings.TrimSpace(typ) != "" {
+			switch strings.TrimSpace(typ) {
+			case "image", "image_url", "input_image":
+				return "[image block]"
+			case "document":
+				return "[document block]"
+			case "file", "input_file":
+				return legacyAnthropicFileBlockPlaceholder(v)
+			case "input_audio":
+				return "[input_audio block]"
+			}
+		}
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			out[key] = legacySanitizeAnthropicMediaValue(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = legacySanitizeAnthropicMediaValue(item)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+// FORK-ANCHOR: legacy-websearch-block-input-items（二开：无法映射成 Responses 结构项的服务端
+// 工具调用降级成可读文本）
+// legacyServerToolUseText 把无法映射成 Responses 结构项的服务端工具调用降级成可读文本。
+func legacyServerToolUseText(name string, input any) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = "unknown"
+	}
+	args := "{}"
+	if input != nil {
+		if encoded, err := json.Marshal(input); err == nil && len(encoded) > 0 && string(encoded) != "null" {
+			args = string(encoded)
+		}
+	}
+	return "[server_tool_use: " + name + " " + args + "]"
 }
 
 // chatToolToResponses converts a tool result message (role=tool) into a
