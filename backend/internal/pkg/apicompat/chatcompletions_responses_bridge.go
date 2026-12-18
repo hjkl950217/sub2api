@@ -1685,6 +1685,9 @@ type ChatCompletionsToResponsesStreamState struct {
 
 	Text      strings.Builder
 	Reasoning strings.Builder
+	// FORK-ANCHOR: responses-chat-blank-reasoning-pending（二开：暂存 reasoning
+	// 项打开前的空白推理增量，等真实推理到达时一并写出。）
+	ReasoningPending strings.Builder
 
 	// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（流式正文思考标签守卫）
 	// textGuard 把正文里 <thinking> 等标签包裹的内容改道到 reasoning 摘要项；
@@ -1800,9 +1803,21 @@ func (state *ChatCompletionsToResponsesStreamState) ValidateToolCallArguments() 
 // opens the next slot (slots stay contiguous, as closeChatToolItems expects).
 // FORK-ANCHOR: responses-chat-tool-index-contiguous（二开：按工具出现顺序分配
 // 连续槽位，映射保留同一上游 index 跨 chunk 的增量）
+// FORK-ANCHOR: responses-chat-tool-slot-mixed-index（二开：无 index 的新槽位也
+// 登记隐式上游 index，并优先按已有 id 归槽，避免混用有/无 index chunk 时撞槽）
 func chatToolCallSlot(state *ChatCompletionsToResponsesStreamState, toolCall ChatToolCall) int {
 	if toolCall.Index != nil {
 		if slot, ok := state.toolCallSlots[*toolCall.Index]; ok {
+			// FORK-ANCHOR: responses-chat-tool-slot-id-conflict（二开：同一上游
+			// index 命中槽位但槽内已有非空 id、本 chunk 又带来不同 id 时，说明是
+			// 另一个工具调用，另开槽并重绑该 index，避免两个工具的参数拼成非法
+			// JSON；槽内 id 为空（占位/迟到 id）或 id 相同仍沿用原槽位。）
+			if stored := state.ToolCalls[slot]; stored != nil &&
+				stored.ID != "" && toolCall.ID != "" && stored.ID != toolCall.ID {
+				newSlot := len(state.ToolCalls)
+				state.toolCallSlots[*toolCall.Index] = newSlot
+				return newSlot
+			}
 			return slot
 		}
 		slot := len(state.ToolCalls)
@@ -1812,13 +1827,32 @@ func chatToolCallSlot(state *ChatCompletionsToResponsesStreamState, toolCall Cha
 		state.toolCallSlots[*toolCall.Index] = slot
 		return slot
 	}
+	// 无 index 但带 id：已有同 id 的工具调用则继续该槽位，避免重复开槽。
+	if toolCall.ID != "" {
+		for slot, call := range state.ToolCalls {
+			if call != nil && call.ID == toolCall.ID {
+				return slot
+			}
+		}
+	}
 	last := len(state.ToolCalls) - 1
 	if last >= 0 {
 		if prev := state.ToolCalls[last]; prev != nil && (toolCall.ID == "" || toolCall.ID == prev.ID) {
 			return last
 		}
 	}
-	return len(state.ToolCalls)
+	slot := len(state.ToolCalls)
+	if state.toolCallSlots == nil {
+		state.toolCallSlots = make(map[int]int)
+	}
+	nextIndex := 0
+	for index := range state.toolCallSlots {
+		if index >= nextIndex {
+			nextIndex = index + 1
+		}
+	}
+	state.toolCallSlots[nextIndex] = slot
+	return slot
 }
 
 func (state *ChatCompletionsToResponsesStreamState) allocOutputIndex() int {
@@ -1865,20 +1899,9 @@ func ChatCompletionsChunkToResponsesEvents(
 		reasoning := choice.Delta.reasoningText()
 		if reasoning != nil && *reasoning != "" {
 			state.dupGuard.appendReasoning(*reasoning)
-			events = append(events, ensureChatReasoningItem(state)...)
-			_, _ = state.Reasoning.WriteString(*reasoning)
-			// Once another output item has started the reasoning item is sealed
-			// (see closeChatReasoningItem): late reasoning_content is kept for
-			// response.completed but must not emit summary deltas for an item
-			// that is no longer streaming.
-			if state.ReasoningOpen {
-				events = append(events, chatToResponsesEvent(state, "response.reasoning_summary_text.delta", &ResponsesStreamEvent{
-					OutputIndex:  state.ReasoningIndex,
-					SummaryIndex: 0,
-					Delta:        *reasoning,
-					ItemID:       state.ReasoningItemID,
-				}))
-			}
+			// FORK-ANCHOR: responses-chat-blank-reasoning-suppress（二开：空白 reasoning
+			// 不提前打开 reasoning 输出项，由 appendChatReasoningDelta 挂起等待真实推理。）
+			events = append(events, state.appendChatReasoningDelta(*reasoning)...)
 		}
 		if choice.Delta.Content != nil && *choice.Delta.Content != "" {
 			// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（流式正文先过
@@ -1912,7 +1935,9 @@ func ChatCompletionsChunkToResponsesEvents(
 				state.ToolCalls[idx] = &copyCall
 				stored = &copyCall
 				state.ToolItemIDs[idx] = generateItemID()
-				state.ToolOutputIndex[idx] = state.allocOutputIndex()
+				// FORK-ANCHOR: responses-chat-tool-output-index-defer（二开：output_index
+				// 不在建槽时预占，延后到 announceChatToolItem 真正发出 added 时再分配，
+				// 避免缺 id 的槽位先占号后 added 顺序与 output_index 倒置。）
 			} else {
 				if toolCall.ID != "" {
 					stored.ID = toolCall.ID
@@ -2042,16 +2067,9 @@ func (state *ChatCompletionsToResponsesStreamState) ccResponsesEmitSpans(spans [
 		}
 		if span.Kind == ccTextSpanThinking {
 			state.textGuardDiverted = true
-			events = append(events, ensureChatReasoningItem(state)...)
-			_, _ = state.Reasoning.WriteString(span.Text)
-			if state.ReasoningOpen {
-				events = append(events, chatToResponsesEvent(state, "response.reasoning_summary_text.delta", &ResponsesStreamEvent{
-					OutputIndex:  state.ReasoningIndex,
-					SummaryIndex: 0,
-					Delta:        span.Text,
-					ItemID:       state.ReasoningItemID,
-				}))
-			}
+			// FORK-ANCHOR: responses-chat-blank-reasoning-suppress-tagged（二开：
+			// 思考标签片段的空白文本同样不打开 reasoning 输出项。）
+			events = append(events, state.appendChatReasoningDelta(span.Text)...)
 			continue
 		}
 		events = append(events, closeChatReasoningItem(state)...)
@@ -2123,6 +2141,46 @@ func ensureChatReasoningItem(state *ChatCompletionsToResponsesStreamState) []Res
 			Part:         &ResponsesContentPart{Type: "summary_text"},
 		}),
 	}
+}
+
+// FORK-ANCHOR: responses-chat-blank-reasoning-buffer（二开：空白推理增量先挂起，
+// 不打开 reasoning 输出项；真实推理到达时把挂起前缀一并发出，流结束仍只有空白时
+// 整项省略，避免 added/done 已发而 completed.output 缺项。）
+func (state *ChatCompletionsToResponsesStreamState) appendChatReasoningDelta(delta string) []ResponsesStreamEvent {
+	if state.ReasoningOpen || state.ReasoningDone {
+		if state.ReasoningPending.Len() > 0 {
+			_, _ = state.Reasoning.WriteString(state.ReasoningPending.String())
+			state.ReasoningPending.Reset()
+		}
+		_, _ = state.Reasoning.WriteString(delta)
+		if !state.ReasoningOpen {
+			return nil
+		}
+		return []ResponsesStreamEvent{chatToResponsesEvent(state, "response.reasoning_summary_text.delta", &ResponsesStreamEvent{
+			OutputIndex:  state.ReasoningIndex,
+			SummaryIndex: 0,
+			Delta:        delta,
+			ItemID:       state.ReasoningItemID,
+		})}
+	}
+	if strings.TrimSpace(delta) == "" {
+		_, _ = state.ReasoningPending.WriteString(delta)
+		return nil
+	}
+	events := ensureChatReasoningItem(state)
+	text := delta
+	if state.ReasoningPending.Len() > 0 {
+		text = state.ReasoningPending.String() + delta
+		state.ReasoningPending.Reset()
+	}
+	_, _ = state.Reasoning.WriteString(text)
+	events = append(events, chatToResponsesEvent(state, "response.reasoning_summary_text.delta", &ResponsesStreamEvent{
+		OutputIndex:  state.ReasoningIndex,
+		SummaryIndex: 0,
+		Delta:        text,
+		ItemID:       state.ReasoningItemID,
+	}))
+	return events
 }
 
 // closeChatReasoningItem emits the reasoning item's terminal events
@@ -2227,6 +2285,12 @@ func announceChatToolItem(
 		return nil
 	}
 	state.toolAnnounced[idx] = true
+	// FORK-ANCHOR: responses-chat-tool-output-index-on-announce（二开：工具项
+	// 首次真正宣告 output_item.added 时才分配 output_index，保证 added 顺序与
+	// output_index 递增一致。）
+	if _, ok := state.ToolOutputIndex[idx]; !ok {
+		state.ToolOutputIndex[idx] = state.allocOutputIndex()
+	}
 	customName, isCustom := customToolCallName(stored.Function.Name, state.CustomTools, state.FunctionTools, state.NamespaceTools)
 	isToolSearch := !isCustom && state.ToolSearchDeclared && stored.Function.Name == toolSearchProxyName
 	state.toolIsCustom[idx] = isCustom
@@ -2396,9 +2460,11 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 		if state.ReasoningItemID != "" {
 			outputIndex = state.ReasoningIndex
 		}
+		// FORK-ANCHOR: responses-chat-completed-reasoning-item-id（二开：completed.output
+		// 的 reasoning 项沿用流事件里的 ReasoningItemID，不再重新生成。）
 		entries = append(entries, outputEntry{outputIndex: outputIndex, output: ResponsesOutput{
 			Type: "reasoning",
-			ID:   generateItemID(),
+			ID:   nonEmpty(state.ReasoningItemID, generateItemID()),
 			Summary: []ResponsesSummary{{
 				Type: "summary_text",
 				Text: state.Reasoning.String(),
@@ -2428,6 +2494,9 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 		if strings.TrimSpace(arguments) == "" {
 			arguments = "{}"
 		}
+		// FORK-ANCHOR: responses-chat-completed-tool-item-id（二开：completed.output
+		// 的工具项沿用流事件里的 ToolItemIDs，不再重新生成。）
+		itemID := nonEmpty(state.ToolItemIDs[i], generateItemID())
 		var item ResponsesOutput
 		if state.toolIsCustom[i] {
 			name, namespace := customNameForStreamTool(state, toolCall.Function.Name), ""
@@ -2436,7 +2505,7 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 			}
 			item = ResponsesOutput{
 				Type:      "custom_tool_call",
-				ID:        generateItemID(),
+				ID:        itemID,
 				CallID:    toolCall.ID,
 				Name:      name,
 				Namespace: namespace,
@@ -2446,7 +2515,7 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 		} else if state.toolIsToolSearch[i] {
 			item = ResponsesOutput{
 				Type:      "tool_search_call",
-				ID:        generateItemID(),
+				ID:        itemID,
 				CallID:    toolCall.ID,
 				Arguments: arguments,
 				Status:    "completed",
@@ -2458,7 +2527,7 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 			}
 			item = ResponsesOutput{
 				Type:      "function_call",
-				ID:        generateItemID(),
+				ID:        itemID,
 				CallID:    toolCall.ID,
 				Name:      name,
 				Namespace: namespace,
