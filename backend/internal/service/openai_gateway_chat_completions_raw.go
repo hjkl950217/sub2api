@@ -592,7 +592,6 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	// 流结束时收尾残留的多行 data 帧：拼接成功按正常 chunk 处理并写出，仍非法按畸形处理。
 	if len(pendingData) > 0 {
 		joined := strings.Join(pendingData, "\n")
-		pendingData = pendingData[:0]
 		if !processCompletePayload(joined, false) {
 			flushPendingFrameLines()
 		}

@@ -83,11 +83,12 @@ func matchCCOpeningTag(runes []rune) (string, int, ccTagMatch) {
 		}
 		for i := 0; i < limit; i++ {
 			var want rune
-			if i == 0 {
+			switch i {
+			case 0:
 				want = '<'
-			} else if i == n-1 {
+			case n - 1:
 				want = '>'
-			} else {
+			default:
 				want = rune(name[i-1])
 			}
 			if !ccRuneEqualFoldLower(runes[i], want) {
@@ -239,10 +240,9 @@ func (g *ccTextGuard) process(final bool) []ccTextSpan {
 				j++
 			}
 			if j > i {
-				outThink.WriteString(string(pend[i:j]))
+				_, _ = outThink.WriteString(string(pend[i:j]))
 			}
 			if j == len(pend) {
-				i = len(pend)
 				break
 			}
 			consumed, status := matchCCClosingTag(pend[j:], g.thinkingTag)
@@ -258,10 +258,10 @@ func (g *ccTextGuard) process(final bool) []ccTextSpan {
 					g.pending = append(g.pending[:0], pend[j:]...)
 					return spans
 				}
-				outThink.WriteRune('<')
+				_, _ = outThink.WriteRune('<')
 				i = j + 1
 			default:
-				outThink.WriteRune('<')
+				_, _ = outThink.WriteRune('<')
 				i = j + 1
 			}
 			continue
@@ -276,10 +276,10 @@ func (g *ccTextGuard) process(final bool) []ccTextSpan {
 			}
 			if r == '\n' {
 				if len(g.linePrefix) > 0 {
-					outText.WriteString(string(g.linePrefix))
+					_, _ = outText.WriteString(string(g.linePrefix))
 					g.linePrefix = g.linePrefix[:0]
 				}
-				outText.WriteRune('\n')
+				_, _ = outText.WriteRune('\n')
 				i++
 				continue
 			}
@@ -292,10 +292,10 @@ func (g *ccTextGuard) process(final bool) []ccTextSpan {
 					}
 				} else if pend[i+1] == '`' && pend[i+2] == '`' {
 					if len(g.linePrefix) > 0 {
-						outText.WriteString(string(g.linePrefix))
+						_, _ = outText.WriteString(string(g.linePrefix))
 						g.linePrefix = g.linePrefix[:0]
 					}
-					outText.WriteString("```")
+					_, _ = outText.WriteString("```")
 					g.inFence = !g.inFence
 					g.atLineStart = false
 					i += 3
@@ -320,22 +320,22 @@ func (g *ccTextGuard) process(final bool) []ccTextSpan {
 				}
 			}
 			if len(g.linePrefix) > 0 {
-				outText.WriteString(string(g.linePrefix))
+				_, _ = outText.WriteString(string(g.linePrefix))
 				g.linePrefix = g.linePrefix[:0]
 			}
-			outText.WriteRune(r)
+			_, _ = outText.WriteRune(r)
 			g.atLineStart = false
 			i++
 			continue
 		}
 
 		if r == '\n' {
-			outText.WriteRune(r)
+			_, _ = outText.WriteRune(r)
 			g.atLineStart = true
 			i++
 			continue
 		}
-		outText.WriteRune(r)
+		_, _ = outText.WriteRune(r)
 		i++
 	}
 
@@ -367,7 +367,7 @@ func (g *ccReasoningDuplicateGuard) appendReasoning(text string) {
 	if text == "" {
 		return
 	}
-	g.reasoning.WriteString(text)
+	_, _ = g.reasoning.WriteString(text)
 	if g.mode == ccDuplicateEqual && g.content.Len() < g.reasoning.Len() {
 		g.mode = ccDuplicateHolding
 	}
@@ -388,11 +388,11 @@ func ccReasoningDupFeed[T any](g *ccReasoningDuplicateGuard, text string, emit f
 			g.mode = ccDuplicatePass
 			return emit(text)
 		}
-		g.content.WriteString(text)
+		_, _ = g.content.WriteString(text)
 		g.mode = ccDuplicateHolding
 		return ccReasoningDupEvaluate(g, emit)
 	case ccDuplicateHolding:
-		g.content.WriteString(text)
+		_, _ = g.content.WriteString(text)
 		return ccReasoningDupEvaluate(g, emit)
 	case ccDuplicateEqual:
 		held := g.content.String() + text
@@ -465,7 +465,7 @@ func ccSplitThinkingTagsFromText(text string) (string, []string) {
 	for _, span := range spans {
 		switch span.Kind {
 		case ccTextSpanText:
-			visible.WriteString(span.Text)
+			_, _ = visible.WriteString(span.Text)
 		case ccTextSpanThinking:
 			if span.Text != "" {
 				leaked = append(leaked, span.Text)

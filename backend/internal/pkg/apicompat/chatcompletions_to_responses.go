@@ -1,6 +1,7 @@
 package apicompat
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -46,9 +47,13 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 		ServiceTier:        req.ServiceTier,
 		PromptCacheOptions: req.PromptCacheOptions,
 		ParallelToolCalls:  req.ParallelToolCalls,
-		// FORK-ANCHOR: anthropic-stop-sequences-responses-mapping（Chat stop →
-		// Responses 透传，最终由 Anthropic 转换写 stop_sequences 或在降级时原样回传）
-		Stop: req.Stop,
+	}
+
+	// FORK-ANCHOR: anthropic-stop-sequences-responses-mapping（Chat stop →
+	// Responses 透传，最终由 Anthropic 转换写 stop_sequences 或在降级时原样回传；
+	// 客户端显式传 null 时视为未指定，不写出 stop 键）
+	if stop := bytes.TrimSpace(req.Stop); len(stop) > 0 && !bytes.Equal(stop, []byte("null")) {
+		out.Stop = stop
 	}
 
 	// Reasoning models (gpt-5.x) do not accept sampling parameters.

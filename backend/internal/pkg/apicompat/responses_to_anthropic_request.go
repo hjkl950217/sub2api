@@ -155,8 +155,10 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 	// reasoning.effort → output_config.effort + thinking
 	if req.Reasoning != nil && req.Reasoning.Effort != "" {
 		// FORK-ANCHOR: responses-to-anthropic-effort-none（二开：none/minimal 是
-		// OpenAI 语义里的关闭或最低推理，不能映射成开启 thinking 加 10240 预算）
+		// OpenAI 语义里的关闭或最低推理，不能映射成开启 thinking 加 10240 预算；
+		// 仍保留 output_config.effort，供 Gemini 兼容层识别最低思考档位）
 		if req.Reasoning.Effort == "none" || req.Reasoning.Effort == "minimal" {
+			out.OutputConfig = &AnthropicOutputConfig{Effort: req.Reasoning.Effort}
 			return out, nil
 		}
 		effort := mapResponsesEffortToAnthropic(req.Reasoning.Effort)
