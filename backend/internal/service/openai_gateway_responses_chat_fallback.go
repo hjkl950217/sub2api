@@ -385,7 +385,13 @@ func chatChunkStartsResponsesOutput(chunk *apicompat.ChatCompletionsChunk) bool 
 	if chunk == nil {
 		return false
 	}
+	// FORK-ANCHOR: responses-chat-fallback-first-output-choice-zero（二开：与桥接层
+	// 只处理 choice.Index==0 对齐，非 0 候选的正文/推理/工具调用不算模型输出；
+	// JSON 缺省 index 解析为 0。）
 	for _, choice := range chunk.Choices {
+		if choice.Index != 0 {
+			continue
+		}
 		delta := choice.Delta
 		if (delta.Content != nil && *delta.Content != "") ||
 			(delta.ReasoningContent != nil && *delta.ReasoningContent != "") ||

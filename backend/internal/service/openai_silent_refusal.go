@@ -100,7 +100,10 @@ func (d *openAIChatSilentRefusalDetector) ObserveChatChunk(chunk apicompat.ChatC
 		if delta.Content != nil && *delta.Content != "" {
 			d.sawContent = true
 		}
-		if delta.ReasoningContent != nil {
+		// FORK-ANCHOR: silent-refusal-chat-chunk-reasoning-alias（二开：ObserveChatChunk
+		// 同时识别 reasoning_content 与 reasoning 别名，与 observeChatChoicesPayload
+		// 的字段集合对齐，避免仅含别名的推理流被误判为静默拒绝。）
+		if delta.ReasoningContent != nil || delta.Reasoning != nil {
 			d.sawReasoning = true
 		}
 		if len(delta.ToolCalls) > 0 {
