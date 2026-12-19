@@ -89,6 +89,10 @@ func TestNativeAnthropicCacheCreationRouteBillingBoundary(t *testing.T) {
 							body = []byte(fmt.Sprintf(`{"model":"k3","input":"hi","stream":%t}`, stream))
 						} else if route == "chat" {
 							path = "/v1/chat/completions"
+							// FORK-ANCHOR: cc-native-include-usage-from-client-test（二开：usage-only 块只在客户端显式请求时下发，本用例需显式声明 include_usage）
+							if stream {
+								body = []byte(fmt.Sprintf(`{"model":"k3","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`))
+							}
 						}
 						recorder := httptest.NewRecorder()
 						ctx, _ := gin.CreateTestContext(recorder)

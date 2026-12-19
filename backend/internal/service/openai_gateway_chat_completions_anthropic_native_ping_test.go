@@ -93,8 +93,11 @@ func TestHandleCCStreamingFromNativeAnthropic_PingFlushesImmediately(t *testing.
 	}
 	finished := make(chan outcome, 1)
 	go func() {
+		// FORK-ANCHOR: cc-native-include-usage-from-client-ping-test（二开：usage-only 块需客户端显式请求）
+		// 本用例要断言 usage 块完整性，客户端显式声明 include_usage。
 		result, err := (&OpenAIGatewayService{}).handleCCStreamingFromNativeAnthropic(
 			&http.Response{Body: reader}, context, "glm-4.7", "glm-4.7", "glm-4.7", nil, time.Now(),
+			ccNativeStreamOptions{IncludeUsage: true},
 		)
 		finished <- outcome{result: result, err: err}
 	}()

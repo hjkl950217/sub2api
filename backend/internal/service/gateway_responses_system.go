@@ -16,5 +16,7 @@ func responsesToAnthropicForAccount(req *apicompat.ResponsesRequest, account *Ac
 
 	return apicompat.ResponsesToAnthropicRequestWithOptions(req, apicompat.ResponsesAnthropicOptions{
 		MidConversationSystem: account.Type == AccountTypeAPIKey && supported && !disabled,
+		// FORK-ANCHOR: responses-anthropic-native-target（二开：原生 Anthropic 目标启用严格 effort 枚举与采样参数清理）
+		NativeAnthropicTarget: true,
 	})
 }

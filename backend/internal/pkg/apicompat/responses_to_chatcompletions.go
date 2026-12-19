@@ -97,6 +97,9 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
 	if contentText != "" {
 		raw, _ := json.Marshal(contentText)
 		msg.Content = raw
+	} else {
+		// FORK-ANCHOR: responses-to-chat-content-null-when-empty（二开：无可见文本时显式输出 content:null，不再省略 content 键）
+		msg.Content = json.RawMessage("null")
 	}
 	if reasoningText != "" {
 		msg.ReasoningContent = reasoningText
@@ -348,10 +351,15 @@ func resToChatHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesE
 	state.OutputIndexToToolIndex[evt.OutputIndex] = idx
 	state.NextToolCallIndex++
 
+	// FORK-ANCHOR: responses-to-chat-output-added-call-id-fallback（二开：output_item.added 的 CallID 为空时回退 Item.ID，与懒注册对齐）
+	toolCallID := evt.Item.CallID
+	if toolCallID == "" {
+		toolCallID = evt.Item.ID
+	}
 	return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{
 		ToolCalls: []ChatToolCall{{
 			Index: &idx,
-			ID:    evt.Item.CallID,
+			ID:    toolCallID,
 			Type:  "function",
 			Function: ChatFunctionCall{
 				Name: evt.Item.Name,
@@ -585,7 +593,7 @@ func makeChatDeltaChunk(state *ResponsesEventToChatState, delta ChatDelta) ChatC
 }
 
 func makeChatFinishChunk(state *ResponsesEventToChatState, finishReason string) ChatCompletionsChunk {
-	empty := ""
+	// FORK-ANCHOR: responses-to-chat-finish-chunk-empty-delta（二开：终止块 delta 为空对象 {}，不再带 content:\"\"）
 	return ChatCompletionsChunk{
 		ID:          state.ID,
 		Object:      "chat.completion.chunk",
@@ -594,7 +602,7 @@ func makeChatFinishChunk(state *ResponsesEventToChatState, finishReason string) 
 		ServiceTier: state.ServiceTier,
 		Choices: []ChatChunkChoice{{
 			Index:        0,
-			Delta:        ChatDelta{Content: &empty},
+			Delta:        ChatDelta{},
 			FinishReason: &finishReason,
 		}},
 	}

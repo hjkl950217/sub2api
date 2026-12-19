@@ -45,7 +45,10 @@ func TestResponsesToChatCompletions_RefusalPreserved(t *testing.T) {
 
 	msg := chatMessageJSON(t, chat)
 	require.Equal(t, refusalText, msg["refusal"])
-	require.NotContains(t, msg, "content")
+	// FORK-ANCHOR: responses-to-chat-content-null-when-empty-test（二开：无可见文本时 content 键必须存在且为 null）
+	val, ok := msg["content"]
+	require.True(t, ok, "content 键必须存在")
+	require.Nil(t, val, "无可见文本时 content 应为 JSON null")
 	require.Equal(t, "stop", chat.Choices[0].FinishReason)
 }
 

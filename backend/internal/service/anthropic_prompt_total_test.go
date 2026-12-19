@@ -253,7 +253,10 @@ func TestAnthropicPromptTotalForwardBoundary(t *testing.T) {
 					case "buffered native responses":
 						nativeResult, err = native.handleResponsesBufferedFromNativeAnthropic(response, ctx, "claude-sonnet-4", "claude-sonnet-4", "claude-sonnet-4", nil, time.Now(), apicompat.ResponsesClientToolMapping{})
 					case "native chat":
-						nativeResult, err = native.handleCCStreamingFromNativeAnthropic(response, ctx, "claude-sonnet-4", "claude-sonnet-4", "claude-sonnet-4", nil, time.Now())
+						// FORK-ANCHOR: cc-native-include-usage-from-client-prompt-total-test（二开：usage-only 块需客户端显式请求）
+						// 本路由断言客户端收到 usage 块，客户端显式声明 include_usage。
+						nativeResult, err = native.handleCCStreamingFromNativeAnthropic(response, ctx, "claude-sonnet-4", "claude-sonnet-4", "claude-sonnet-4", nil, time.Now(),
+							ccNativeStreamOptions{IncludeUsage: true})
 					case "buffered native chat":
 						nativeResult, err = native.handleCCBufferedFromNativeAnthropic(response, ctx, "claude-sonnet-4", "claude-sonnet-4", "claude-sonnet-4", nil, time.Now())
 					}

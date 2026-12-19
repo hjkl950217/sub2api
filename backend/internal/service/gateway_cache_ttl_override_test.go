@@ -260,6 +260,11 @@ func TestNativeCacheTTLOverridePreservesRawBillingBoundary(t *testing.T) {
 						path := "/v1/messages"
 						if route == "chat" {
 							path = "/v1/chat/completions"
+							// FORK-ANCHOR: cc-native-include-usage-from-client-cache-ttl-test（二开：usage-only 块需客户端显式请求）
+							// chat 流式用例断言 usage 完整，客户端显式声明 include_usage。
+							if stream {
+								body = []byte(`{"model":"k3","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`)
+							}
 						} else if route == "responses" {
 							path = "/v1/responses"
 							body = []byte(`{"model":"k3","input":"hi","stream":` + strconv.FormatBool(stream) + `}`)
@@ -289,6 +294,10 @@ func TestNativeCacheTTLOverridePreservesRawBillingBoundary(t *testing.T) {
 							require.Equal(t, payload, recorder.Body.String())
 						} else {
 							assertNativeCacheCompatibleUsage(t, recorder.Body.String(), route, stream, 10, test.aggregate)
+						}
+						// stream_options 是 Chat 客户端字段，不应转发到 Anthropic 上游请求体。
+						if route == "chat" && stream {
+							require.False(t, gjson.GetBytes(upstream.lastBody, "stream_options").Exists())
 						}
 						assertNativeCacheRecordUsageWithSettings(t, result, account, 10, test.rawCost, settings)
 					})

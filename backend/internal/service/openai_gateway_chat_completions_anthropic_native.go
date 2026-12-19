@@ -142,7 +142,9 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}
-		writeChatCompletionsError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
+		// FORK-ANCHOR: cc-native-error-type-by-status（二开：按状态码映射 error.type，不再统一 server_error）
+		statusCode := mapUpstreamStatusCode(resp.StatusCode)
+		writeChatCompletionsError(c, statusCode, chatCompletionsErrorTypeForStatus(resp.StatusCode), upstreamMsg)
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 
@@ -151,7 +153,8 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, forwardedBody, upstreamModel)
 
 	if clientStream {
-		return s.handleCCStreamingFromNativeAnthropic(resp, c, originalModel, billingModel, upstreamModel, reasoningEffort, startTime)
+		return s.handleCCStreamingFromNativeAnthropic(resp, c, originalModel, billingModel, upstreamModel, reasoningEffort, startTime,
+			ccNativeStreamOptions{IncludeUsage: ccReq.StreamOptions != nil && ccReq.StreamOptions.IncludeUsage})
 	}
 	return s.handleCCBufferedFromNativeAnthropic(resp, c, originalModel, billingModel, upstreamModel, reasoningEffort, startTime)
 }
@@ -208,7 +211,7 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 	// event 行、多行 data、event 与 data 之间夹注释/id 行的上游）
 	frameReader := newAnthropicSSEFrameReader(pump)
 	for {
-		_, payload, rerr := frameReader.next()
+		eventName, payload, rerr := frameReader.next()
 		if rerr != nil {
 			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
 				return onIdle()
@@ -220,10 +223,18 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 		if payload == "" {
 			continue
 		}
+		// FORK-ANCHOR: cc-native-sse-frame-event-name（二开：data:[DONE] 视为正常终止；payload 缺 type 时用 event 名回填）
+		if isAnthropicNativeDoneSentinel(payload) {
+			streamStatus.markTerminal()
+			break
+		}
 
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			continue
+		}
+		if event.Type == "" {
+			event.Type = eventName
 		}
 
 		streamStatus.observe(&event, payload)
@@ -298,6 +309,12 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 	}, nil
 }
 
+// FORK-ANCHOR: cc-native-include-usage-from-client（二开：usage-only 块只在客户端显式 stream_options.include_usage 时下发）
+// ccNativeStreamOptions 描述客户端显式声明的 Chat Completions 流式选项。
+type ccNativeStreamOptions struct {
+	IncludeUsage bool
+}
+
 // handleCCStreamingFromNativeAnthropic reads Anthropic SSE events, converts each
 // to Responses events, then to Chat Completions chunks, and writes them.
 func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
@@ -308,7 +325,12 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 	upstreamModel string,
 	reasoningEffort *string,
 	startTime time.Time,
+	opts ...ccNativeStreamOptions,
 ) (*OpenAIForwardResult, error) {
+	var includeUsage bool
+	if len(opts) > 0 {
+		includeUsage = opts[0].IncludeUsage
+	}
 	requestID := resp.Header.Get("x-request-id")
 
 	if s.responseHeaderFilter != nil {
@@ -324,6 +346,12 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 	anthState.Model = originalModel
 	ccState := apicompat.NewResponsesEventToChatState()
 	ccState.Model = originalModel
+	// FORK-ANCHOR: cc-native-include-usage-from-client（二开：usage-only 块要求客户端显式请求且上游确实报过 usage）
+	ccState.IncludeUsage = false
+	sawUsageObject := false
+	refreshIncludeUsage := func() {
+		ccState.IncludeUsage = includeUsage && sawUsageObject
+	}
 
 	var usage ClaudeUsage
 	var firstTokenMs *int
@@ -453,7 +481,7 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 	// FORK-ANCHOR: anthropic-native-sse-frame-reader
 	frameReader := newAnthropicSSEFrameReader(pump)
 	for {
-		_, payload, rerr := frameReader.next()
+		eventName, payload, rerr := frameReader.next()
 		if rerr != nil {
 			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
 				return onIdle()
@@ -466,20 +494,29 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 		if payload == "" {
 			continue
 		}
+		// FORK-ANCHOR: cc-native-sse-frame-event-name（二开：data:[DONE] 视为正常终止；payload 缺 type 时用 event 名回填）
+		if isAnthropicNativeDoneSentinel(payload) {
+			streamStatus.markTerminal()
+			break
+		}
 
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			continue
+		}
+		if event.Type == "" {
+			event.Type = eventName
 		}
 
 		streamStatus.observe(&event, payload)
 		if streamStatus.upstreamErrType != "" {
 			break
 		}
-
-		// Forward received usage regardless of the client stream_options.
-		// The intermediate Responses converter synthesizes usage even when absent.
-		ccState.IncludeUsage = ccState.IncludeUsage || anthropicChatStreamHasUsage(&event, payload)
+		// FORK-ANCHOR: cc-native-include-usage-from-client（二开：记录上游是否真的报过 usage 对象，usage-only 块需同时满足客户端显式请求）
+		if anthropicChatStreamHasUsage(&event, payload) {
+			sawUsageObject = true
+		}
+		refreshIncludeUsage()
 
 		if processAnthropicEvent(&event) {
 			return resultWithUsage(), nil
@@ -517,4 +554,22 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 	}
 
 	return resultWithUsage(), nil
+}
+
+// FORK-ANCHOR: cc-native-error-type-by-status（二开：原生 Anthropic 上游 4xx 按状态码映射 OpenAI error.type，不再统一 server_error）
+func chatCompletionsErrorTypeForStatus(statusCode int) string {
+	switch mapUpstreamStatusCode(statusCode) {
+	case http.StatusBadRequest:
+		return "invalid_request_error"
+	case http.StatusUnauthorized:
+		return "authentication_error"
+	case http.StatusForbidden:
+		return "permission_error"
+	case http.StatusNotFound:
+		return "not_found_error"
+	case http.StatusTooManyRequests:
+		return "rate_limit_error"
+	default:
+		return "server_error"
+	}
 }

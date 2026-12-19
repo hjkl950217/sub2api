@@ -21,6 +21,8 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 // Legacy/unknown compatible providers retain the original conversion policy.
 type ResponsesAnthropicOptions struct {
 	MidConversationSystem bool
+	// FORK-ANCHOR: responses-anthropic-native-target（二开：原生 Anthropic 目标启用严格 effort 枚举与 thinking.enabled 采样参数清理）
+	NativeAnthropicTarget bool
 }
 
 func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts ResponsesAnthropicOptions) (*AnthropicRequest, error) {
@@ -74,6 +76,15 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 			return nil, fmt.Errorf("convert tool_choice: %w", err)
 		}
 		out.ToolChoice = tc
+	}
+	// FORK-ANCHOR: responses-to-anthropic-parallel-tool-calls（二开：parallel_tool_calls=false 写进 tool_choice.disable_parallel_tool_use）
+	// FORK-ANCHOR: responses-to-anthropic-parallel-tool-calls-requires-tools（二开：无 tools 时不合成 tool_choice，避免严格上游 400）
+	if req.ParallelToolCalls != nil && !*req.ParallelToolCalls && len(out.Tools) > 0 {
+		merged, err := applyAnthropicDisableParallelToolUse(out.ToolChoice)
+		if err != nil {
+			return nil, fmt.Errorf("convert parallel_tool_calls: %w", err)
+		}
+		out.ToolChoice = merged
 	}
 
 	// The 5.5 models and Fable/Mythos 5.2 reject manual thinking.
@@ -154,29 +165,64 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 
 	// reasoning.effort → output_config.effort + thinking
 	if req.Reasoning != nil && req.Reasoning.Effort != "" {
-		// FORK-ANCHOR: responses-to-anthropic-effort-none（二开：none/minimal 是
-		// OpenAI 语义里的关闭或最低推理，不能映射成开启 thinking 加 10240 预算；
-		// 仍保留 output_config.effort，供 Gemini 兼容层识别最低思考档位）
-		if req.Reasoning.Effort == "none" || req.Reasoning.Effort == "minimal" {
-			out.OutputConfig = &AnthropicOutputConfig{Effort: req.Reasoning.Effort}
-			return out, nil
-		}
-		effort := mapResponsesEffortToAnthropic(req.Reasoning.Effort)
-		out.OutputConfig = &AnthropicOutputConfig{Effort: effort}
-		// Enable thinking for non-low efforts. Adaptive-only models (Fable 5,
-		// Opus 4.7+, Sonnet 5+) reject thinking.type="enabled" plus a manual
-		// budget_tokens, so they must use adaptive mode with
-		// output_config.effort controlling depth.
-		if effort != "low" {
-			if claude.RequiresAdaptiveThinking(req.Model) {
-				out.Thinking = &AnthropicThinking{Type: "adaptive"}
-			} else {
-				out.Thinking = &AnthropicThinking{
-					Type:         "enabled",
-					BudgetTokens: defaultThinkingBudget(effort),
+		if opts.NativeAnthropicTarget {
+			// FORK-ANCHOR: responses-anthropic-native-target（二开：原生 Anthropic 目标不得写出 none/minimal/xhigh 等非法 output_config.effort）
+			switch req.Reasoning.Effort {
+			case "none":
+				// OpenAI 的关闭推理语义对应不写 output_config 与 thinking。
+				return out, nil
+			case "minimal":
+				// OpenAI 的最低档位映射到 Anthropic 合法的最低档 low，且不开启 thinking。
+				out.OutputConfig = &AnthropicOutputConfig{Effort: "low"}
+				return out, nil
+			}
+			effort := mapResponsesEffortToAnthropic(req.Reasoning.Effort)
+			switch effort {
+			case "low", "medium", "high", "max":
+			default:
+				effort = "medium"
+			}
+			out.OutputConfig = &AnthropicOutputConfig{Effort: effort}
+			if effort != "low" {
+				if claude.RequiresAdaptiveThinking(req.Model) {
+					out.Thinking = &AnthropicThinking{Type: "adaptive"}
+				} else {
+					out.Thinking = &AnthropicThinking{
+						Type:         "enabled",
+						BudgetTokens: defaultThinkingBudget(effort),
+					}
+				}
+			}
+		} else {
+			// FORK-ANCHOR: responses-to-anthropic-effort-none（二开：none/minimal 是
+			// OpenAI 语义里的关闭或最低推理，不能映射成开启 thinking 加 10240 预算；
+			// 仍保留 output_config.effort，供 Gemini 兼容层识别最低思考档位）
+			if req.Reasoning.Effort == "none" || req.Reasoning.Effort == "minimal" {
+				out.OutputConfig = &AnthropicOutputConfig{Effort: req.Reasoning.Effort}
+				return out, nil
+			}
+			effort := mapResponsesEffortToAnthropic(req.Reasoning.Effort)
+			out.OutputConfig = &AnthropicOutputConfig{Effort: effort}
+			// Enable thinking for non-low efforts. Adaptive-only models (Fable 5,
+			// Opus 4.7+, Sonnet 5+) reject thinking.type="enabled" plus a manual
+			// budget_tokens, so they must use adaptive mode with
+			// output_config.effort controlling depth.
+			if effort != "low" {
+				if claude.RequiresAdaptiveThinking(req.Model) {
+					out.Thinking = &AnthropicThinking{Type: "adaptive"}
+				} else {
+					out.Thinking = &AnthropicThinking{
+						Type:         "enabled",
+						BudgetTokens: defaultThinkingBudget(effort),
+					}
 				}
 			}
 		}
+	}
+	// FORK-ANCHOR: responses-anthropic-native-target-sampling（二开：thinking.type=enabled 时丢弃非默认 temperature/top_p）
+	if opts.NativeAnthropicTarget && out.Thinking != nil && out.Thinking.Type == "enabled" {
+		out.Temperature = nil
+		out.TopP = nil
 	}
 	ensureMaxTokensAboveThinkingBudget(out)
 
@@ -291,6 +337,8 @@ func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw js
 	var messages []AnthropicMessage
 
 	// FORK-ANCHOR: web-search-call-legacy-id-convention（二开：保留输入项下标，用于空 ID 的确定性回退）
+	// FORK-ANCHOR: responses-anthropic-empty-call-id-fallback（二开：空 call_id 按输入项下标生成确定性唯一 ID，并按顺序配对）
+	var pendingEmptyCallIDs []string
 	for itemIndex, item := range items {
 		switch {
 		case item.Role == "system" || item.Role == "developer":
@@ -306,9 +354,15 @@ func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw js
 		case item.Type == "function_call":
 			// function_call → assistant message with tool_use block
 			input := responsesFunctionArgumentsToAnthropicInput(item.Arguments)
+			// FORK-ANCHOR: responses-anthropic-empty-call-id-fallback（二开：空 call_id 生成非空唯一 ID 并入队等待配对）
+			toolUseID := fromResponsesCallIDToAnthropic(item.CallID)
+			if strings.TrimSpace(item.CallID) == "" {
+				toolUseID = fmt.Sprintf("toolu_responses_index_%d", itemIndex)
+				pendingEmptyCallIDs = append(pendingEmptyCallIDs, toolUseID)
+			}
 			block := AnthropicContentBlock{
 				Type:  "tool_use",
-				ID:    fromResponsesCallIDToAnthropic(item.CallID),
+				ID:    toolUseID,
 				Name:  item.Name,
 				Input: input,
 			}
@@ -321,9 +375,15 @@ func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw js
 		case item.Type == "function_call_output":
 			// function_call_output → user message with tool_result block
 			contentJSON := responsesFunctionOutputToAnthropicContent(item)
+			// FORK-ANCHOR: responses-anthropic-empty-call-id-fallback（二开：空 call_id 的输出按序领取此前空 call_id 调用生成的 ID）
+			toolUseID := fromResponsesCallIDToAnthropic(item.CallID)
+			if strings.TrimSpace(item.CallID) == "" && len(pendingEmptyCallIDs) > 0 {
+				toolUseID = pendingEmptyCallIDs[0]
+				pendingEmptyCallIDs = pendingEmptyCallIDs[1:]
+			}
 			block := AnthropicContentBlock{
 				Type:      "tool_result",
-				ToolUseID: fromResponsesCallIDToAnthropic(item.CallID),
+				ToolUseID: toolUseID,
 				Content:   contentJSON,
 			}
 			blockJSON, _ := json.Marshal([]AnthropicContentBlock{block})
@@ -832,6 +892,10 @@ func fromResponsesCallIDToAnthropic(id string) string {
 	}
 	// Generate a synthetic Anthropic tool ID
 	if !strings.HasPrefix(id, "toolu_") && !strings.HasPrefix(id, "call_") {
+		// FORK-ANCHOR: responses-anthropic-empty-call-id-fallback（二开：空 ID 不再退化成裸 "toolu_"）
+		if strings.TrimSpace(id) == "" {
+			return ""
+		}
 		return "toolu_" + id
 	}
 	return id
@@ -845,25 +909,58 @@ func dataURIToAnthropicImageSource(dataURI string) *AnthropicImageSource {
 	if strings.HasPrefix(dataURI, "https://") || strings.HasPrefix(dataURI, "http://") {
 		return &AnthropicImageSource{Type: "url", URL: dataURI}
 	}
-	if !strings.HasPrefix(dataURI, "data:") {
+	mediaType, data, ok := parseAnthropicDataURI(dataURI)
+	if !ok {
 		return nil
 	}
-	// Format: data:<media_type>;base64,<data>
-	rest := strings.TrimPrefix(dataURI, "data:")
-	semicolonIdx := strings.Index(rest, ";")
-	if semicolonIdx < 0 {
+	// FORK-ANCHOR: responses-to-anthropic-image-mime-whitelist（二开：Anthropic image 块只接受图片 MIME，audio/* 等输入被丢弃）
+	if !isAnthropicImageMediaType(mediaType) {
 		return nil
 	}
-	mediaType := rest[:semicolonIdx]
-	rest = rest[semicolonIdx+1:]
-	if !strings.HasPrefix(rest, "base64,") {
-		return nil
-	}
-	data := strings.TrimPrefix(rest, "base64,")
 	return &AnthropicImageSource{
 		Type:      "base64",
 		MediaType: mediaType,
 		Data:      data,
+	}
+}
+
+// parseAnthropicDataURI parses data:<media_type>[;params...];base64,<data>.
+// media_type 统一小写、去空白；无 MIME 类型或非 base64 载荷返回 false。
+func parseAnthropicDataURI(dataURI string) (string, string, bool) {
+	if !strings.HasPrefix(dataURI, "data:") {
+		return "", "", false
+	}
+	rest := strings.TrimPrefix(dataURI, "data:")
+	commaIdx := strings.Index(rest, ",")
+	if commaIdx < 0 {
+		return "", "", false
+	}
+	meta := rest[:commaIdx]
+	data := rest[commaIdx+1:]
+	parts := strings.Split(meta, ";")
+	mediaType := strings.ToLower(strings.TrimSpace(parts[0]))
+	if mediaType == "" {
+		return "", "", false
+	}
+	isBase64 := false
+	for _, param := range parts[1:] {
+		if strings.EqualFold(strings.TrimSpace(param), "base64") {
+			isBase64 = true
+		}
+	}
+	if !isBase64 {
+		return "", "", false
+	}
+	return mediaType, data, true
+}
+
+// isAnthropicImageMediaType 仅允许 Anthropic image 块的四个 media_type。
+func isAnthropicImageMediaType(mediaType string) bool {
+	switch mediaType {
+	case "image/jpeg", "image/png", "image/gif", "image/webp":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -874,7 +971,16 @@ func dataURIToAnthropicFileSource(fileData string) *AnthropicImageSource {
 	if !strings.HasPrefix(fileData, "data:") {
 		return nil
 	}
-	return dataURIToAnthropicImageSource(fileData)
+	// FORK-ANCHOR: responses-to-anthropic-image-mime-whitelist（二开：document 源不复用图片白名单，接受 pdf/text 等并拒绝 audio/*）
+	mediaType, data, ok := parseAnthropicDataURI(fileData)
+	if !ok || strings.HasPrefix(mediaType, "audio/") {
+		return nil
+	}
+	return &AnthropicImageSource{
+		Type:      "base64",
+		MediaType: mediaType,
+		Data:      data,
+	}
 }
 
 // FORK-ANCHOR: responses-to-anthropic-file-id-source（二开：file_id 形态还原为
@@ -1066,4 +1172,28 @@ func convertResponsesToAnthropicToolChoice(raw json.RawMessage) (json.RawMessage
 	// 其余形态（未知 type、function 缺 name、null 等）都会被 Anthropic 拒绝，
 	// 降级为 auto。
 	return json.Marshal(map[string]string{"type": "auto"})
+}
+
+// FORK-ANCHOR: responses-to-anthropic-parallel-tool-calls（二开：将 parallel_tool_calls=false 合并为 disable_parallel_tool_use=true）
+func applyAnthropicDisableParallelToolUse(raw json.RawMessage) (json.RawMessage, error) {
+	if len(raw) == 0 {
+		return json.Marshal(map[string]any{"type": "auto", "disable_parallel_tool_use": true})
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return raw, nil
+	}
+	var choiceType string
+	_ = json.Unmarshal(obj["type"], &choiceType)
+	if choiceType == "none" {
+		return raw, nil
+	}
+	if existing, ok := obj["disable_parallel_tool_use"]; ok {
+		var flag bool
+		if err := json.Unmarshal(existing, &flag); err == nil && flag {
+			return raw, nil
+		}
+	}
+	obj["disable_parallel_tool_use"] = json.RawMessage(`true`)
+	return json.Marshal(obj)
 }

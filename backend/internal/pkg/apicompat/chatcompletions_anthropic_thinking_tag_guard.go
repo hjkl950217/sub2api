@@ -172,7 +172,8 @@ func (g *ccTextGuard) finish() []ccTextSpan {
 		g.pending = g.pending[:0]
 	}
 	g.inThinking = false
-	g.atLineStart = false
+	// FORK-ANCHOR: cc-text-guard-finish-restores-line-start（二开：finish 收尾后恢复行首态，共享调用方进入新文本块时仍可识别首行标签）
+	g.atLineStart = true
 	g.inFence = false
 	return spans
 }
@@ -363,6 +364,8 @@ type ccReasoningDuplicateGuard struct {
 	mode      ccDuplicateMode
 	reasoning strings.Builder
 	content   strings.Builder
+	// FORK-ANCHOR: cc-reasoning-dup-guard-equal-no-leak（二开：记录已确认与 reasoning 完全相等的前缀长度，分歧放行时剥掉）
+	matchedLen int
 }
 
 func (g *ccReasoningDuplicateGuard) appendReasoning(text string) {
@@ -398,10 +401,11 @@ func ccReasoningDupFeed[T any](g *ccReasoningDuplicateGuard, text string, emit f
 		_, _ = g.content.WriteString(text)
 		return ccReasoningDupEvaluate(g, emit)
 	case ccDuplicateEqual:
-		held := g.content.String() + text
+		// FORK-ANCHOR: cc-reasoning-dup-guard-equal-no-leak（二开：Equal 收到新正文时丢弃已扣住的 reasoning 副本，只放行新文本）
 		g.content.Reset()
+		g.matchedLen = 0
 		g.mode = ccDuplicatePass
-		return emit(held)
+		return emit(text)
 	case ccDuplicateEqualHold:
 		// FORK-ANCHOR: cc-reasoning-dup-guard-equal-hold（二开：EqualHold 下的新正文继续按重复候选比较，只有与 reasoning 不同才放行）
 		_, _ = g.content.WriteString(text)
@@ -416,25 +420,42 @@ func ccReasoningDupEvaluate[T any](g *ccReasoningDuplicateGuard, emit func(strin
 	if held == reason {
 		// FORK-ANCHOR: cc-reasoning-dup-guard-equal-hold（二开：EqualHold 下即使内容再次追平也保持丢弃）
 		if g.mode == ccDuplicateEqualHold {
+			g.matchedLen = len(reason)
 			return nil
 		}
+		g.matchedLen = len(reason)
 		g.mode = ccDuplicateEqual
 		return nil
 	}
 	if strings.HasPrefix(reason, held) {
+		// FORK-ANCHOR: cc-reasoning-dup-guard-equal-hold-no-leak（二开：EqualHold 下已匹配前缀继续增长时同步记录长度，分歧时一并剥掉）
+		if g.mode == ccDuplicateEqualHold && len(held) > g.matchedLen {
+			g.matchedLen = len(held)
+		}
 		return nil
 	}
 	g.content.Reset()
 	g.mode = ccDuplicatePass
+	// FORK-ANCHOR: cc-reasoning-dup-guard-equal-no-leak（二开：已确认等于 reasoning 的前缀不再随正文放行）
+	if g.matchedLen > 0 {
+		if len(held) >= g.matchedLen && held[:g.matchedLen] == reason[:g.matchedLen] {
+			held = held[g.matchedLen:]
+		}
+		g.matchedLen = 0
+	}
+	if held == "" {
+		return nil
+	}
 	return emit(held)
 }
 
 // ccReasoningDupFlush 在流结束或工具调用前释放比较中的正文；整段完全等于推理时丢弃。
 func ccReasoningDupFlush[T any](g *ccReasoningDuplicateGuard, emit func(string) []T) []T {
 	switch g.mode {
-	// FORK-ANCHOR: cc-reasoning-dup-guard-equal-hold（二开：Equal/EqualHold 收尾均丢弃已判重复缓冲）
+	// FORK-ANCHOR: cc-reasoning-dup-guard-equal-no-leak（二开：Equal/EqualHold 收尾丢弃已判重复缓冲时一并清空前缀记录）
 	case ccDuplicateEqual, ccDuplicateEqualHold:
 		g.content.Reset()
+		g.matchedLen = 0
 		g.mode = ccDuplicatePass
 		return nil
 	case ccDuplicateHolding, ccDuplicateInitial:
@@ -445,6 +466,17 @@ func ccReasoningDupFlush[T any](g *ccReasoningDuplicateGuard, emit func(string) 
 		held := g.content.String()
 		g.content.Reset()
 		g.mode = ccDuplicatePass
+		// FORK-ANCHOR: cc-reasoning-dup-guard-equal-no-leak（二开：Holding 阶段若已确认过 Equal 前缀，收尾放行时同样剥掉）
+		if g.matchedLen > 0 {
+			reason := g.reasoning.String()
+			if len(held) >= g.matchedLen && len(reason) >= g.matchedLen && held[:g.matchedLen] == reason[:g.matchedLen] {
+				held = held[g.matchedLen:]
+			}
+			g.matchedLen = 0
+		}
+		if held == "" {
+			return nil
+		}
 		return emit(held)
 	default:
 		return nil

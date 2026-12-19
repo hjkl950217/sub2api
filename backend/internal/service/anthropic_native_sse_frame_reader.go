@@ -60,3 +60,9 @@ func (r *anthropicSSEFrameReader) next() (string, string, error) {
 		// id:/retry: 等其他字段与事件负载无关，忽略。
 	}
 }
+
+// FORK-ANCHOR: cc-native-sse-frame-event-name（二开：识别 data:[DONE] 终止哨兵，避免被当成 stream_incomplete）
+// isAnthropicNativeDoneSentinel 报告该帧 data 是否只有 SSE 的 [DONE] 终止哨兵。
+func isAnthropicNativeDoneSentinel(payload string) bool {
+	return strings.TrimSpace(payload) == "[DONE]"
+}

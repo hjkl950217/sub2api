@@ -148,8 +148,9 @@ func TestAnthropicEventToResponses_ToolInputSeedNotDuplicatedByDeltas(t *testing
 	assert.Equal(t, args, concatArgumentDeltas(events), "seed must not be replayed alongside deltas")
 }
 
-// An empty or absent input on content_block_start with no deltas keeps the
-// existing "{}" fallback rather than emitting a spurious delta.
+// An empty or absent input on content_block_start with no deltas still needs
+// a "{}" delta: Chat Completions clients accumulate tool_call arguments from
+// deltas and cannot JSON.parse an empty string.
 func TestAnthropicEventToResponses_ToolInputEmptyStaysEmptyObject(t *testing.T) {
 	for name, input := range map[string]json.RawMessage{
 		"absent": nil,
@@ -161,8 +162,9 @@ func TestAnthropicEventToResponses_ToolInputEmptyStaysEmptyObject(t *testing.T) 
 			item := findFunctionCallOutput(events)
 			require.NotNil(t, item)
 			assert.Equal(t, "{}", item.Arguments)
-			assert.Empty(t, concatArgumentDeltas(events),
-				"no argument delta should be synthesized when there are no arguments")
+			// FORK-ANCHOR: cm-stream-zero-arg-tool-arguments-test（二开：零参数工具调用必须补发 "{}" delta 与 done 保持一致）
+			assert.Equal(t, "{}", concatArgumentDeltas(events),
+				"zero-argument tool calls must still emit a {} delta so done matches the accumulated deltas")
 		})
 	}
 }

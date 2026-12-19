@@ -143,7 +143,8 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}
-		writeResponsesError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
+		// FORK-ANCHOR: cc-native-error-type-by-status（二开：按状态码映射 error.type，不再统一 server_error）
+		writeResponsesError(c, mapUpstreamStatusCode(resp.StatusCode), chatCompletionsErrorTypeForStatus(resp.StatusCode), upstreamMsg)
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 
@@ -206,7 +207,7 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 	// event 行、多行 data、event 与 data 之间夹注释/id 行的上游）
 	frameReader := newAnthropicSSEFrameReader(pump)
 	for {
-		_, payload, rerr := frameReader.next()
+		eventName, payload, rerr := frameReader.next()
 		if rerr != nil {
 			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
 				return onIdle()
@@ -218,10 +219,18 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 		if payload == "" {
 			continue
 		}
+		// FORK-ANCHOR: cc-native-sse-frame-event-name（二开：data:[DONE] 视为正常终止；payload 缺 type 时用 event 名回填）
+		if isAnthropicNativeDoneSentinel(payload) {
+			streamStatus.markTerminal()
+			break
+		}
 
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			continue
+		}
+		if event.Type == "" {
+			event.Type = eventName
 		}
 
 		streamStatus.observe(&event, payload)
@@ -451,7 +460,7 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 	// FORK-ANCHOR: anthropic-native-sse-frame-reader
 	frameReader := newAnthropicSSEFrameReader(pump)
 	for {
-		_, payload, rerr := frameReader.next()
+		eventName, payload, rerr := frameReader.next()
 		if rerr != nil {
 			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
 				return onIdle()
@@ -463,10 +472,18 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 		if payload == "" {
 			continue
 		}
+		// FORK-ANCHOR: cc-native-sse-frame-event-name（二开：data:[DONE] 视为正常终止；payload 缺 type 时用 event 名回填）
+		if isAnthropicNativeDoneSentinel(payload) {
+			streamStatus.markTerminal()
+			break
+		}
 
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			continue
+		}
+		if event.Type == "" {
+			event.Type = eventName
 		}
 
 		streamStatus.observe(&event, payload)

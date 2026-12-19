@@ -108,20 +108,43 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 				continue
 			}
 			if visibleText != "" {
+				if len(msgParts) > 0 {
+					// FORK-ANCHOR: responses-anthropic-message-block-order（二开：按 content 块顺序原地结算 message 项，text 不再被排到 function_call 之后）
+					outputs = append(outputs, ResponsesOutput{
+						Type:    "message",
+						ID:      generateItemID(),
+						Role:    "assistant",
+						Content: msgParts,
+						Status:  "completed",
+					})
+					msgParts = nil
+				}
 				msgParts = append(msgParts, ResponsesContentPart{
 					Type: "output_text",
 					Text: visibleText,
 				})
 			}
 		case "tool_use":
+			// FORK-ANCHOR: responses-anthropic-message-block-order（二开：遇到 tool_use 前先结算已累积的 text 部分）
+			if len(msgParts) > 0 {
+				outputs = append(outputs, ResponsesOutput{
+					Type:    "message",
+					ID:      generateItemID(),
+					Role:    "assistant",
+					Content: msgParts,
+					Status:  "completed",
+				})
+				msgParts = nil
+			}
 			args := "{}"
 			if len(block.Input) > 0 {
 				args = string(block.Input)
 			}
+			// FORK-ANCHOR: responses-anthropic-empty-tool-use-id-fallback（二开：空 tool_use.id 用 anthropicToolUseID 生成非空唯一 call_id）
 			outputs = append(outputs, ResponsesOutput{
 				Type:      "function_call",
 				ID:        generateItemID(),
-				CallID:    toResponsesCallID(block.ID),
+				CallID:    toResponsesCallID(anthropicToolUseID(block.ID)),
 				Name:      block.Name,
 				Arguments: args,
 				Status:    "completed",
@@ -614,6 +637,9 @@ func anthToResHandleContentBlockStart(evt *AnthropicStreamEvent, state *Anthropi
 			}))
 		}
 
+		// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard-multi-block（二开：每个 text 块独立判定，重置守卫状态避免后续块首行标签泄露）
+		state.textGuard = ccTextGuard{}
+
 		// response.content_part.added must precede the output_text.delta events
 		// for that part. The message item is added with content: [], and the
 		// OpenAI SDK's accumulating stream helper (client.responses.stream) only
@@ -639,7 +665,8 @@ func anthToResHandleContentBlockStart(evt *AnthropicStreamEvent, state *Anthropi
 
 		state.CurrentItemID = generateItemID()
 		state.CurrentItemType = "function_call"
-		state.CurrentCallID = toResponsesCallID(evt.ContentBlock.ID)
+		// FORK-ANCHOR: responses-anthropic-empty-tool-use-id-fallback（二开：流式 tool_use 缺 id 时兜底非空唯一 CallID）
+		state.CurrentCallID = toResponsesCallID(anthropicToolUseID(evt.ContentBlock.ID))
 		state.CurrentName = evt.ContentBlock.Name
 		// The canonical Anthropic stream leaves input empty here and streams the
 		// arguments as input_json_delta, but Anthropic-compatible relays may put
@@ -887,6 +914,17 @@ func anthToResHandleContentBlockStop(evt *AnthropicStreamEvent, state *Anthropic
 			events = append(events, makeResponsesEvent(state, "response.function_call_arguments.delta", &ResponsesStreamEvent{
 				OutputIndex: state.OutputIndex,
 				Delta:       state.PendingToolInput,
+				ItemID:      state.CurrentItemID,
+				CallID:      state.CurrentCallID,
+				Name:        state.CurrentName,
+			}))
+		} else if state.CurrentArgs == "" && state.PendingToolInput == "" {
+			// FORK-ANCHOR: cm-stream-zero-arg-tool-arguments（二开：零参数工具调用从未收到任何参数增量时补发 "{}" delta，保证 done/累积与客户端一致）
+			state.CurrentArgs = "{}"
+			state.currentArgsBuffer = nil
+			events = append(events, makeResponsesEvent(state, "response.function_call_arguments.delta", &ResponsesStreamEvent{
+				OutputIndex: state.OutputIndex,
+				Delta:       "{}",
 				ItemID:      state.CurrentItemID,
 				CallID:      state.CurrentCallID,
 				Name:        state.CurrentName,
