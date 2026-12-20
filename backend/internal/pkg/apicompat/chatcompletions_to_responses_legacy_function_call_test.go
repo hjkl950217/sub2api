@@ -81,7 +81,13 @@ func TestChatCompletionsToResponses_LegacyFunctionResultWithoutCallKeepsName(t *
 		{Role: "user", Content: json.RawMessage(`"hi"`)},
 		{Role: "function", Name: "lookup", Content: json.RawMessage(`"orphan"`)},
 	})
-	require.Len(t, items, 2)
-	require.Equal(t, "function_call_output", items[1].Type)
-	require.Equal(t, "lookup", items[1].CallID)
+	require.Len(t, items, 3)
+	call, output := items[1], items[2]
+	require.Equal(t, "function_call", call.Type)
+	require.Equal(t, "lookup", call.Name)
+	require.JSONEq(t, `{}`, call.Arguments)
+	require.Equal(t, "function_call_output", output.Type)
+	require.NotEmpty(t, output.CallID)
+	require.Equal(t, call.CallID, output.CallID)
+	require.Equal(t, "orphan", output.Output)
 }

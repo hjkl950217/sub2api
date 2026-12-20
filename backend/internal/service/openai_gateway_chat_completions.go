@@ -2,6 +2,7 @@ package service
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -305,6 +306,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			return nil, fmt.Errorf("convert chat completions to responses: %w", err)
 		}
 		responsesReq.Model = upstreamModel
+		// FORK-ANCHOR: ctr-responses-stop-base-gate（二开：Responses 协议没有 stop 字段，
+		// 官方 OpenAI / Codex 上游会直接 400；仅第三方兼容基址保留 Chat 入站的 stop 透传）
+		if responsesReq.Stop != nil && !shouldMapAnthropicStopSequencesToResponses(account) {
+			responsesReq.Stop = nil
+		}
 		// Strict third-party Responses upstreams (e.g. commandcode) reject
 		// reasoning.summary with 400 `json: unknown field "summary"`; only
 		// official OpenAI endpoints accept it. Keep reasoning.effort, drop the
@@ -313,6 +319,18 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			responsesReq.Reasoning.Summary = ""
 		}
 		normalizeResponsesRequestServiceTier(responsesReq)
+		// FORK-ANCHOR: ctr-official-openai-summary-only-reasoning-strip（二开：官方 OpenAI
+		// APIKey Responses 端点拒收无 encrypted_content 的 summary-only reasoning 输入项；
+		// 仅官方 APIKey 基址剔除，OAuth/Codex 与第三方/国产上游保留回放）
+		if isOfficialOpenAIResponsesReasoningReplayTarget(account) {
+			filteredInput, filtered, filterErr := dropSummaryOnlyReasoningResponsesInput(responsesReq.Input)
+			if filterErr != nil {
+				return nil, fmt.Errorf("filter summary-only reasoning input: %w", filterErr)
+			}
+			if filtered {
+				responsesReq.Input = filteredInput
+			}
+		}
 		responsesBody, err = json.Marshal(responsesReq)
 		if err != nil {
 			return nil, fmt.Errorf("marshal responses request: %w", err)
@@ -897,6 +915,14 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", message)
 		return nil, fmt.Errorf("upstream response failed: %s", message)
 	}
+	// FORK-ANCHOR: ctr-stream-terminal-error-frame（二开：buffered 终止状态为 cancelled/canceled 时
+	// 回写 api_error，不再落入 responsesStatusToChatFinishReason 的 stop 默认分支）
+	if isOpenAICompatCancelledStatus(finalResponse.Status) {
+		message := "Upstream response was cancelled"
+		s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "stream_cancelled", nil, message)
+		writeChatCompletionsError(c, http.StatusBadGateway, "api_error", message)
+		return nil, fmt.Errorf("upstream response cancelled")
+	}
 	if strings.TrimSpace(finalResponse.Status) == "completed" {
 		logOpenAISuccessMissingUsage(c.Request.Context(), c, account, resp, &usage, "response.completed", false)
 	}
@@ -1065,6 +1091,34 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		return out
 	}
 
+	// FORK-ANCHOR: ctr-stream-terminal-error-frame（二开：取消/失败/参数失配时按是否已输出选择
+	// JSON 错误体或 error SSE 帧，替代正常 finish/[DONE]，与 M→R 的取消语义对齐）
+	writeChatTerminalError := func(errType, message string) {
+		if clientDisconnected {
+			return
+		}
+		if !clientOutputStarted {
+			writeChatCompletionsError(c, http.StatusBadGateway, errType, message)
+			clientOutputStarted = true
+			return
+		}
+		errorPayload, _ := json.Marshal(gin.H{
+			"error": gin.H{
+				"type":    errType,
+				"message": message,
+			},
+		})
+		writeStreamHeaders()
+		if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", errorPayload); err != nil {
+			clientDisconnected = true
+			logger.L().Info("openai chat_completions stream: client disconnected while writing terminal error",
+				zap.String("request_id", requestID),
+			)
+			return
+		}
+		c.Writer.Flush()
+	}
+
 	processDataLine := func(payload string) bool {
 		payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
 		if firstChunk {
@@ -1178,8 +1232,27 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			streamNonFailoverErr = fmt.Errorf("upstream response failed: %s", message)
 			return true
 		}
+		// FORK-ANCHOR: ctr-stream-terminal-error-frame（二开：response.cancelled/canceled 与
+		// status=cancelled 的终止事件不再当作正常完成，回写 api_error 且不写 [DONE]）
+		if strings.TrimSpace(event.Type) == "response.cancelled" || strings.TrimSpace(event.Type) == "response.canceled" ||
+			(event.Response != nil && isOpenAICompatCancelledStatus(event.Response.Status)) {
+			message := "Upstream response was cancelled"
+			s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "stream_cancelled", []byte(payload), message)
+			writeChatTerminalError("api_error", message)
+			streamNonFailoverErr = fmt.Errorf("upstream response cancelled")
+			return true
+		}
 
 		chunks := apicompat.ResponsesEventToChatChunks(&event, state)
+		// FORK-ANCHOR: ctr-stream-terminal-error-frame（二开：转换器置位的失败/参数失配终止标记
+		// 在 service 层生效，回写 error 帧并抑制 [DONE]）
+		if state.TerminalError != "" {
+			message := state.TerminalError
+			s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "stream_error", []byte(payload), message)
+			writeChatTerminalError("api_error", message)
+			streamNonFailoverErr = fmt.Errorf("upstream response terminated: %s", message)
+			return true
+		}
 		if !clientDisconnected {
 			for _, chunk := range chunks {
 				refusalDetector.ObserveChatChunk(chunk)
@@ -1492,6 +1565,65 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			c.Writer.Flush()
 		}
 	}
+}
+
+// FORK-ANCHOR: ctr-official-openai-summary-only-reasoning-strip（二开：Chat→Responses 只对官方 OpenAI APIKey 基址剔除纯文本 reasoning 输入项）
+func isOfficialOpenAIResponsesReasoningReplayTarget(account *Account) bool {
+	return account != nil && account.Type == AccountTypeAPIKey &&
+		isOfficialOpenAIModelsBaseURL(anthropicStopSequencesResponsesBaseURL(account))
+}
+
+// FORK-ANCHOR: ctr-official-openai-summary-only-reasoning-strip（二开：保留非 reasoning 项原始字节与顺序，仅剔除无 encrypted_content 的 reasoning 项）
+func dropSummaryOnlyReasoningResponsesInput(input json.RawMessage) (json.RawMessage, bool, error) {
+	trimmed := bytes.TrimSpace(input)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return input, false, nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		// Input 非 JSON 数组时安全跳过。
+		return input, false, nil
+	}
+	kept := make([]json.RawMessage, 0, len(items))
+	changed := false
+	for _, item := range items {
+		var probe struct {
+			Type             string          `json:"type"`
+			EncryptedContent json.RawMessage `json:"encrypted_content"`
+		}
+		if err := json.Unmarshal(item, &probe); err == nil && probe.Type == "reasoning" && responsesReasoningEncryptedContentEmpty(probe.EncryptedContent) {
+			changed = true
+			continue
+		}
+		kept = append(kept, item)
+	}
+	if !changed {
+		return input, false, nil
+	}
+	var buf bytes.Buffer
+	buf.WriteByte('[')
+	for i, item := range kept {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		buf.Write(item)
+	}
+	buf.WriteByte(']')
+	return json.RawMessage(buf.Bytes()), true, nil
+}
+
+// FORK-ANCHOR: ctr-official-openai-summary-only-reasoning-strip（二开：判定 reasoning 项的
+// encrypted_content 是否为空，空则视为 summary-only 需剔除）
+func responsesReasoningEncryptedContentEmpty(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	var value string
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return false
+	}
+	return strings.TrimSpace(value) == ""
 }
 
 // writeChatCompletionsError writes an error response in OpenAI Chat Completions format.

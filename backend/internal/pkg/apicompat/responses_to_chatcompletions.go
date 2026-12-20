@@ -169,6 +169,20 @@ type ResponsesEventToChatState struct {
 	// ServerSideSearchOutputs 记录被识别为 xAI 服务端搜索的 output_index，
 	// 后续参数增量即使缺少 call_id 也不再懒注册成客户端工具调用。
 	ServerSideSearchOutputs map[int]bool
+
+	// FORK-ANCHOR: responses-to-chat-tool-registration-lifecycle（二开：记录已宣告的工具头元数据，
+	// 供 output_item.added/done 幂等复用 tool index 与补齐缺失的 call_id/name）
+	toolCallIDs map[int]string
+	toolNames   map[int]string
+
+	// FORK-ANCHOR: responses-to-chat-terminal-cancel-failed（二开：终止事件为失败/取消时记录原因，
+	// 转换器不得再输出正常 finish，Finalize 不补 finish/[DONE]）
+	TerminalError string
+
+	// FORK-ANCHOR: responses-to-chat-arguments-mismatch（二开：done 参数与已累积增量失配时记录权威值与位置）
+	ArgumentMismatchOutputIndex int
+	ArgumentMismatchCompleted   string
+	ArgumentMismatch            bool
 }
 
 // NewResponsesEventToChatState returns an initialised stream state.
@@ -179,6 +193,8 @@ func NewResponsesEventToChatState() *ResponsesEventToChatState {
 		OutputIndexToToolIndex:  make(map[int]int),
 		OutputIndexToArguments:  make(map[int]string),
 		ServerSideSearchOutputs: make(map[int]bool),
+		toolCallIDs:             make(map[int]string),
+		toolNames:               make(map[int]string),
 	}
 }
 
@@ -196,6 +212,9 @@ func ResponsesEventToChatChunks(evt *ResponsesStreamEvent, state *ResponsesEvent
 		return resToChatHandleRefusalDelta(evt, state)
 	case "response.output_item.added":
 		return resToChatHandleOutputItemAdded(evt, state)
+	case "response.output_item.done":
+		// FORK-ANCHOR: responses-to-chat-tool-registration-lifecycle（二开：处理 output_item.done，补齐省略 added 的上游）
+		return resToChatHandleOutputItemDone(evt, state)
 	case "response.function_call_arguments.delta",
 		// custom/freeform 工具（如新版 apply_patch）的输入增量与 function_call 参数增量同形，
 		// 均按 OutputIndex 累加到对应工具调用。
@@ -214,6 +233,13 @@ func ResponsesEventToChatChunks(evt *ResponsesStreamEvent, state *ResponsesEvent
 	// 普通 Responses HTTP SSE 的公开终止事件仍以 response.completed 为主。
 	case "response.completed", "response.done", "response.incomplete", "response.failed":
 		return resToChatHandleCompleted(evt, state)
+	case "response.cancelled", "response.canceled":
+		// FORK-ANCHOR: responses-to-chat-terminal-cancel-failed（二开：取消事件置 TerminalError 与 Finalized，不产出正常 finish）
+		state.Finalized = true
+		if state.TerminalError == "" {
+			state.TerminalError = "Upstream response was cancelled"
+		}
+		return nil
 	default:
 		return nil
 	}
@@ -228,6 +254,10 @@ func FinalizeResponsesChatStream(state *ResponsesEventToChatState) []ChatComplet
 		return nil
 	}
 	state.Finalized = true
+	// FORK-ANCHOR: responses-to-chat-terminal-cancel-failed（二开：终止异常或参数失配时不补正常 finish）
+	if state.TerminalError != "" {
+		return nil
+	}
 
 	finishReason := "stop"
 	if state.SawToolCall {
@@ -335,45 +365,198 @@ func resToChatHandleRefusalDelta(evt *ResponsesStreamEvent, state *ResponsesEven
 	return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{Refusal: &refusal})}
 }
 
+// FORK-ANCHOR: responses-to-chat-output-item-added-handler（二开：output_item.added 与 done 共用注册逻辑）
 func resToChatHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) []ChatCompletionsChunk {
+	if evt == nil || evt.Item == nil {
+		return nil
+	}
 	// function_call 与 custom_tool_call（custom/freeform 工具）均按工具调用注册，
 	// 以便后续 *_input.delta / *_arguments.delta 能映射到正确的工具索引。
-	if evt.Item == nil || (evt.Item.Type != "function_call" && evt.Item.Type != "custom_tool_call") {
+	if evt.Item.Type != "function_call" && evt.Item.Type != "custom_tool_call" {
 		return nil
 	}
-	if state.XAIServerSideSearch && IsServerSideSearchCall(evt.Item.Type, evt.Item.CallID) {
-		state.ServerSideSearchOutputs[evt.OutputIndex] = true
-		return nil
-	}
+	return resToChatRegisterToolItem(evt.OutputIndex, evt.Item, state)
+}
 
-	state.SawToolCall = true
+// FORK-ANCHOR: responses-to-chat-output-item-done-handler（二开：部分兼容上游省略
+// output_item.added、只在 output_item.done 给完整工具项。done 必须幂等：正常
+// added→delta→done 流程不重复发头或参数。）
+func resToChatHandleOutputItemDone(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) []ChatCompletionsChunk {
+	if evt == nil || evt.Item == nil {
+		return nil
+	}
+	if evt.Item.Type != "function_call" && evt.Item.Type != "custom_tool_call" {
+		return nil
+	}
+	completed := evt.Item.Arguments
+	if evt.Item.Type == "custom_tool_call" {
+		completed = evt.Item.Input
+	}
+	if chunks := resToChatRegisterToolItem(evt.OutputIndex, evt.Item, state); len(chunks) > 0 {
+		idx, ok := state.OutputIndexToToolIndex[evt.OutputIndex]
+		if !ok || completed == "" {
+			return chunks
+		}
+		return resToChatReconcileToolArguments(evt.OutputIndex, idx, completed, state, chunks)
+	}
+	idx, ok := state.OutputIndexToToolIndex[evt.OutputIndex]
+	if !ok || completed == "" {
+		return nil
+	}
+	return resToChatReconcileToolArguments(evt.OutputIndex, idx, completed, state, nil)
+}
+
+// FORK-ANCHOR: responses-to-chat-tool-registration-lifecycle（二开：工具注册生命周期统一入口，
+// 为新增的 tool 元数据 map 做懒初始化）
+func resToChatEnsureToolMaps(state *ResponsesEventToChatState) {
+	if state.toolCallIDs == nil {
+		state.toolCallIDs = make(map[int]string)
+	}
+	if state.toolNames == nil {
+		state.toolNames = make(map[int]string)
+	}
+	if state.OutputIndexToToolIndex == nil {
+		state.OutputIndexToToolIndex = make(map[int]int)
+	}
+	if state.OutputIndexToArguments == nil {
+		state.OutputIndexToArguments = make(map[int]string)
+	}
+	if state.ServerSideSearchOutputs == nil {
+		state.ServerSideSearchOutputs = make(map[int]bool)
+	}
+}
+
+// FORK-ANCHOR: responses-to-chat-tool-registration-lifecycle（二开：记录工具头的 call_id/name，
+// 供 added/done 复用与补全）
+func resToChatSetToolMetadata(state *ResponsesEventToChatState, idx int, callID, name string) {
+	resToChatEnsureToolMaps(state)
+	state.toolCallIDs[idx] = callID
+	state.toolNames[idx] = strings.TrimSpace(name)
+}
+
+// FORK-ANCHOR: responses-to-chat-tool-registration-lifecycle（二开：完整工具项注册逻辑）
+// resToChatRegisterToolItem 处理完整工具项（output_item.added / output_item.done）。
+// 已注册的 output_index 复用已有 tool index、不递增 NextToolCallIndex；仅当之前未发过
+// 完整 name/call_id 时发同一 index 的补全头（不带新参数）。未注册且 item.Name 非空时
+// 分配 index，并在首个 chunk 里带上已缓冲参数（缓冲为空时回退 item 自身参数/custom input）。
+func resToChatRegisterToolItem(outputIndex int, item *ResponsesOutput, state *ResponsesEventToChatState) []ChatCompletionsChunk {
+	if state.XAIServerSideSearch && IsServerSideSearchCall(item.Type, item.CallID) {
+		if state.ServerSideSearchOutputs == nil {
+			state.ServerSideSearchOutputs = make(map[int]bool)
+		}
+		state.ServerSideSearchOutputs[outputIndex] = true
+		return nil
+	}
+	resToChatEnsureToolMaps(state)
+	itemName := strings.TrimSpace(item.Name)
+	callID := item.CallID
+	if callID == "" {
+		callID = item.ID
+	}
+	if idx, registered := state.OutputIndexToToolIndex[outputIndex]; registered {
+		if itemName == "" {
+			return nil
+		}
+		if state.toolNames[idx] != "" && state.toolCallIDs[idx] != "" {
+			return nil
+		}
+		if callID == "" {
+			callID = state.toolCallIDs[idx]
+		}
+		if callID == "" {
+			callID = generateItemID()
+		}
+		state.toolCallIDs[idx] = callID
+		state.toolNames[idx] = itemName
+		return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{
+			ToolCalls: []ChatToolCall{{
+				Index: &idx,
+				ID:    callID,
+				Type:  "function",
+				Function: ChatFunctionCall{
+					Name: itemName,
+				},
+			}},
+		})}
+	}
+	if itemName == "" {
+		return nil
+	}
+	if callID == "" {
+		callID = generateItemID()
+	}
 	idx := state.NextToolCallIndex
-	state.OutputIndexToToolIndex[evt.OutputIndex] = idx
 	state.NextToolCallIndex++
+	state.OutputIndexToToolIndex[outputIndex] = idx
+	state.toolCallIDs[idx] = callID
+	state.toolNames[idx] = itemName
+	state.SawToolCall = true
 
-	// FORK-ANCHOR: responses-to-chat-output-added-call-id-fallback（二开：output_item.added 的 CallID 为空时回退 Item.ID，与懒注册对齐）
-	toolCallID := evt.Item.CallID
-	if toolCallID == "" {
-		toolCallID = evt.Item.ID
+	// FORK-ANCHOR: responses-to-chat-output-added-call-id-fallback（二开：CallID 为空时回退 Item.ID，均空生成占位）
+	args := state.OutputIndexToArguments[outputIndex]
+	if args == "" {
+		if item.Type == "custom_tool_call" {
+			args = item.Input
+		} else {
+			args = item.Arguments
+		}
+		if args != "" {
+			state.OutputIndexToArguments[outputIndex] = args
+			delete(state.argumentBuffers, outputIndex)
+		}
 	}
 	return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{
 		ToolCalls: []ChatToolCall{{
 			Index: &idx,
-			ID:    toolCallID,
+			ID:    callID,
 			Type:  "function",
 			Function: ChatFunctionCall{
-				Name: evt.Item.Name,
+				Name:      itemName,
+				Arguments: args,
 			},
 		}},
 	})}
 }
 
+// resToChatReconcileToolArguments 把 done 事件（或 output_item.done）携带的完整参数与
+// 已累积增量对账：相等/空值原样返回；前缀一致补发剩余部分；否则记录失配并置终止错误。
+// FORK-ANCHOR: responses-to-chat-arguments-mismatch-reconcile（二开：done 与已累积增量失配时
+// 记下 output_index 与权威 completed，不再静默丢弃权威参数）
+func resToChatReconcileToolArguments(outputIndex, idx int, completed string, state *ResponsesEventToChatState, events []ChatCompletionsChunk) []ChatCompletionsChunk {
+	current := state.OutputIndexToArguments[outputIndex]
+	if completed == "" || completed == current {
+		return events
+	}
+	if strings.HasPrefix(completed, current) {
+		remainder := completed[len(current):]
+		state.OutputIndexToArguments[outputIndex] = completed
+		delete(state.argumentBuffers, outputIndex)
+		return append(events, makeChatDeltaChunk(state, ChatDelta{
+			ToolCalls: []ChatToolCall{{
+				Index: &idx,
+				Function: ChatFunctionCall{
+					Arguments: remainder,
+				},
+			}},
+		}))
+	}
+	state.ArgumentMismatch = true
+	state.ArgumentMismatchOutputIndex = outputIndex
+	state.ArgumentMismatchCompleted = completed
+	if state.TerminalError == "" {
+		state.TerminalError = "Upstream tool call arguments did not match streamed deltas"
+	}
+	state.OutputIndexToArguments[outputIndex] = completed
+	delete(state.argumentBuffers, outputIndex)
+	return events
+}
+
 // FORK-ANCHOR: responses-to-chat-lazy-tool-register（二开：部分第三方 Responses
-// 兼容上游省略 response.output_item.added，只在参数增量/完成事件里带
-// output_index。查不到映射时按 output_index 懒注册工具调用，并把事件里的
-// call_id/name 补发成首个工具调用增量，避免客户端丢失整个工具调用。
-// 返回值 ok=false 表示该事件不应作为工具调用处理（例如 xAI 服务端搜索）。
-func resToChatEnsureToolIndex(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) (int, []ChatCompletionsChunk, bool) {
+// 兼容上游省略 response.output_item.added，并在参数增量/完成事件里带非标准
+// call_id/name。仅当事件自带非空 name 时沿用懒注册立即发头；标准字段事件先缓冲，
+// 等带完整 item 的 output_item.added/done 再宣告头。）
+func resToChatLazyRegisterTool(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) (int, []ChatCompletionsChunk, bool) {
+	resToChatEnsureToolMaps(state)
 	if idx, ok := state.OutputIndexToToolIndex[evt.OutputIndex]; ok {
 		return idx, nil, true
 	}
@@ -391,17 +574,26 @@ func resToChatEnsureToolIndex(evt *ResponsesStreamEvent, state *ResponsesEventTo
 	if state.XAIServerSideSearch && IsServerSideSearchCall(itemType, callID) {
 		return 0, nil, false
 	}
+	name := strings.TrimSpace(evt.Name)
+	if name == "" {
+		return 0, nil, false
+	}
 	idx := state.NextToolCallIndex
 	state.OutputIndexToToolIndex[evt.OutputIndex] = idx
 	state.NextToolCallIndex++
 	state.SawToolCall = true
+	resToChatSetToolMetadata(state, idx, callID, name)
+	// FORK-ANCHOR: responses-to-chat-lazy-tool-buffer-prefix（二开：懒注册发头时把先到的标准
+	// delta 已缓冲的参数前缀并入头部，避免混合事件序列下前缀被静默吞掉）
+	args := state.OutputIndexToArguments[evt.OutputIndex]
 	return idx, []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{
 		ToolCalls: []ChatToolCall{{
 			Index: &idx,
 			ID:    callID,
 			Type:  "function",
 			Function: ChatFunctionCall{
-				Name: evt.Name,
+				Name:      name,
+				Arguments: args,
 			},
 		}},
 	})}, true
@@ -411,49 +603,70 @@ func resToChatHandleFuncArgsDelta(evt *ResponsesStreamEvent, state *ResponsesEve
 	if evt.Delta == "" {
 		return nil
 	}
-
-	idx, events, ok := resToChatEnsureToolIndex(evt, state)
-	if !ok {
-		return nil
+	idx, registered := state.OutputIndexToToolIndex[evt.OutputIndex]
+	if !registered {
+		if state.ServerSideSearchOutputs[evt.OutputIndex] {
+			return nil
+		}
+		if strings.TrimSpace(evt.Name) == "" {
+			// 标准参数增量不带 name/call_id：先写入累积缓冲，等完整工具项到来再宣告头。
+			state.OutputIndexToArguments[evt.OutputIndex] = appendIndexedStreamString(&state.argumentBuffers, evt.OutputIndex, state.OutputIndexToArguments[evt.OutputIndex], evt.Delta)
+			return nil
+		}
+		var events []ChatCompletionsChunk
+		var ok bool
+		idx, events, ok = resToChatLazyRegisterTool(evt, state)
+		if !ok {
+			return nil
+		}
+		state.OutputIndexToArguments[evt.OutputIndex] = appendIndexedStreamString(&state.argumentBuffers, evt.OutputIndex, state.OutputIndexToArguments[evt.OutputIndex], evt.Delta)
+		return append(events, makeChatDeltaChunk(state, ChatDelta{
+			ToolCalls: []ChatToolCall{{
+				Index: &idx,
+				Function: ChatFunctionCall{
+					Arguments: evt.Delta,
+				},
+			}},
+		}))
 	}
 	state.OutputIndexToArguments[evt.OutputIndex] = appendIndexedStreamString(&state.argumentBuffers, evt.OutputIndex, state.OutputIndexToArguments[evt.OutputIndex], evt.Delta)
-
-	return append(events, makeChatDeltaChunk(state, ChatDelta{
+	return []ChatCompletionsChunk{makeChatDeltaChunk(state, ChatDelta{
 		ToolCalls: []ChatToolCall{{
 			Index: &idx,
 			Function: ChatFunctionCall{
 				Arguments: evt.Delta,
 			},
 		}},
-	}))
+	})}
 }
 
 func resToChatHandleFuncArgsDone(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) []ChatCompletionsChunk {
-	idx, events, ok := resToChatEnsureToolIndex(evt, state)
-	if !ok {
-		return nil
-	}
-
 	completed := evt.Arguments
 	if evt.Type == "response.custom_tool_call_input.done" {
 		completed = evt.Input
 	}
-	current := state.OutputIndexToArguments[evt.OutputIndex]
-	if completed == "" || !strings.HasPrefix(completed, current) || completed == current {
-		return events
+	idx, registered := state.OutputIndexToToolIndex[evt.OutputIndex]
+	if !registered {
+		if state.ServerSideSearchOutputs[evt.OutputIndex] {
+			return nil
+		}
+		if strings.TrimSpace(evt.Name) == "" {
+			// 未注册且无 name 来源：只记下完整参数，等 output_item.done/added 再宣告。
+			if completed != "" {
+				state.OutputIndexToArguments[evt.OutputIndex] = completed
+				delete(state.argumentBuffers, evt.OutputIndex)
+			}
+			return nil
+		}
+		var events []ChatCompletionsChunk
+		var ok bool
+		idx, events, ok = resToChatLazyRegisterTool(evt, state)
+		if !ok {
+			return nil
+		}
+		return resToChatReconcileToolArguments(evt.OutputIndex, idx, completed, state, events)
 	}
-
-	remainder := completed[len(current):]
-	state.OutputIndexToArguments[evt.OutputIndex] = completed
-	delete(state.argumentBuffers, evt.OutputIndex)
-	return append(events, makeChatDeltaChunk(state, ChatDelta{
-		ToolCalls: []ChatToolCall{{
-			Index: &idx,
-			Function: ChatFunctionCall{
-				Arguments: remainder,
-			},
-		}},
-	}))
+	return resToChatReconcileToolArguments(evt.OutputIndex, idx, completed, state, nil)
 }
 
 func resToChatHandleReasoningDelta(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) []ChatCompletionsChunk {
@@ -466,6 +679,15 @@ func resToChatHandleReasoningDelta(evt *ResponsesStreamEvent, state *ResponsesEv
 
 func resToChatHandleCompleted(evt *ResponsesStreamEvent, state *ResponsesEventToChatState) []ChatCompletionsChunk {
 	state.Finalized = true
+	// FORK-ANCHOR: responses-to-chat-completed-terminal-guard（二开：已有失配/失败终止标记时不发正常 finish）
+	if state.TerminalError != "" {
+		return nil
+	}
+	// FORK-ANCHOR: responses-to-chat-completed-cancel-failed-guard（二开：response.failed 或 failed/cancelled 状态不再当正常完成）
+	if message, failed := responsesToChatTerminalFailure(evt); failed {
+		state.TerminalError = message
+		return nil
+	}
 	finishReason := "stop"
 
 	if evt.Usage != nil {
@@ -514,6 +736,31 @@ func resToChatHandleCompleted(evt *ResponsesStreamEvent, state *ResponsesEventTo
 	}
 
 	return chunks
+}
+
+// FORK-ANCHOR: responses-to-chat-completed-cancel-failed-guard（二开：识别 response.failed 与 failed/cancelled/canceled 终止状态）
+func responsesToChatTerminalFailure(evt *ResponsesStreamEvent) (string, bool) {
+	if evt == nil {
+		return "", false
+	}
+	if strings.TrimSpace(evt.Type) == "response.failed" {
+		if evt.Response != nil && evt.Response.Error != nil && strings.TrimSpace(evt.Response.Error.Message) != "" {
+			return strings.TrimSpace(evt.Response.Error.Message), true
+		}
+		return "Upstream response failed", true
+	}
+	if evt.Response != nil {
+		switch strings.TrimSpace(evt.Response.Status) {
+		case "failed":
+			if evt.Response.Error != nil && strings.TrimSpace(evt.Response.Error.Message) != "" {
+				return strings.TrimSpace(evt.Response.Error.Message), true
+			}
+			return "Upstream response failed", true
+		case "cancelled", "canceled":
+			return "Upstream response was cancelled", true
+		}
+	}
+	return "", false
 }
 
 func chatUsageFromResponsesUsage(u *ResponsesUsage) *ChatUsage {

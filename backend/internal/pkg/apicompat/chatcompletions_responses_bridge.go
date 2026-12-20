@@ -605,10 +605,17 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			pendingReasoning = ""
 			lastTurnReasoning = ""
 			continue
-		case "input_image":
+		case "input_image", "input_file":
+			// FORK-ANCHOR: responses-chat-top-level-input-file（二开：顶层 input_file 与 input_image 共用分片转换，不再静默跳过）
 			content, err := chatContentFromSingleResponsesPart(itemType, item)
 			if err != nil {
 				return nil, nil, err
+			}
+			// FORK-ANCHOR: responses-chat-top-level-input-file（二开：顶层空 input_file/input_image 转换返回空串时跳过，不产出 content:"" 的 user 消息）
+			if string(bytesTrimSpace(content)) == `""` {
+				pendingReasoning = ""
+				lastTurnReasoning = ""
+				continue
 			}
 			messages = append(messages, ChatMessage{Role: "user", Content: content})
 			pendingReasoning = ""
@@ -1088,14 +1095,24 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 			if imageURL == "" {
 				imageURL = rawNestedString(part["image_url"], "url")
 			}
-			if imageURL == "" {
+			// FORK-ANCHOR: responses-chat-input-image-file-id（二开：仅带 file_id 的 input_image 不再被丢弃，映射为 image_url.file_id）
+			fileID := rawString(part["file_id"])
+			if imageURL == "" && fileID == "" {
 				continue
 			}
 			hasNonText = true
 			chatParts = append(chatParts, ChatContentPart{
 				Type:     "image_url",
-				ImageURL: &ChatImageURL{URL: imageURL},
+				ImageURL: &ChatImageURL{URL: imageURL, FileID: fileID},
 			})
+		case "input_file":
+			// FORK-ANCHOR: responses-chat-input-file-part（二开：input_file 映射为 Chat file 分片，不再被静默丢弃）
+			file := chatFileFromResponsesPart(part)
+			if file == nil {
+				continue
+			}
+			hasNonText = true
+			chatParts = append(chatParts, ChatContentPart{Type: "file", File: file})
 		}
 	}
 
@@ -1121,12 +1138,38 @@ func chatContentFromSingleResponsesPart(partType string, part map[string]json.Ra
 		if imageURL == "" {
 			imageURL = rawNestedString(part["image_url"], "url")
 		}
+		// FORK-ANCHOR: responses-chat-single-image-file-id（二开：顶层/单分片 input_image 支持 file_id，空图返回空串）
+		fileID := rawString(part["file_id"])
+		if imageURL == "" && fileID == "" {
+			return json.Marshal("")
+		}
 		return json.Marshal([]ChatContentPart{{
 			Type:     "image_url",
-			ImageURL: &ChatImageURL{URL: imageURL},
+			ImageURL: &ChatImageURL{URL: imageURL, FileID: fileID},
 		}})
+	case "input_file":
+		// FORK-ANCHOR: responses-chat-single-input-file（二开：顶层 input_file 映射为 file 分片，空文件返回空串）
+		file := chatFileFromResponsesPart(part)
+		if file == nil {
+			return json.Marshal("")
+		}
+		return json.Marshal([]ChatContentPart{{Type: "file", File: file}})
 	default:
 		return json.Marshal(rawString(part["text"]))
+	}
+}
+
+// FORK-ANCHOR: responses-chat-input-file-part（二开：input_file 的 file_data/file_id 都为空时返回 nil 跳过）
+func chatFileFromResponsesPart(part map[string]json.RawMessage) *ChatFile {
+	fileData := rawString(part["file_data"])
+	fileID := rawString(part["file_id"])
+	if fileData == "" && fileID == "" {
+		return nil
+	}
+	return &ChatFile{
+		Filename: rawString(part["filename"]),
+		FileData: fileData,
+		FileID:   fileID,
 	}
 }
 
@@ -1428,9 +1471,14 @@ func ChatCompletionsResponseToResponses(resp *ChatCompletionsResponse, model str
 		// 与流式一致，只取 index 0 的候选；数组顺序不保证按 index 排列。）
 		choice := pickChoiceZero(resp.Choices)
 		out.Output = chatMessageToResponsesOutput(choice.Message, customTools, functionTools, toolSearch, namespaceTools)
-		if choice.FinishReason == "length" {
+		switch choice.FinishReason {
+		case "length":
 			out.Status = "incomplete"
 			out.IncompleteDetails = &ResponsesIncompleteDetails{Reason: "max_output_tokens"}
+		case "content_filter":
+			// FORK-ANCHOR: cc-responses-bridge-content-filter-terminal（二开：finish_reason=content_filter 映射为 incomplete/content_filter，不再当正常 completed）
+			out.Status = "incomplete"
+			out.IncompleteDetails = &ResponsesIncompleteDetails{Reason: "content_filter"}
 		}
 	}
 	if len(out.Output) == 0 {
@@ -1514,6 +1562,11 @@ func chatMessageToResponsesOutput(message ChatMessage, customTools, functionTool
 	}
 
 	for _, toolCall := range message.ToolCalls {
+		// FORK-ANCHOR: cc-responses-bridge-nonstream-call-id-placeholder（二开：Chat 工具调用缺 id 时生成占位 call_id，避免 Responses 必填 call_id 被 omitempty 吞掉）
+		callID := toolCall.ID
+		if callID == "" {
+			callID = generateItemID()
+		}
 		arguments := toolCall.Function.Arguments
 		if strings.TrimSpace(arguments) == "" {
 			arguments = "{}"
@@ -1526,7 +1579,7 @@ func chatMessageToResponsesOutput(message ChatMessage, customTools, functionTool
 			outputs = append(outputs, ResponsesOutput{
 				Type:      "custom_tool_call",
 				ID:        generateItemID(),
-				CallID:    toolCall.ID,
+				CallID:    callID,
 				Name:      customName,
 				Namespace: namespace,
 				Input:     extractCustomToolCallInput(arguments),
@@ -1538,7 +1591,7 @@ func chatMessageToResponsesOutput(message ChatMessage, customTools, functionTool
 			outputs = append(outputs, ResponsesOutput{
 				Type:      "tool_search_call",
 				ID:        generateItemID(),
-				CallID:    toolCall.ID,
+				CallID:    callID,
 				Arguments: arguments,
 				Status:    "completed",
 			})
@@ -1555,7 +1608,7 @@ func chatMessageToResponsesOutput(message ChatMessage, customTools, functionTool
 			outputs = append(outputs, ResponsesOutput{
 				Type:      "function_call",
 				ID:        generateItemID(),
-				CallID:    toolCall.ID,
+				CallID:    callID,
 				Name:      ns.Name,
 				Namespace: ns.Namespace,
 				Arguments: arguments,
@@ -1566,7 +1619,7 @@ func chatMessageToResponsesOutput(message ChatMessage, customTools, functionTool
 		outputs = append(outputs, ResponsesOutput{
 			Type:      "function_call",
 			ID:        generateItemID(),
-			CallID:    toolCall.ID,
+			CallID:    callID,
 			Name:      toolCall.Function.Name,
 			Arguments: arguments,
 			Status:    "completed",
@@ -2031,10 +2084,16 @@ func FinalizeChatCompletionsResponsesStream(state *ChatCompletionsToResponsesStr
 	eventType := "response.completed"
 	status := "completed"
 	var incompleteDetails *ResponsesIncompleteDetails
-	if state.FinishReason == "length" {
+	switch state.FinishReason {
+	case "length":
 		eventType = "response.incomplete"
 		status = "incomplete"
 		incompleteDetails = &ResponsesIncompleteDetails{Reason: "max_output_tokens"}
+	case "content_filter":
+		// FORK-ANCHOR: cc-responses-bridge-stream-content-filter-terminal（二开：content_filter 同样以 response.incomplete + content_filter 收尾）
+		eventType = "response.incomplete"
+		status = "incomplete"
+		incompleteDetails = &ResponsesIncompleteDetails{Reason: "content_filter"}
 	}
 
 	state.CompletedSent = true
@@ -2446,7 +2505,7 @@ func closeChatToolItems(state *ChatCompletionsToResponsesStreamState) []Response
 
 // FORK-ANCHOR: cc-responses-bridge-chat-output-index-order（二开：终止输出的
 // output 数组按已分配的 output_index 排序，保证正文晚于工具调用到达时数组位置
-// 与流事件里的 output_index 一致；未流式打开过的迟到推理仍排在前面。）
+// 与流事件里的 output_index 一致。）
 func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutput {
 	type outputEntry struct {
 		outputIndex int
@@ -2454,17 +2513,15 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 	}
 	var entries []outputEntry
 	// 只有空白的占位推理不产出 reasoning 项。
-	if strings.TrimSpace(state.Reasoning.String()) != "" {
-		// 未以 output_item 流式发出过的迟到思考没有分配 output_index，保持在最前。
-		outputIndex := -1
-		if state.ReasoningItemID != "" {
-			outputIndex = state.ReasoningIndex
-		}
+	// FORK-ANCHOR: responses-chat-late-reasoning-omit-from-output（二开：只有已以 output_item
+	// 流式发出并分配了 output_index 的 reasoning 项才进入 completed.output；从未流式打开的
+	// 迟到推理不进入终止输出，避免与流内 output_index 冲突，文本仍保留在 state.Reasoning。）
+	if strings.TrimSpace(state.Reasoning.String()) != "" && state.ReasoningItemID != "" {
 		// FORK-ANCHOR: responses-chat-completed-reasoning-item-id（二开：completed.output
 		// 的 reasoning 项沿用流事件里的 ReasoningItemID，不再重新生成。）
-		entries = append(entries, outputEntry{outputIndex: outputIndex, output: ResponsesOutput{
+		entries = append(entries, outputEntry{outputIndex: state.ReasoningIndex, output: ResponsesOutput{
 			Type: "reasoning",
-			ID:   nonEmpty(state.ReasoningItemID, generateItemID()),
+			ID:   state.ReasoningItemID,
 			Summary: []ResponsesSummary{{
 				Type: "summary_text",
 				Text: state.Reasoning.String(),

@@ -7,10 +7,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// issue #7859：input_audio 不能在 Chat → Responses 转换时被静默丢弃。
-// 音频以 audio/<format> 的 data URI 转成 input_image，走 Gemini/Antigravity
-// 的 inline data 链路。
-func TestChatCompletionsToResponsesPreservesInputAudio(t *testing.T) {
+// Responses 协议没有 input_audio，也不接受 data:audio 伪装成的 input_image：
+// Chat → Responses 转换应直接丢弃该分片，而不是把它伪装成 input_image。
+func TestChatCompletionsToResponsesDropsInputAudio(t *testing.T) {
 	var req ChatCompletionsRequest
 	require.NoError(t, json.Unmarshal([]byte(`{
 		"model":"gemini-3.7-flash-high",
@@ -23,8 +22,9 @@ func TestChatCompletionsToResponsesPreservesInputAudio(t *testing.T) {
 	out, err := ChatCompletionsToResponses(&req)
 	require.NoError(t, err)
 	input := string(out.Input)
-	require.Contains(t, input, `"type":"input_image"`)
-	require.Contains(t, input, `"image_url":"data:audio/ogg;base64,QUJD"`)
+	require.NotContains(t, input, `"type":"input_image"`)
+	require.NotContains(t, input, `data:audio/`)
+	require.Contains(t, input, `"text":"Transcribe this audio:"`)
 }
 
 func TestChatCompletionsToResponsesSkipsEmptyInputAudio(t *testing.T) {
@@ -40,4 +40,6 @@ func TestChatCompletionsToResponsesSkipsEmptyInputAudio(t *testing.T) {
 	out, err := ChatCompletionsToResponses(&req)
 	require.NoError(t, err)
 	require.NotContains(t, string(out.Input), "input_image")
+	require.NotContains(t, string(out.Input), "input_audio")
+	require.NotContains(t, string(out.Input), "data:audio/")
 }

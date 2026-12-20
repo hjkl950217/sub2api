@@ -79,8 +79,9 @@ func TestStream_LateReasoningAfterToolCallDoesNotOpenNewItem(t *testing.T) {
 	require.Equal(t, 1, functionItems, "the function call item must still be streamed")
 	require.JSONEq(t, `{"command":"ls /tmp"}`, argsDone)
 
-	// The text is not dropped: it still lands on the response object, which
-	// lists reasoning first just like a well-ordered stream does.
+	// Late reasoning never opened a reasoning output item, so it must not appear
+	// in response.completed.output: the streamed function_call already owns
+	// output_index 0. Output stays aligned with the streamed item order.
 	var completed *ResponsesResponse
 	for i := range events {
 		if events[i].Type == "response.completed" {
@@ -88,10 +89,11 @@ func TestStream_LateReasoningAfterToolCallDoesNotOpenNewItem(t *testing.T) {
 		}
 	}
 	require.NotNil(t, completed)
-	require.NotEmpty(t, completed.Output)
-	require.Equal(t, "reasoning", completed.Output[0].Type)
-	require.Len(t, completed.Output[0].Summary, 1)
-	require.Equal(t, "thinking late...", completed.Output[0].Summary[0].Text)
+	require.Len(t, completed.Output, 1)
+	require.Equal(t, "function_call", completed.Output[0].Type)
+	require.Equal(t, "call_x1", completed.Output[0].CallID)
+	require.Equal(t, "exec", completed.Output[0].Name)
+	require.JSONEq(t, `{"command":"ls /tmp"}`, completed.Output[0].Arguments)
 }
 
 // TestStream_ReasoningBeforeToolCallKeepsItemOrder is the regression guard for
@@ -134,4 +136,10 @@ func TestStream_LateReasoningAfterContentDoesNotOpenNewItem(t *testing.T) {
 		}
 	}
 	require.Zero(t, reasoningItems)
+	for _, e := range events {
+		if e.Type == "response.completed" && e.Response != nil {
+			require.Len(t, e.Response.Output, 1)
+			require.Equal(t, "message", e.Response.Output[0].Type)
+		}
+	}
 }

@@ -324,15 +324,17 @@ func TestNormalizeOpenAIResponsesLegacyIngressKeepsChatContentParts(t *testing.T
 	normalized, changed, err := normalizeOpenAIResponsesLegacyIngress(body)
 	require.NoError(t, err)
 	require.True(t, changed)
-	require.Equal(t, int64(4), gjson.GetBytes(normalized, "input.0.content.#").Int(), "%s", normalized)
+	require.Equal(t, int64(3), gjson.GetBytes(normalized, "input.0.content.#").Int(), "%s", normalized)
 	require.Equal(t, "input_image", gjson.GetBytes(normalized, "input.0.content.0.type").String())
 	require.Equal(t, "https://example.com/a.png", gjson.GetBytes(normalized, "input.0.content.0.image_url").String())
 	require.Equal(t, "input_file", gjson.GetBytes(normalized, "input.0.content.1.type").String())
 	require.Equal(t, "a.pdf", gjson.GetBytes(normalized, "input.0.content.1.filename").String())
-	require.Equal(t, "input_image", gjson.GetBytes(normalized, "input.0.content.2.type").String())
-	require.Equal(t, "data:audio/wav;base64,AAAA", gjson.GetBytes(normalized, "input.0.content.2.image_url").String())
-	require.Equal(t, "input_text", gjson.GetBytes(normalized, "input.0.content.3.type").String())
-	require.Equal(t, "hi", gjson.GetBytes(normalized, "input.0.content.3.text").String())
+	require.Equal(t, "input_text", gjson.GetBytes(normalized, "input.0.content.2.type").String())
+	require.Equal(t, "hi", gjson.GetBytes(normalized, "input.0.content.2.text").String())
+	for _, part := range gjson.GetBytes(normalized, "input.0.content").Array() {
+		require.NotContains(t, part.Get("image_url").String(), "data:audio/", "input_audio must not be disguised as an input_image")
+		require.NotEqual(t, "input_audio", part.Get("type").String())
+	}
 }
 
 func TestNormalizeOpenAIResponsesLegacyIngressKeepsPromptAliasAndDropsCommands(t *testing.T) {

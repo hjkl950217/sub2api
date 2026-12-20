@@ -162,7 +162,19 @@ func convertChatMessagesToResponsesInput(model string, msgs []ChatMessage) ([]Re
 			// FORK-ANCHOR: tool-result-claim-explicit-id（二开：显式带 tool_call_id 的结果也要标记已领取，
 			// 避免后续缺失 id 的 tool 结果复用同一个 call_id）
 			if m.ToolCallID == "" {
-				m.ToolCallID = callIDs.claim(m.Name)
+				if claimed := callIDs.claim(m.Name); claimed != "" {
+					m.ToolCallID = claimed
+				} else {
+					// FORK-ANCHOR: chat-orphan-tool-result-pair（二开：无法领取前置调用的孤立 function 结果
+					// 合成配对 function_call，避免产出无 call_id 或与前置调用对不上的 function_call_output）
+					callID := callIDs.assignUnmatched()
+					callName := strings.TrimSpace(m.Name)
+					if callName == "" && m.FunctionCall != nil {
+						callName = strings.TrimSpace(m.FunctionCall.Name)
+					}
+					out = append(out, orphanToolResultCallItem(callID, callName))
+					m.ToolCallID = callID
+				}
 			} else {
 				callIDs.markClaimed(m.ToolCallID)
 			}
@@ -172,7 +184,15 @@ func convertChatMessagesToResponsesInput(model string, msgs []ChatMessage) ([]Re
 			if m.ToolCallID == "" {
 				// A tool result without tool_call_id is paired by name first and by
 				// call order otherwise, mirroring the legacy function path.
-				m.ToolCallID = callIDs.claimTool(m.Name)
+				if claimed := callIDs.claimTool(m.Name); claimed != "" {
+					m.ToolCallID = claimed
+				} else {
+					// FORK-ANCHOR: chat-orphan-tool-result-pair（二开：无前置调用的孤立 tool 结果
+					// 同样合成配对 function_call，保证所有 function_call_output 都有非空 call_id）
+					callID := callIDs.assignUnmatched()
+					out = append(out, orphanToolResultCallItem(callID, m.Name))
+					m.ToolCallID = callID
+				}
 			} else {
 				callIDs.markClaimed(m.ToolCallID)
 			}
@@ -196,12 +216,14 @@ func convertChatMessagesToResponsesInput(model string, msgs []ChatMessage) ([]Re
 // replayed history converts to the same input, and skip IDs already used by
 // tool_calls in the same conversation.
 type legacyFunctionCallIDs struct {
-	msgs    []ChatMessage
-	used    map[string]bool
-	next    int
-	pending map[string][]string
-	order   []string
-	claimed map[string]bool
+	msgs []ChatMessage
+	used map[string]bool
+	next int
+	// FORK-ANCHOR: chat-orphan-tool-result-pair（二开：为无前置调用的孤立结果分配确定性 call_legacy_unmatched_N）
+	unmatchedNext int
+	pending       map[string][]string
+	order         []string
+	claimed       map[string]bool
 }
 
 func (ids *legacyFunctionCallIDs) init() {
@@ -294,6 +316,36 @@ func (ids *legacyFunctionCallIDs) claimTool(name string) string {
 		return id
 	}
 	return ""
+}
+
+// FORK-ANCHOR: chat-orphan-tool-result-pair（二开：为无前置调用的孤立结果分配确定性且避开已用 ID 的 call_id）
+func (ids *legacyFunctionCallIDs) assignUnmatched() string {
+	ids.init()
+	var id string
+	for {
+		ids.unmatchedNext++
+		id = fmt.Sprintf("call_legacy_unmatched_%d", ids.unmatchedNext)
+		if !ids.used[id] {
+			break
+		}
+	}
+	ids.used[id] = true
+	ids.claimed[id] = true
+	return id
+}
+
+// FORK-ANCHOR: chat-orphan-tool-result-pair（二开：合成孤立结果的前置 function_call 输入项）
+func orphanToolResultCallItem(callID, name string) ResponsesInputItem {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = "unknown_tool"
+	}
+	return ResponsesInputItem{
+		Type:      "function_call",
+		CallID:    callID,
+		Name:      name,
+		Arguments: "{}",
+	}
 }
 
 // chatMessageToResponsesItems converts a single ChatMessage into one or more
@@ -1138,7 +1190,8 @@ func chatToolToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
 // chatFunctionToResponses converts a legacy function result message
 // (role=function) into a function_call_output item. ToolCallID holds the ID
 // assigned to the matching legacy call (see legacyFunctionCallIDs); without a
-// matching call the Name field is used as call_id.
+// matching call a paired function_call with a deterministic call_id is
+// synthesized upstream (see convertChatMessagesToResponsesInput).
 func chatFunctionToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
 	output, outputRaw, err := chatToolResultOutput(m.Content)
 	if err != nil {
@@ -1300,22 +1353,8 @@ func convertChatContentPartsToResponses(parts []ChatContentPart) []ResponsesCont
 				})
 			}
 		case "input_audio":
-			// FORK-ANCHOR: chat-input-audio-bridge
-			// OpenAI 的 input_audio 在 Responses 协议里没有对应类型。音频输入目前
-			// 只在 Gemini/Antigravity 链路可用，而该链路会把带 audio/* MIME 的
-			// data URI 作为 inline data 下发，因此这里转成 input_image 保留载荷，
-			// 避免静默丢弃（issue #7859）。
-			if p.InputAudio != nil && strings.TrimSpace(p.InputAudio.Data) != "" {
-				format := strings.ToLower(strings.TrimSpace(p.InputAudio.Format))
-				if format == "" {
-					format = "wav"
-				}
-				responseParts = append(responseParts, ResponsesContentPart{
-					PromptCacheBreakpoint: p.PromptCacheBreakpoint,
-					Type:                  "input_image",
-					ImageURL:              "data:audio/" + format + ";base64," + p.InputAudio.Data,
-				})
-			}
+			// FORK-ANCHOR: chat-input-audio-drop（二开：Responses 协议没有 input_audio，
+			// 不再伪装成 data:audio/* 的 input_image 发给 Responses 上游；直接丢弃该分片）
 		}
 	}
 	return responseParts
