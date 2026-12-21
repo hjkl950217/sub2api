@@ -1030,10 +1030,14 @@ func applyAnthropicBufferedInputDelta(
 			tracked = &anthropicBufferedToolInputs{}
 			inputs[idx] = tracked
 		}
-		tracked.sawJSON = true
-		// 有真实 delta 时丢弃 start 内联种子，避免两份完整 JSON 拼接。
-		seed := json.RawMessage(nil)
-		finalResp.Content[idx].Input = appendRawJSON(seed, event.Delta.PartialJSON)
+		if tracked.sawJSON {
+			// 同一块后续分片必须追加在已累计值之后，否则只剩最后一个分片。
+			finalResp.Content[idx].Input = appendRawJSON(finalResp.Content[idx].Input, event.Delta.PartialJSON)
+		} else {
+			tracked.sawJSON = true
+			// 有真实 delta 时丢弃 start 内联种子，避免两份完整 JSON 拼接。
+			finalResp.Content[idx].Input = json.RawMessage(event.Delta.PartialJSON)
+		}
 	default:
 		// 其他 delta 与缓冲组装无关。
 	}

@@ -141,7 +141,9 @@ func TestHandleCCStreamingFromNativeAnthropic_PingFlushesImmediately(t *testing.
 	ping()
 	ping()
 	send("message_start", `{"type":"message_start","message":{"id":"msg_ping","role":"assistant","content":[],"usage":{"input_tokens":10}}}`)
-	send("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+	// FORK-ANCHOR: cc-native-ping-lazy-text-flush-test（二开：text 块懒开——content_block_start
+	// 不再产出 Responses 事件，也不触发 flush，改为与 message_delta 一样 write，不等待 flush）
+	write("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
 	send("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}`)
 	require.Contains(t, body, `"content":"hello"`)
 	ping()
