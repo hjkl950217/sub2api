@@ -25,7 +25,7 @@ var (
 // messages history first and the native input after it; only an input shape
 // that cannot be merged keeps native input and drops the messages alias.
 func normalizeOpenAIResponsesLegacyIngress(body []byte) ([]byte, bool, error) {
-	return normalizeOpenAIResponsesLegacyIngressWithModel(nil, "", body)
+	return normalizeOpenAIResponsesLegacyIngressWithConfig(nil, body)
 }
 
 func normalizeOpenAIResponsesLegacyIngressWithConfig(cfg *config.Config, body []byte) ([]byte, bool, error) {

@@ -1601,14 +1601,14 @@ func dropSummaryOnlyReasoningResponsesInput(input json.RawMessage) (json.RawMess
 		return input, false, nil
 	}
 	var buf bytes.Buffer
-	buf.WriteByte('[')
+	_ = buf.WriteByte('[')
 	for i, item := range kept {
 		if i > 0 {
-			buf.WriteByte(',')
+			_ = buf.WriteByte(',')
 		}
-		buf.Write(item)
+		_, _ = buf.Write(item)
 	}
-	buf.WriteByte(']')
+	_ = buf.WriteByte(']')
 	return json.RawMessage(buf.Bytes()), true, nil
 }
 

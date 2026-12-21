@@ -421,9 +421,9 @@ func TestCMTextGuardMultiTextBlockTags(t *testing.T) {
 		for _, evt := range out {
 			switch evt.Type {
 			case "response.output_text.delta":
-				t.WriteString(evt.Delta)
+				_, _ = t.WriteString(evt.Delta)
 			case "response.reasoning_summary_text.delta":
-				s.WriteString(evt.Delta)
+				_, _ = s.WriteString(evt.Delta)
 			}
 		}
 		return t.String(), s.String()
@@ -474,9 +474,9 @@ func TestCMTextGuardFinishRestoresLineStart(t *testing.T) {
 	for _, span := range second {
 		switch span.Kind {
 		case ccTextSpanThinking:
-			think.WriteString(span.Text)
+			_, _ = think.WriteString(span.Text)
 		case ccTextSpanText:
-			text.WriteString(span.Text)
+			_, _ = text.WriteString(span.Text)
 		}
 	}
 	require.Equal(t, "b", think.String(), "finish 后继续到来的文本块首行标签仍应被识别")
@@ -508,9 +508,9 @@ func TestCMDuplicateReasoningEqualDoesNotLeak(t *testing.T) {
 	for _, evt := range cToR {
 		switch evt.Type {
 		case "response.output_text.delta":
-			textDelta.WriteString(evt.Delta)
+			_, _ = textDelta.WriteString(evt.Delta)
 		case "response.reasoning_summary_text.delta":
-			reasoningDelta.WriteString(evt.Delta)
+			_, _ = reasoningDelta.WriteString(evt.Delta)
 		}
 	}
 	require.Equal(t, " answer", textDelta.String())
@@ -554,7 +554,7 @@ func TestCMDuplicateReasoningEqualHoldDoesNotLeak(t *testing.T) {
 			var textDelta strings.Builder
 			for _, evt := range cToR {
 				if evt.Type == "response.output_text.delta" {
-					textDelta.WriteString(evt.Delta)
+					_, _ = textDelta.WriteString(evt.Delta)
 				}
 			}
 			require.Equal(t, " answer", textDelta.String())
@@ -579,7 +579,7 @@ func TestCMDuplicateReasoningEqualHoldDoesNotLeak(t *testing.T) {
 		var textDelta strings.Builder
 		for _, evt := range cToR {
 			if evt.Type == "response.output_text.delta" {
-				textDelta.WriteString(evt.Delta)
+				_, _ = textDelta.WriteString(evt.Delta)
 			}
 		}
 		require.Equal(t, "X", textDelta.String())

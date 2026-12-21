@@ -532,7 +532,7 @@ func (a *anthropicSSEFrameAccumulator) addLine(line string) (event, payload stri
 		a.dataLines = append(a.dataLines, data)
 		return "", "", false
 	}
-	if name, isEvent := extractOpenAISSEEventLine(line); isEvent {
+	if name, isEvent := parseAnthropicSSEField(line, "event"); isEvent {
 		a.eventName = name
 		return "", "", false
 	}
@@ -1008,11 +1008,9 @@ func applyAnthropicBufferedInputDelta(
 	if finalResp == nil || event == nil || event.Delta == nil {
 		return false
 	}
-	idx := -1
+	idx := fallbackIdx
 	if event.Index != nil {
 		idx = *event.Index
-	} else {
-		idx = fallbackIdx
 	}
 	if idx < 0 || idx >= len(finalResp.Content) {
 		return false
