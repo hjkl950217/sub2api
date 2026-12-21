@@ -83,13 +83,14 @@ func TestCCBufferedAnthropicSignatureDelta_AssemblesThinkingEnvelope(t *testing.
 		Model:   model,
 		Content: []apicompat.AnthropicContentBlock{{Type: "thinking"}},
 	}
+	toolInputs := make(map[int]*anthropicBufferedToolInputs)
 	idx := 0
-	applyAnthropicBufferedContentDelta(finalResp, &apicompat.AnthropicStreamEvent{
+	applyAnthropicBufferedContentDelta(finalResp, toolInputs, &apicompat.AnthropicStreamEvent{
 		Type:  "content_block_delta",
 		Index: &idx,
 		Delta: &apicompat.AnthropicDelta{Type: "thinking_delta", Thinking: "plan"},
 	})
-	applyAnthropicBufferedContentDelta(finalResp, &apicompat.AnthropicStreamEvent{
+	applyAnthropicBufferedContentDelta(finalResp, toolInputs, &apicompat.AnthropicStreamEvent{
 		Type:  "content_block_delta",
 		Index: &idx,
 		Delta: &apicompat.AnthropicDelta{Type: "signature_delta", Signature: "signed"},

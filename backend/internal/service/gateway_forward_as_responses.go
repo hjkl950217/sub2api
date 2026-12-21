@@ -493,6 +493,48 @@ func parseAnthropicSSEField(line, field string) (string, bool) {
 	return strings.TrimSpace(strings.TrimPrefix(line, prefix)), true
 }
 
+// FORK-ANCHOR: forward-as-responses-frame-accumulator（二开：网关 Anthropic→Responses 路径改为按完整
+// SSE 帧累积，与 native 路径一致——帧内接受任意顺序 event/data 行、多行 data 以 \n 拼接、忽略注释/id/retry，
+// 不再丢弃帧 event 名、也不再整帧跳过只有 data 没有 event 的帧）
+// anthropicSSEFrameAccumulator 以真正空行（去尾部 \r 后为空）为帧边界累积 SSE 帧。
+type anthropicSSEFrameAccumulator struct {
+	eventName string
+	dataLines []string
+}
+
+// addLine 吸收一行；返回 ok=true 表示一个完整帧到达，此时 event 为帧 event 名、
+// payload 为拼接后的 data（多行以换行连接）。
+func (a *anthropicSSEFrameAccumulator) addLine(line string) (event, payload string, ok bool) {
+	if strings.TrimRight(line, "\r") == "" {
+		return a.flush()
+	}
+	if strings.HasPrefix(line, ":") {
+		// 注释/心跳行。
+		return "", "", false
+	}
+	if data, isData := extractOpenAISSEDataLine(line); isData {
+		a.dataLines = append(a.dataLines, data)
+		return "", "", false
+	}
+	if name, isEvent := extractOpenAISSEEventLine(line); isEvent {
+		a.eventName = name
+		return "", "", false
+	}
+	// id:/retry: 等其他字段与事件负载无关，忽略。
+	return "", "", false
+}
+
+// flush 在没有帧边界收尾时释放尚未派发的帧（流自然结束）。
+func (a *anthropicSSEFrameAccumulator) flush() (event, payload string, ok bool) {
+	if len(a.dataLines) == 0 && a.eventName == "" {
+		return "", "", false
+	}
+	event, payload = a.eventName, strings.Join(a.dataLines, "\n")
+	a.eventName = ""
+	a.dataLines = nil
+	return event, payload, true
+}
+
 // handleResponsesBufferedStreamingResponse reads all Anthropic SSE events from
 // the upstream streaming response, assembles them into a complete Anthropic
 // response, converts to Responses API JSON format, and writes it to the client.
@@ -521,22 +563,19 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	var usage ClaudeUsage
 	sawMessageStop := false
 	streamStatus := &anthropicCompatStream{body: resp.Body}
+	// FORK-ANCHOR: responses-anthropic-buffered-tool-seed（二开：缓冲组装的工具参数种子与 delta 状态）
+	toolInputs := make(map[int]*anthropicBufferedToolInputs)
 
-	for scanner.Scan() {
-		line := scanner.Text()
-		eventType, ok := parseAnthropicSSEField(line, "event")
-		if !ok {
-			continue
+	// FORK-ANCHOR: forward-as-responses-frame-accumulator（二开：按完整 SSE 帧累积，补回帧 event 名与 data-only 帧）
+	frames := &anthropicSSEFrameAccumulator{}
+	handleFrame := func(eventType, payload string) bool {
+		if payload == "" {
+			return true
 		}
-
-		// Read the data line
-		if !scanner.Scan() {
-			break
-		}
-		dataLine := scanner.Text()
-		payload, ok := parseAnthropicSSEField(dataLine, "data")
-		if !ok {
-			continue
+		// data:[DONE] 视为正常终止。
+		if strings.TrimSpace(payload) == "[DONE]" {
+			sawMessageStop = true
+			return false
 		}
 
 		var event apicompat.AnthropicStreamEvent
@@ -546,13 +585,17 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 				zap.String("request_id", requestID),
 				zap.String("event_type", eventType),
 			)
-			continue
+			return true
+		}
+		// FORK-ANCHOR: forward-as-responses-frame-accumulator（二开：payload 缺 type 时用帧 event 名回填）
+		if event.Type == "" {
+			event.Type = eventType
 		}
 
 		observer.ObserveAnthropic([]byte(payload))
 		streamStatus.observe(&event, payload)
 		if streamStatus.upstreamErrType != "" {
-			break
+			return false
 		}
 
 		// message_start carries the initial response structure
@@ -577,21 +620,34 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		// Accumulate content blocks
 		if event.Type == "content_block_start" && event.ContentBlock != nil && finalResp != nil {
 			finalResp.Content = append(finalResp.Content, *event.ContentBlock)
-		}
-		if event.Type == "content_block_delta" && event.Delta != nil && finalResp != nil && event.Index != nil {
-			idx := *event.Index
-			if idx >= 0 && idx < len(finalResp.Content) {
-				switch event.Delta.Type {
-				case "text_delta":
-					finalResp.Content[idx].Text += event.Delta.Text
-				case "thinking_delta":
-					finalResp.Content[idx].Thinking += event.Delta.Thinking
-				case "signature_delta":
-					finalResp.Content[idx].Signature += event.Delta.Signature
-				case "input_json_delta":
-					finalResp.Content[idx].Input = appendRawJSON(finalResp.Content[idx].Input, event.Delta.PartialJSON)
-				}
+			// FORK-ANCHOR: responses-anthropic-buffered-tool-seed（二开：记录 content_block_start 内联工具参数种子）
+			if event.ContentBlock.Type == "tool_use" {
+				idx := len(finalResp.Content) - 1
+				toolInputs[idx] = &anthropicBufferedToolInputs{seed: event.ContentBlock.Input}
 			}
+		}
+		if event.Type == "content_block_delta" && event.Delta != nil && finalResp != nil {
+			// FORK-ANCHOR: responses-anthropic-buffered-tool-missing-index（二开：缺 index 的 delta 回退到唯一在开块；有 delta 时 deltas 胜出丢弃种子）
+			fallbackIdx := -1
+			if event.Index == nil && len(finalResp.Content) == 1 {
+				fallbackIdx = 0
+			}
+			applyAnthropicBufferedInputDelta(finalResp, toolInputs, &event, fallbackIdx)
+		}
+		return true
+	}
+
+	for scanner.Scan() {
+		if eventType, payload, ok := frames.addLine(scanner.Text()); ok {
+			if !handleFrame(eventType, payload) {
+				break
+			}
+		}
+	}
+	// 帧尾没有空行收尾时释放最后一个帧。
+	if streamStatus.upstreamErrType == "" && !sawMessageStop {
+		if eventType, payload, ok := frames.flush(); ok {
+			handleFrame(eventType, payload)
 		}
 	}
 
@@ -646,6 +702,9 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 
 	// Update usage from accumulated delta
 	normalizeAnthropicEventUsageForResponses(&apicompat.AnthropicStreamEvent{Message: finalResp}, usage)
+
+	// FORK-ANCHOR: responses-anthropic-buffered-tool-seed（二开：写回前把工具参数结算成合法 JSON）
+	finalizeAnthropicBufferedToolInputs(finalResp, toolInputs)
 
 	// Convert to Responses format
 	if isClaude55SignedThinkingModel(mappedModel) {
@@ -826,24 +885,16 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	}
 
 	// Read Anthropic SSE events
-	for {
-		line, ok := stream.nextLine()
-		if !ok {
-			break
+	// FORK-ANCHOR: forward-as-responses-frame-accumulator（二开：流式路径同样按完整 SSE 帧累积，
+	// 补回帧 event 名与 data-only 帧；payload 缺 type 时用帧 event 名回填）
+	frames := &anthropicSSEFrameAccumulator{}
+	handleFrame := func(eventType, payload string) bool {
+		if payload == "" {
+			return true
 		}
-		eventType, ok := parseAnthropicSSEField(line, "event")
-		if !ok {
-			continue
-		}
-
-		// Read data line
-		dataLine, ok := stream.nextLine()
-		if !ok {
-			break
-		}
-		payload, ok := parseAnthropicSSEField(dataLine, "data")
-		if !ok {
-			continue
+		if strings.TrimSpace(payload) == "[DONE]" {
+			stream.markTerminal()
+			return false
 		}
 
 		var restored [2][]byte
@@ -853,9 +904,9 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		} else {
 			n = toolNameRestorer.restoreInto(streamEventBytes(payload), &restored)
 		}
-		for _, payload := range restored[:n] {
+		for _, restoredPayload := range restored[:n] {
 			var event apicompat.AnthropicStreamEvent
-			if err := json.Unmarshal(payload, &event); err != nil {
+			if err := json.Unmarshal(restoredPayload, &event); err != nil {
 				logger.L().Warn("forward_as_responses stream: failed to parse event",
 					zap.Error(err),
 					zap.String("request_id", requestID),
@@ -863,16 +914,39 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 				)
 				continue
 			}
+			// FORK-ANCHOR: forward-as-responses-frame-accumulator（二开：payload 缺 type 时用帧 event 名回填）
+			if event.Type == "" {
+				event.Type = eventType
+			}
 
-			observer.ObserveAnthropic(payload)
-			stream.observe(&event, string(payload))
+			observer.ObserveAnthropic(restoredPayload)
+			stream.observe(&event, string(restoredPayload))
 			if stream.upstreamErrType != "" {
-				break
+				return false
 			}
 			processEvent(&event)
 		}
-		if stream.upstreamErrType != "" {
+		return stream.upstreamErrType == ""
+	}
+
+	for {
+		line, ok := stream.nextLine()
+		if !ok {
 			break
+		}
+		if eventType, payload, isFrame := frames.addLine(line); isFrame {
+			if !handleFrame(eventType, payload) {
+				break
+			}
+		}
+	}
+	// 帧尾没有空行收尾时释放最后一个帧。
+	// FORK-ANCHOR: forward-as-responses-frame-accumulator（二开：帧尾 flush 不能因 sawTerminal 提前置位而跳过——
+	// message_delta 的 stop_reason 会先置 sawTerminal，此时末尾 message_stop 帧还在累积器里，跳过 flush 会让
+	// 终态由 finalizeStream 合成并绕过 clientToolRestorer，工具名与 call_id 还原失效。累积器为空时 flush 无输出。）
+	if stream.upstreamErrType == "" {
+		if eventType, payload, isFrame := frames.flush(); isFrame {
+			handleFrame(eventType, payload)
 		}
 	}
 
@@ -893,15 +967,146 @@ func appendRawJSON(existing json.RawMessage, fragment string) json.RawMessage {
 	return json.RawMessage(string(existing) + fragment)
 }
 
+// FORK-ANCHOR: responses-anthropic-buffered-tool-seed（二开：非流式缓冲组装复用流式转换器的
+// 种子规则——content_block_start 内联 input 只在没有 input_json_delta 时采用，有 delta 时
+// 以 delta 为准，避免把两份完整 JSON 字符串拼接成非法 arguments）
+// anthropicBufferedToolInputs 记录非流式缓冲组装中每个 content block 的
+// content_block_start 内联 input 种子与是否收到过 input_json_delta。
+type anthropicBufferedToolInputs struct {
+	seed    json.RawMessage
+	sawJSON bool
+}
+
+// applyAnthropicBufferedInputDelta 把非流式的 content_block_delta 累加到正在组装的
+// Anthropic 响应。与流式转换器一致：有 delta 时丢弃 start 内联种子（deltas 胜出），
+// 缺 index 的 delta 在有唯一在开块时回退应用到该块，不再整条丢弃。
+//
+// FORK-ANCHOR: responses-anthropic-buffered-tool-seed（二开：种子与 delta 二选一，缺 index 的 delta 回退到唯一在开块）
+// FORK-ANCHOR: responses-anthropic-buffered-tool-missing-index（二开：缓冲路径缺 index 的 delta 回退应用到唯一在开块）
+func applyAnthropicBufferedInputDelta(
+	finalResp *apicompat.AnthropicResponse,
+	inputs map[int]*anthropicBufferedToolInputs,
+	event *apicompat.AnthropicStreamEvent,
+	fallbackIdx int,
+) (handled bool) {
+	if finalResp == nil || event == nil || event.Delta == nil {
+		return false
+	}
+	idx := -1
+	if event.Index != nil {
+		idx = *event.Index
+	} else {
+		idx = fallbackIdx
+	}
+	if idx < 0 || idx >= len(finalResp.Content) {
+		return false
+	}
+	switch event.Delta.Type {
+	case "text_delta":
+		finalResp.Content[idx].Text += event.Delta.Text
+	case "thinking_delta":
+		finalResp.Content[idx].Thinking += event.Delta.Thinking
+	case "signature_delta":
+		finalResp.Content[idx].Signature += event.Delta.Signature
+	case "input_json_delta":
+		tracked := inputs[idx]
+		if tracked == nil {
+			tracked = &anthropicBufferedToolInputs{}
+			inputs[idx] = tracked
+		}
+		tracked.sawJSON = true
+		// 有真实 delta 时丢弃 start 内联种子，避免两份完整 JSON 拼接。
+		seed := json.RawMessage(nil)
+		finalResp.Content[idx].Input = appendRawJSON(seed, event.Delta.PartialJSON)
+	default:
+		// 其他 delta 与缓冲组装无关。
+	}
+	return true
+}
+
+// finalizeAnthropicBufferedToolInputs 在缓冲组装结束后把每个 tool_use 块的
+// input 结算成合法 JSON：有 delta 的拼接结果过 RepairResponsesToolArguments；
+// 从未收到 delta 的用 content_block_start 内联参数作种子，空则 "{}"。
+//
+// FORK-ANCHOR: responses-anthropic-buffered-tool-seed（二开：缓冲组装写回前把 arguments 修复成合法 JSON）
+func finalizeAnthropicBufferedToolInputs(finalResp *apicompat.AnthropicResponse, inputs map[int]*anthropicBufferedToolInputs) {
+	if finalResp == nil {
+		return
+	}
+	for idx := range finalResp.Content {
+		block := &finalResp.Content[idx]
+		if block.Type != "tool_use" {
+			continue
+		}
+		tracked := inputs[idx]
+		if tracked != nil && tracked.sawJSON {
+			block.Input = json.RawMessage(apicompat.RepairResponsesToolArguments(string(block.Input)))
+			continue
+		}
+		// 没有 delta：使用 content_block_start 内联 input 作为种子。
+		var seed json.RawMessage
+		if tracked != nil {
+			seed = tracked.seed
+		}
+		if seed == nil {
+			seed = block.Input
+		}
+		if len(seed) == 0 {
+			block.Input = json.RawMessage("{}")
+			continue
+		}
+		block.Input = json.RawMessage(apicompat.RepairResponsesToolArguments(string(seed)))
+	}
+}
+
 // writeResponsesError writes an error response in OpenAI Responses API format.
+//
+// FORK-ANCHOR: responses-error-body-type（二开：Responses 错误体按 {type, code, param, message} 输出，
+// type 由状态码映射（4xx 用 invalid_request_error 等，5xx 用 server_error），code 承载细化错误码或 null）
 func writeResponsesError(c *gin.Context, statusCode int, code, message string) {
 	MarkResponseCommitted(c)
+	errorType := responsesErrorTypeForStatus(statusCode)
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
-			"code":    code,
+			"type":    errorType,
+			"code":    responsesErrorCodeValue(code, errorType),
+			"param":   nil,
 			"message": message,
 		},
 	})
+}
+
+// responsesErrorTypeForStatus 把 HTTP 状态码映射成 OpenAI 的 error.type。
+func responsesErrorTypeForStatus(statusCode int) string {
+	switch statusCode {
+	case http.StatusUnauthorized:
+		return "authentication_error"
+	case http.StatusForbidden:
+		return "permission_error"
+	case http.StatusNotFound:
+		return "not_found_error"
+	case http.StatusTooManyRequests:
+		return "rate_limit_error"
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		return "invalid_request_error"
+	default:
+		return "server_error"
+	}
+}
+
+// responsesErrorCodeValue 决定 error.code 的值：传入的 code 若就是错误类别本身
+// （历史调用点把 invalid_request_error/server_error 当 code 传），则改写到 type，
+// code 置 null；否则保留细化错误码。
+func responsesErrorCodeValue(code, errorType string) any {
+	switch code {
+	case "invalid_request_error", "authentication_error", "permission_error",
+		"not_found_error", "rate_limit_error", "server_error":
+		return nil
+	}
+	if code == "" {
+		return nil
+	}
+	return code
 }
 
 // mapUpstreamStatusCode maps upstream HTTP status codes to appropriate client-facing codes.

@@ -182,6 +182,8 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 
 	var finalResp *apicompat.AnthropicResponse
 	var usage ClaudeUsage
+	// FORK-ANCHOR: responses-anthropic-buffered-tool-seed（二开：缓冲组装的工具参数种子与 delta 状态）
+	toolInputs := make(map[int]*anthropicBufferedToolInputs)
 
 	// 读间隔上限：上游挂住 SSE 时中止组装（缓冲路径尚未提交响应头，可回 502）。
 	streamInterval := anthropicNativeStreamInterval(s.cfg)
@@ -256,10 +258,15 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 		}
 		if event.Type == "content_block_start" && event.ContentBlock != nil && finalResp != nil {
 			finalResp.Content = append(finalResp.Content, *event.ContentBlock)
+			// FORK-ANCHOR: responses-anthropic-buffered-tool-seed（二开：记录 content_block_start 内联工具参数种子）
+			if event.ContentBlock.Type == "tool_use" {
+				idx := len(finalResp.Content) - 1
+				toolInputs[idx] = &anthropicBufferedToolInputs{seed: event.ContentBlock.Input}
+			}
 		}
-		if event.Type == "content_block_delta" && event.Delta != nil && finalResp != nil && event.Index != nil {
+		if event.Type == "content_block_delta" && event.Delta != nil && finalResp != nil {
 			// FORK-ANCHOR: cc-anthropic-buffered-signature-delta (二开：CC 缓冲路径补齐 signature_delta，与 responses 路径一致)
-			applyAnthropicBufferedContentDelta(finalResp, &event)
+			applyAnthropicBufferedContentDelta(finalResp, toolInputs, &event)
 		}
 	}
 
@@ -279,6 +286,9 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 	}
 
 	normalizeAnthropicEventUsageForResponses(&apicompat.AnthropicStreamEvent{Message: finalResp}, usage)
+
+	// FORK-ANCHOR: responses-anthropic-buffered-tool-seed（二开：写回前把工具参数结算成合法 JSON）
+	finalizeAnthropicBufferedToolInputs(finalResp, toolInputs)
 
 	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
 	ccResp := apicompat.ResponsesToChatCompletions(responsesResp, originalModel)

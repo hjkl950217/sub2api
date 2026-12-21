@@ -36,6 +36,8 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 	if err != nil {
 		return nil, err
 	}
+	// FORK-ANCHOR: responses-anthropic-messages-invariants（二开：补齐 Anthropic「messages 非空且首条为 user」不变量）
+	messages = ensureAnthropicMessagesInvariants(messages, opts.NativeAnthropicTarget)
 
 	out := &AnthropicRequest{
 		Model:       req.Model,
@@ -224,9 +226,28 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 		out.Temperature = nil
 		out.TopP = nil
 	}
+	// FORK-ANCHOR: responses-anthropic-native-sampling-clamp（二开：原生 Anthropic 目标把 temperature/top_p 裁剪到 [0,1]，Responses 允许 0–2 越界会被上游 400）
+	if opts.NativeAnthropicTarget {
+		out.Temperature = clampAnthropicUnitInterval(out.Temperature)
+		out.TopP = clampAnthropicUnitInterval(out.TopP)
+	}
 	ensureMaxTokensAboveThinkingBudget(out)
 
 	return out, nil
+}
+
+// clampAnthropicUnitInterval 把采样参数裁剪到 Anthropic 的 [0,1] 区间；nil 原样返回。
+func clampAnthropicUnitInterval(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	clamped := *v
+	if clamped < 0 {
+		clamped = 0
+	} else if clamped > 1 {
+		clamped = 1
+	}
+	return &clamped
 }
 
 // thinkingBudgetMaxTokensPadding is the room left above budget_tokens when
@@ -274,6 +295,9 @@ func defaultThinkingBudget(effort string) int {
 //
 // responsesStopToAnthropicStopSeqs 把 Responses 的 stop（string 或 []string）
 // 转成 Anthropic stop_sequences。空值与非法形态返回 nil。
+// anthropicMaxStopSequences 是 Anthropic stop_sequences 的上限；超过会被上游 400。
+const anthropicMaxStopSequences = 4
+
 func responsesStopToAnthropicStopSeqs(raw json.RawMessage) []string {
 	if len(raw) == 0 {
 		return nil
@@ -287,10 +311,21 @@ func responsesStopToAnthropicStopSeqs(raw json.RawMessage) []string {
 	}
 	var list []string
 	if err := json.Unmarshal(raw, &list); err == nil {
+		// FORK-ANCHOR: anthropic-stop-sequences-trim-dedup-cap（二开：列表分支统一 trim、去重并截断到 Anthropic 上限 4 条，避免带空白序列匹配不到与超限 400）
 		out := make([]string, 0, len(list))
+		seen := make(map[string]struct{}, len(list))
 		for _, s := range list {
-			if strings.TrimSpace(s) != "" {
-				out = append(out, s)
+			trimmed := strings.TrimSpace(s)
+			if trimmed == "" {
+				continue
+			}
+			if _, ok := seen[trimmed]; ok {
+				continue
+			}
+			seen[trimmed] = struct{}{}
+			out = append(out, trimmed)
+			if len(out) >= anthropicMaxStopSequences {
+				break
 			}
 		}
 		return out
@@ -725,6 +760,38 @@ func anthropicMessageFromBlocks(role string, blocks []AnthropicContentBlock) Ant
 	return AnthropicMessage{Role: role, Content: content}
 }
 
+// anthropicPlaceholderUserMessage 构造一条最小合法 user 占位消息，用于补齐
+// Anthropic「messages 非空且首条为 user」不变量。
+func anthropicPlaceholderUserMessage() AnthropicMessage {
+	content, _ := json.Marshal("(empty)")
+	return AnthropicMessage{Role: "user", Content: content}
+}
+
+// ensureAnthropicMessagesInvariants 在 messages 归一化（merge / pairing / system
+// 重排）之后修复 Anthropic 的两条对话不变量：首条消息必须是 user；messages 不能为空。
+//
+// 首条为 assistant/function_call（历史被裁剪）时前置一条 user 占位消息——tool 配对
+// 已经完成，前置的 user 不会拆散 tool_use↔tool_result 相邻配对。messages 为空的兜底
+// 仅在 allowEmptyFallback（NativeAnthropicTarget）下生效：默认 Gemini/Antigravity
+// 路径保留「丢弃不可识别分片得到空 messages」的既有行为。
+// FORK-ANCHOR: responses-anthropic-messages-invariants（二开：首条 assistant 前置 user 占位；NativeAnthropicTarget 下空 messages 合成 user 占位）
+func ensureAnthropicMessagesInvariants(messages []AnthropicMessage, allowEmptyFallback bool) []AnthropicMessage {
+	if len(messages) == 0 {
+		if !allowEmptyFallback {
+			return messages
+		}
+		return []AnthropicMessage{anthropicPlaceholderUserMessage()}
+	}
+	if messages[0].Role != "user" {
+		placeholder := anthropicPlaceholderUserMessage()
+		prefixed := make([]AnthropicMessage, 0, len(messages)+1)
+		prefixed = append(prefixed, placeholder)
+		prefixed = append(prefixed, messages...)
+		return prefixed
+	}
+	return messages
+}
+
 // extractTextFromContent extracts text from a content field that may be a
 // plain string or an array of content parts.
 func extractTextFromContent(raw json.RawMessage) string {
@@ -799,7 +866,8 @@ func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessag
 	for _, p := range parts {
 		switch p.Type {
 		case "input_text", "text":
-			if p.Text != "" {
+			// FORK-ANCHOR: responses-anthropic-user-blank-text-drop（二开：user 侧纯空白文本块与 assistant 分支一致地丢弃，Anthropic 拒收 "text content blocks must contain non-whitespace text"）
+			if strings.TrimSpace(p.Text) != "" {
 				blocks = append(blocks, AnthropicContentBlock{
 					Type: "text",
 					Text: p.Text,
@@ -975,6 +1043,14 @@ func dataURIToAnthropicFileSource(fileData string) *AnthropicImageSource {
 	mediaType, data, ok := parseAnthropicDataURI(fileData)
 	if !ok || strings.HasPrefix(mediaType, "audio/") {
 		return nil
+	}
+	// FORK-ANCHOR: responses-anthropic-document-text-source（二开：text/* 文档按 Anthropic 规范改用 source.type=text，不再被包成 base64）
+	if strings.HasPrefix(mediaType, "text/") {
+		return &AnthropicImageSource{
+			Type:      "text",
+			MediaType: mediaType,
+			Data:      data,
+		}
 	}
 	return &AnthropicImageSource{
 		Type:      "base64",

@@ -292,6 +292,7 @@ func TestCMNativeResponsesUpstream400WritesInvalidRequestError(t *testing.T) {
 	_, err := svc.forwardResponsesViaNativeAnthropic(c.Request.Context(), c, nativeAnthropicTestAccount(), body, "")
 	require.Error(t, err)
 	require.Equal(t, http.StatusBadRequest, recorder.Code)
-	// Responses 错误体用 error.code 承载错误类型。
-	require.Equal(t, "invalid_request_error", gjson.Get(recorder.Body.String(), "error.code").String())
+	// FORK: Responses 错误体按 OpenAI 规范用 error.type 承载错误类别（error.code 只在有细化错误码时才带值）。
+	require.Equal(t, "invalid_request_error", gjson.Get(recorder.Body.String(), "error.type").String())
+	require.Equal(t, gjson.Null, gjson.Get(recorder.Body.String(), "error.code").Type)
 }

@@ -491,6 +491,15 @@ func chatToolArguments(args string) string {
 	return wrapToolArguments(args)
 }
 
+// FORK-ANCHOR: responses-anthropic-buffered-tool-arguments-repair（二开：非流式缓冲组装把
+// content_block_start.input 与 input_json_delta 拼接出的非法 arguments 统一修复/包装成合法 JSON）
+// RepairResponsesToolArguments 是 chatToolArguments 的导出包装，供 service 层的非流式
+// Anthropic→Responses 缓冲组装复用：把可能非法的 arguments 修成合法 JSON（无法修复时
+// 包成 {"input":"<原文>"}），保证写进 Responses function_call.arguments 的始终是合法 JSON。
+func RepairResponsesToolArguments(args string) string {
+	return chatToolArguments(args)
+}
+
 // wrapToolArguments keeps an unusable arguments string as the "input" field of
 // a valid JSON object.
 func wrapToolArguments(args string) string {

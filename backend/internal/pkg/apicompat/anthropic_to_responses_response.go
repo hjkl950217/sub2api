@@ -361,11 +361,18 @@ func AnthropicEventToResponsesEvents(
 	evt *AnthropicStreamEvent,
 	state *AnthropicEventToResponsesState,
 ) []ResponsesStreamEvent {
+	// FORK-ANCHOR: responses-anthropic-terminal-guard（二开：终态（response.completed/incomplete）之后
+	// 上游晚到的事件一律抑制，保证 Responses 流终止事件后不再有任何事件）
+	if state.CompletedSent {
+		return nil
+	}
 	switch evt.Type {
 	case "message_start":
 		return anthToResHandleMessageStart(evt, state)
 	case "content_block_start":
-		return anthToResHandleContentBlockStart(evt, state)
+		// FORK-ANCHOR: responses-anthropic-created-before-item（二开：缺 message_start 时开 item 前先补 response.created，
+		// Responses 要求首个事件是 response.created）
+		return append(ensureResponsesCreated(state), anthToResHandleContentBlockStart(evt, state)...)
 	case "content_block_delta":
 		return anthToResHandleContentBlockDelta(evt, state)
 	case "content_block_stop":
@@ -377,6 +384,16 @@ func AnthropicEventToResponsesEvents(
 	default:
 		return nil
 	}
+}
+
+// ensureResponsesCreated 在 response.created 尚未发出时补发一次，并标记已发。
+// FORK-ANCHOR: responses-anthropic-created-before-item（二开：缺 message_start 的流补 response.created）
+func ensureResponsesCreated(state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
+	if state.CreatedSent {
+		return nil
+	}
+	state.CreatedSent = true
+	return []ResponsesStreamEvent{makeResponsesCreatedEvent(state)}
 }
 
 // AppendTextAnnotations attaches URL citations / annotations to the active or
@@ -615,49 +632,14 @@ func anthToResHandleContentBlockStart(evt *AnthropicStreamEvent, state *Anthropi
 		events = append(events, appendReasoningSummary(state, evt.ContentBlock.Thinking)...)
 
 	case "text":
-		// If we don't have an open message item, open one
-		if state.CurrentItemType != "message" {
-			// 走到这里时 CurrentItemType 只可能是 ""（前一个 reasoning/function_call
-			// 已在自己的 content_block_stop 里关闭）；保留这次关闭是为了让三个分支
-			// 的「开新 item 前先关旧的」保持同一条不变式，而不是留一个仅 text 例外。
-			events = append(events, closeCurrentResponsesItem(state)...)
-
-			state.CurrentItemID = generateItemID()
-			state.CurrentItemType = "message"
-			state.ContentIndex = 0
-
-			events = append(events, makeResponsesEvent(state, "response.output_item.added", &ResponsesStreamEvent{
-				OutputIndex: state.OutputIndex,
-				Item: &ResponsesOutput{
-					Type:   "message",
-					ID:     state.CurrentItemID,
-					Role:   "assistant",
-					Status: "in_progress",
-				},
-			}))
-		}
-
+		// FORK-ANCHOR: responses-anthropic-lazy-text-item（二开：文本块起点不再提前发 output_item.added(message)
+		// 与 content_part.added，改由首个可见 span（anthToResEmitTextSpan）懒开——整块被判思考改道 reasoning 时
+		// 不再留下只含空 output_text 的 message 项，与非流式行为一致）
+		// response.content_part.added 仍由 anthToResEmitTextSpan 在首个 delta 前发出，
+		// 满足「content_part.added 必须先于 output_text.delta」的排序断言。
+		//
 		// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard-multi-block（二开：每个 text 块独立判定，重置守卫状态避免后续块首行标签泄露）
 		state.textGuard = ccTextGuard{}
-
-		// response.content_part.added must precede the output_text.delta events
-		// for that part. The message item is added with content: [], and the
-		// OpenAI SDK's accumulating stream helper (client.responses.stream) only
-		// appends a content part when it sees content_part.added. Without it the
-		// following output_text.delta indexes output.content[content_index] and
-		// raises IndexError. Raw event iteration
-		// (responses.create(stream=True)) does not accumulate, which is why this
-		// went unnoticed.
-		events = append(events, makeResponsesEvent(state, "response.content_part.added", &ResponsesStreamEvent{
-			OutputIndex:  state.OutputIndex,
-			ContentIndex: state.ContentIndex,
-			ItemID:       state.CurrentItemID,
-			Part:         &ResponsesContentPart{Type: "output_text", Text: ""},
-		}))
-		state.TextAccum = ""
-		state.textAccumBuffer = nil
-		state.CurrentAnnotations = nil
-		state.textPartOpen = true
 
 	case "tool_use":
 		// Close previous item if any
@@ -963,9 +945,19 @@ func anthToResHandleContentBlockStop(evt *AnthropicStreamEvent, state *Anthropic
 			return events
 		}
 		return append(events, anthToResFlushOpenTextPart(state)...)
-	}
 
-	return nil
+	default:
+		// FORK-ANCHOR: responses-anthropic-lazy-text-item（二开：懒开 message 后，文本块
+		// 未产出可见 span 时当前项为空，此处仍需释放守卫缓冲——否则整块空白/思考文本会滞留到后续块）
+		events := anthToResEmitTextSpans(state, state.textGuard.finish())
+		if state.CurrentItemType == "reasoning" {
+			events = append(events, closeCurrentResponsesItem(state)...)
+		}
+		if state.CurrentItemType == "message" {
+			events = append(events, anthToResFlushOpenTextPart(state)...)
+		}
+		return events
+	}
 }
 
 func anthToResHandleMessageDelta(evt *AnthropicStreamEvent, state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
@@ -1116,6 +1108,11 @@ func closeCurrentResponsesItem(state *AnthropicEventToResponsesState) []Response
 }
 
 func makeResponsesCreatedEvent(state *AnthropicEventToResponsesState) ResponsesStreamEvent {
+	// FORK-ANCHOR: responses-anthropic-response-id-fallback（二开：缺 message_start 时 response.id 为空，
+	// 用 generateResponsesID 生成 resp_ 前缀 id，避免终态与 created 携带空 id）
+	if state.ResponseID == "" {
+		state.ResponseID = generateResponsesID()
+	}
 	seq := state.SequenceNumber
 	state.SequenceNumber++
 	return ResponsesStreamEvent{

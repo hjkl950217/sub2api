@@ -178,6 +178,8 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 
 	var finalResp *apicompat.AnthropicResponse
 	var usage ClaudeUsage
+	// FORK-ANCHOR: responses-anthropic-buffered-tool-seed（二开：缓冲组装的工具参数种子与 delta 状态）
+	toolInputs := make(map[int]*anthropicBufferedToolInputs)
 
 	// 读间隔上限：上游挂住 SSE 时中止组装（缓冲路径尚未提交响应头，可回 502）。
 	streamInterval := anthropicNativeStreamInterval(s.cfg)
@@ -252,21 +254,19 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 		}
 		if event.Type == "content_block_start" && event.ContentBlock != nil && finalResp != nil {
 			finalResp.Content = append(finalResp.Content, *event.ContentBlock)
-		}
-		if event.Type == "content_block_delta" && event.Delta != nil && finalResp != nil && event.Index != nil {
-			idx := *event.Index
-			if idx >= 0 && idx < len(finalResp.Content) {
-				switch event.Delta.Type {
-				case "text_delta":
-					finalResp.Content[idx].Text += event.Delta.Text
-				case "thinking_delta":
-					finalResp.Content[idx].Thinking += event.Delta.Thinking
-				case "signature_delta":
-					finalResp.Content[idx].Signature += event.Delta.Signature
-				case "input_json_delta":
-					finalResp.Content[idx].Input = appendRawJSON(finalResp.Content[idx].Input, event.Delta.PartialJSON)
-				}
+			// FORK-ANCHOR: responses-anthropic-buffered-tool-seed（二开：记录 content_block_start 内联工具参数种子）
+			if event.ContentBlock.Type == "tool_use" {
+				idx := len(finalResp.Content) - 1
+				toolInputs[idx] = &anthropicBufferedToolInputs{seed: event.ContentBlock.Input}
 			}
+		}
+		if event.Type == "content_block_delta" && event.Delta != nil && finalResp != nil {
+			// FORK-ANCHOR: responses-anthropic-buffered-tool-missing-index（二开：缺 index 的 delta 回退到唯一在开块；有 delta 时 deltas 胜出丢弃种子）
+			fallbackIdx := -1
+			if event.Index == nil && len(finalResp.Content) == 1 {
+				fallbackIdx = 0
+			}
+			applyAnthropicBufferedInputDelta(finalResp, toolInputs, &event, fallbackIdx)
 		}
 	}
 
@@ -286,6 +286,9 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 	}
 
 	normalizeAnthropicEventUsageForResponses(&apicompat.AnthropicStreamEvent{Message: finalResp}, usage)
+
+	// FORK-ANCHOR: responses-anthropic-buffered-tool-seed（二开：写回前把工具参数结算成合法 JSON）
+	finalizeAnthropicBufferedToolInputs(finalResp, toolInputs)
 
 	if isClaude55SignedThinkingModel(upstreamModel) {
 		finalResp.Model = upstreamModel

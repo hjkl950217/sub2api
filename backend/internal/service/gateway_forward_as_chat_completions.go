@@ -311,24 +311,18 @@ func extractCCReasoningEffortFromBody(body []byte, modelCandidates ...string) *s
 // Anthropic 响应。signature_delta 必须累加进 thinking 块的 Signature：Claude 5.5 系
 // 模型靠它让 AnthropicToResponsesResponse 组出 encrypted_content 信封，与流式分支及
 // responses 非流式路径保持一致。
-func applyAnthropicBufferedContentDelta(finalResp *apicompat.AnthropicResponse, event *apicompat.AnthropicStreamEvent) {
-	if finalResp == nil || event == nil || event.Delta == nil || event.Index == nil {
+//
+// FORK-ANCHOR: responses-anthropic-buffered-tool-seed（二开：CC 缓冲路径也走种子规则，有 delta 时丢弃
+// content_block_start 内联 input，避免拼接出非法 arguments；缺 index 的 delta 回退到唯一在开块）
+func applyAnthropicBufferedContentDelta(finalResp *apicompat.AnthropicResponse, toolInputs map[int]*anthropicBufferedToolInputs, event *apicompat.AnthropicStreamEvent) {
+	if finalResp == nil || event == nil || event.Delta == nil {
 		return
 	}
-	idx := *event.Index
-	if idx < 0 || idx >= len(finalResp.Content) {
-		return
+	fallbackIdx := -1
+	if event.Index == nil && len(finalResp.Content) == 1 {
+		fallbackIdx = 0
 	}
-	switch event.Delta.Type {
-	case "text_delta":
-		finalResp.Content[idx].Text += event.Delta.Text
-	case "thinking_delta":
-		finalResp.Content[idx].Thinking += event.Delta.Thinking
-	case "signature_delta":
-		finalResp.Content[idx].Signature += event.Delta.Signature
-	case "input_json_delta":
-		finalResp.Content[idx].Input = appendRawJSON(finalResp.Content[idx].Input, event.Delta.PartialJSON)
-	}
+	applyAnthropicBufferedInputDelta(finalResp, toolInputs, event, fallbackIdx)
 }
 
 // handleCCBufferedFromAnthropic reads Anthropic SSE events, assembles the full
@@ -356,6 +350,8 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	var usage ClaudeUsage
 	sawMessageStop := false
 	streamStatus := &anthropicCompatStream{body: resp.Body}
+	// FORK-ANCHOR: responses-anthropic-buffered-tool-seed（二开：CC 缓冲组装的工具参数种子与 delta 状态）
+	toolInputs := make(map[int]*anthropicBufferedToolInputs)
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -404,10 +400,15 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		}
 		if event.Type == "content_block_start" && event.ContentBlock != nil && finalResp != nil {
 			finalResp.Content = append(finalResp.Content, *event.ContentBlock)
+			// FORK-ANCHOR: responses-anthropic-buffered-tool-seed（二开：记录 content_block_start 内联工具参数种子）
+			if event.ContentBlock.Type == "tool_use" {
+				idx := len(finalResp.Content) - 1
+				toolInputs[idx] = &anthropicBufferedToolInputs{seed: event.ContentBlock.Input}
+			}
 		}
-		if event.Type == "content_block_delta" && event.Delta != nil && finalResp != nil && event.Index != nil {
+		if event.Type == "content_block_delta" && event.Delta != nil && finalResp != nil {
 			// FORK-ANCHOR: cc-anthropic-buffered-signature-delta (二开：CC 缓冲路径补齐 signature_delta，与 responses 路径一致)
-			applyAnthropicBufferedContentDelta(finalResp, &event)
+			applyAnthropicBufferedContentDelta(finalResp, toolInputs, &event)
 		}
 	}
 
@@ -469,6 +470,9 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 
 	// Update usage from accumulated delta
 	normalizeAnthropicEventUsageForResponses(&apicompat.AnthropicStreamEvent{Message: finalResp}, usage)
+
+	// FORK-ANCHOR: responses-anthropic-buffered-tool-seed（二开：写回前把工具参数结算成合法 JSON）
+	finalizeAnthropicBufferedToolInputs(finalResp, toolInputs)
 
 	// Chain: Anthropic → Responses → Chat Completions
 	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)

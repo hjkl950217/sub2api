@@ -60,9 +60,12 @@ func TestResponsesToAnthropicRequestFunctionOutputFileIDSourcesPreserved(t *test
 
 	out, err := ResponsesToAnthropicRequest(req)
 	require.NoError(t, err)
-	require.Len(t, out.Messages, 2)
+	// FORK: 历史以 function_call 起头时，转换层按 Anthropic「首条必须是 user」不变量前置一条
+	// user 占位消息；tool_use/tool_result 配对保持不变，从下标 1 起。
+	require.Len(t, out.Messages, 3)
+	require.Equal(t, "user", out.Messages[0].Role)
 
-	results := parseContentBlocks(out.Messages[1].Content)
+	results := parseContentBlocks(out.Messages[2].Content)
 	require.Len(t, results, 1)
 	require.Equal(t, "tool_result", results[0].Type)
 
