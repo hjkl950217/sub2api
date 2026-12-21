@@ -757,8 +757,9 @@ func isOpenAIChatUsageOnlyStreamChunk(payload string) bool {
 }
 
 // extractCCStreamUsage 从单个 CC 流式 chunk 的 payload 中提取 usage 字段。
-// CC 协议中 usage 仅出现在末尾 chunk（且仅当 include_usage 生效时），
-// 但上游可能在多个 chunk 中重复——总是用最新值。
+// CC 协议中 usage 仅出现在末尾 chunk（且仅当 include_usage 生效时），上游可能
+// 在多个 chunk 中重复——保留最近一次有效 usage；空对象或无可识别 token 字段
+// 视为缺失返回 nil，不覆盖已采集的有效值。
 func extractCCStreamUsage(payload string) *OpenAIUsage {
 	usageResult := gjson.Get(payload, "usage")
 	if !usageResult.Exists() || !usageResult.IsObject() {

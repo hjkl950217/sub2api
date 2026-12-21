@@ -29,9 +29,12 @@ import (
 //   - forwardAnthropicViaRawChatCompletions（/v1/messages → CC 回退）
 //
 // 以及 messages / chat_completions 两条 Responses 主路径中逐字相同的错误处理块。
-// 所有 helper 都是对既有内联代码的等价提取，不改变任何行为；各路径的差异
-// （GLM effort 归一化、fast policy、Grok 分支、ClientDisconnect 语义等）仍留在
-// 调用方，属于有意保留的行为差异，不在此强行统一。
+// 骨架是对既有内联代码的等价提取；在此骨架之上，本文件还承载了两条 CC 回退路径
+// 的二开行为：非流式响应形态校验（502 api_error）、严格 usage 提取与缺失告警、
+// 畸形 usage 剥离重试、流式 usage 在 chunk 解析成功后采集。各改动点见紧邻的
+// FORK-ANCHOR 标记。各路径的差异（GLM effort 归一化、fast policy、Grok 分支、
+// ClientDisconnect 语义等）仍留在调用方，属于有意保留的行为差异，不在此强行统一。
+// FORK-ANCHOR: cc-fallback-file-header-fork-behaviors（二开：文件头说明本文件在等价提取骨架之上承载回退路径二开行为）
 
 // flushBeforeUpstreamRead 在扫描器向上游读取新数据之前调用 flush。
 //
@@ -360,13 +363,6 @@ func (s *OpenAIGatewayService) scanCCStream(
 			observer.ObserveOpenAI([]byte(payload), "")
 		}
 
-		// FORK-ANCHOR: cc-fallback-stream-usage-strict（二开：scanCCStream 只在严格识别到有效 usage 时更新，空/未识别 usage 不覆盖已采集的有效值）
-		validUsage := extractCCStreamUsage(payload)
-		if validUsage != nil {
-			st.Usage = *validUsage
-			st.UsageSeen = true
-		}
-
 		var chunk apicompat.ChatCompletionsChunk
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
 			// FORK-ANCHOR: cc-fallback-malformed-usage-tolerant-stream（二开：流式 chunk 的 usage 畸形不丢弃整帧，剥离后重试并按缺失处理）
@@ -380,6 +376,13 @@ func (s *OpenAIGatewayService) scanCCStream(
 			if err != nil {
 				return false, false, err
 			}
+		}
+		// FORK-ANCHOR: cc-fallback-stream-usage-strict（二开：scanCCStream 只在严格识别到有效 usage 时更新，空/未识别 usage 不覆盖已采集的有效值）
+		// FORK-ANCHOR: cc-fallback-stream-usage-after-parse（二开：usage 提取与计费状态更新只在 chunk 解析成功后执行，解析失败的坏帧不污染 st.Usage/UsageSeen）
+		validUsage := extractCCStreamUsage(payload)
+		if validUsage != nil {
+			st.Usage = *validUsage
+			st.UsageSeen = true
 		}
 		// FORK-ANCHOR: cc-fallback-stream-usage-strict-chunk（二开：剥离 chunk 上的无效 usage，避免下游桥接状态被空用量清零）
 		if chunk.Usage != nil && validUsage == nil {

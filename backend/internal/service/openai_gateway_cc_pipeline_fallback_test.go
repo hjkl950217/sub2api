@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -316,6 +317,138 @@ func TestScanCCStream_NoValidUsageLeavesZeroUsage(t *testing.T) {
 	require.True(t, st.SawDone)
 	require.Zero(t, st.Usage.InputTokens)
 	require.Zero(t, st.Usage.OutputTokens)
+}
+
+// captureGlobalWarnLogs 把全局 logger（logger.L()）的输出临时改接到内存管道，
+// 返回读取捕获到的 JSON 日志行的函数。scanCCStream 的帧解析失败/丢弃 warn 走
+// 全局 logger 而非请求上下文，单测里需要临时替换 zap 在 Init 时持有的 os.Stderr
+// 才能捕获；返回的函数读完并恢复全局状态，可安全重复调用。
+func captureGlobalWarnLogs(t *testing.T) func() []string {
+	t.Helper()
+	origStderr := os.Stderr
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stderr = w
+	initOptions := logger.InitOptions{
+		Level:    "warn",
+		Format:   "json",
+		Output:   logger.OutputOptions{ToStdout: true},
+		Sampling: logger.SamplingOptions{Enabled: false},
+	}
+	require.NoError(t, logger.Init(initOptions))
+	var buf bytes.Buffer
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(&buf, r)
+		close(done)
+	}()
+	var restored bool
+	restore := func() {
+		if restored {
+			return
+		}
+		restored = true
+		os.Stderr = origStderr
+		_ = w.Close()
+		<-done
+		_ = r.Close()
+		// 全局 logger 重新指回真实 stderr，避免后续测试往已关闭的管道写日志。
+		_ = logger.Init(initOptions)
+	}
+	t.Cleanup(restore)
+	return func() []string {
+		restore()
+		var lines []string
+		for _, line := range strings.Split(buf.String(), "\n") {
+			if strings.TrimSpace(line) != "" {
+				lines = append(lines, line)
+			}
+		}
+		return lines
+	}
+}
+
+// 坏帧（整帧 JSON 语法非法、但 gjson 仍能取出合法 usage 对象）不得污染 scanCCStream
+// 的计费状态：st.Usage/UsageSeen 只能来自解析成功并已 emit 的帧；坏帧只记恰好一条
+// 解析 warn 并被丢弃，不交给下游。
+func TestScanCCStream_BadFrameUsageDoesNotPoisonState(t *testing.T) {
+	const badFrame = `{"id":"chatcmpl_bad","object":"chat.completion.chunk","model":"gpt-5.4","choices":[],"usage":{"prompt_tokens":5},"trunc`
+	const validUsageFrame = `{"id":"chatcmpl_ok","object":"chat.completion.chunk","model":"gpt-5.4","choices":[],"usage":{"prompt_tokens":9,"completion_tokens":4,"total_tokens":13}}`
+	const contentFrame = `{"id":"chatcmpl_ok","object":"chat.completion.chunk","model":"gpt-5.4","choices":[{"index":0,"delta":{"content":"hi"}}]}`
+
+	tests := []struct {
+		name             string
+		body             string
+		wantInputTokens  int
+		wantOutputTokens int
+		wantUsageSeen    bool
+		wantChunks       int
+	}{
+		{
+			name: "bad frame before valid usage frame",
+			body: strings.Join([]string{
+				"data: " + badFrame,
+				"",
+				"data: " + contentFrame,
+				"",
+				"data: " + validUsageFrame,
+				"",
+				"data: [DONE]",
+				"",
+			}, "\n"),
+			wantInputTokens:  9,
+			wantOutputTokens: 4,
+			wantUsageSeen:    true,
+			wantChunks:       2,
+		},
+		{
+			name: "bad frame after valid usage frame",
+			body: strings.Join([]string{
+				"data: " + validUsageFrame,
+				"",
+				"data: " + badFrame,
+				"",
+				"data: [DONE]",
+				"",
+			}, "\n"),
+			wantInputTokens:  9,
+			wantOutputTokens: 4,
+			wantUsageSeen:    true,
+			wantChunks:       1,
+		},
+		{
+			name: "only bad frames without valid usage",
+			body: strings.Join([]string{
+				"data: " + badFrame,
+				"",
+				"data: [DONE]",
+				"",
+			}, "\n"),
+			wantInputTokens:  0,
+			wantOutputTokens: 0,
+			wantUsageSeen:    false,
+			wantChunks:       0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			collectWarns := captureGlobalWarnLogs(t)
+
+			st, chunks := runScanCCStream(t, tt.body)
+
+			require.NoError(t, st.Err)
+			require.True(t, st.SawDone)
+			require.Equal(t, tt.wantInputTokens, st.Usage.InputTokens, "计费 usage 只能来自解析成功的帧")
+			require.Equal(t, tt.wantOutputTokens, st.Usage.OutputTokens, "计费 usage 只能来自解析成功的帧")
+			require.Equal(t, tt.wantUsageSeen, st.UsageSeen, "解析失败的帧不得置位 UsageSeen")
+			require.Len(t, chunks, tt.wantChunks, "坏帧不得交给下游")
+
+			warnLines := collectWarns()
+			require.Len(t, warnLines, 1, "坏帧只记一条解析 warn")
+			require.Contains(t, warnLines[0], "failed to parse chat stream chunk")
+		})
+	}
 }
 
 // findCCFallbackSSEData 在 SSE 响应体中查找指定 type 的事件数据 JSON。
