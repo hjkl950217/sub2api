@@ -77,6 +77,42 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 	storeFalse := false
 	out.Store = &storeFalse
 
+	// FORK-ANCHOR: chat-top-level-fields-to-responses-shared（二开：复用共享顶层字段转换，
+	// 与 legacy messages 入口的非 messages 分支保持同一套规则）
+	topLevel, err := ConvertChatTopLevelFieldsToResponses(req, minOutputTokens)
+	if err != nil {
+		return nil, err
+	}
+	out.MaxOutputTokens = topLevel.MaxOutputTokens
+	out.Reasoning = topLevel.Reasoning
+	out.Text = topLevel.Text
+	out.Tools = topLevel.Tools
+	out.ToolChoice = topLevel.ToolChoice
+
+	return out, nil
+}
+
+// FORK-ANCHOR: chat-top-level-fields-to-responses-shared（二开：把 Chat 顶层字段到 Responses
+// 形状的转换抽成共享能力，max_completion_tokens 优先与 128 下限、response_format→text.format、
+// tools/functions/tool_choice/function_call、web_search_options→web_search 与 reasoning_effort
+// 均在此统一转换）
+// ChatCompletionsTopLevelConversion carries the Responses top-level fields derived
+// from Chat Completions request fields. Messages/input and sampling parameters are
+// intentionally left to the caller.
+type ChatCompletionsTopLevelConversion struct {
+	MaxOutputTokens *int
+	Reasoning       *ResponsesReasoning
+	Text            *ResponsesText
+	Tools           []ResponsesTool
+	ToolChoice      json.RawMessage
+}
+
+// ConvertChatTopLevelFieldsToResponses converts Chat Completions top-level
+// generation, formatting, tool and reasoning fields to their Responses API
+// shapes without touching messages/input.
+func ConvertChatTopLevelFieldsToResponses(req *ChatCompletionsRequest, minOutputTokens int) (ChatCompletionsTopLevelConversion, error) {
+	var out ChatCompletionsTopLevelConversion
+
 	// max_tokens / max_completion_tokens → max_output_tokens, prefer max_completion_tokens
 	maxTokens := 0
 	if req.MaxTokens != nil {
@@ -102,10 +138,7 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 	}
 
 	if format := chatResponseFormatToResponsesTextFormat(req.ResponseFormat); len(format) > 0 {
-		if out.Text == nil {
-			out.Text = &ResponsesText{}
-		}
-		out.Text.Format = format
+		out.Text = &ResponsesText{Format: format}
 	}
 
 	// tools[] and legacy functions[] → ResponsesTool[]
@@ -124,7 +157,7 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 	} else if len(req.FunctionCall) > 0 {
 		tc, err := convertChatFunctionCallToToolChoice(req.FunctionCall)
 		if err != nil {
-			return nil, fmt.Errorf("convert function_call: %w", err)
+			return out, fmt.Errorf("convert function_call: %w", err)
 		}
 		out.ToolChoice = tc
 	}

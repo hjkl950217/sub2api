@@ -21,6 +21,30 @@ import (
 	"go.uber.org/zap"
 )
 
+// FORK-ANCHOR: legacy-messages-normalize-mapped-model-forward-as-responses（二开：抽取 ForwardAsResponses
+// 上游模型解析链，供 legacy 归一化与后续转换共享）
+func resolveForwardAsResponsesUpstreamModel(account *Account, originalModel string) string {
+	mappedModel := originalModel
+	if account == nil {
+		return mappedModel
+	}
+	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
+		mappedModel = account.GetMappedModel(originalModel)
+	}
+	if mappedModel == originalModel && account.Platform == PlatformAnthropic && account.Type == AccountTypeServiceAccount {
+		normalized := normalizeVertexAnthropicModelID(claude.NormalizeModelID(originalModel))
+		if normalized != originalModel {
+			mappedModel = normalized
+		}
+	} else if mappedModel == originalModel && account.Platform == PlatformAnthropic && account.Type != AccountTypeAPIKey {
+		normalized := claude.NormalizeModelID(originalModel)
+		if normalized != originalModel {
+			mappedModel = normalized
+		}
+	}
+	return mappedModel
+}
+
 // ForwardAsResponses accepts an OpenAI Responses API request body, converts it
 // to Anthropic Messages format, forwards to the Anthropic upstream, and converts
 // the response back to Responses format. This enables OpenAI Responses API
@@ -40,7 +64,11 @@ func (s *GatewayService) ForwardAsResponses(
 		return nil, err
 	}
 
-	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)
+	// FORK-ANCHOR: legacy-messages-normalize-mapped-model-forward-as-responses（二开：归一化前先按
+	// 账号映射链解析目标模型，使采样门控与密文分流与最终发送模型一致）
+	initialModel := gjson.GetBytes(body, "model").String()
+	initialMappedModel := resolveForwardAsResponsesUpstreamModel(account, initialModel)
+	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithModel(s.cfg, initialMappedModel, body)
 	if err != nil {
 		return nil, err
 	}
@@ -69,21 +97,9 @@ func (s *GatewayService) ForwardAsResponses(
 
 	// 3. Convert Responses → Anthropic
 	// Resolve the final upstream model before model-specific conversion.
-	mappedModel := originalModel
-	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
-		mappedModel = account.GetMappedModel(originalModel)
-	}
-	if mappedModel == originalModel && account.Platform == PlatformAnthropic && account.Type == AccountTypeServiceAccount {
-		normalized := normalizeVertexAnthropicModelID(claude.NormalizeModelID(originalModel))
-		if normalized != originalModel {
-			mappedModel = normalized
-		}
-	} else if mappedModel == originalModel && account.Platform == PlatformAnthropic && account.Type != AccountTypeAPIKey {
-		normalized := claude.NormalizeModelID(originalModel)
-		if normalized != originalModel {
-			mappedModel = normalized
-		}
-	}
+	// FORK-ANCHOR: legacy-messages-normalize-mapped-model-forward-as-responses（二开：映射链抽成
+	// 共享 helper，归一化与后续转换使用同一目标模型）
+	mappedModel := resolveForwardAsResponsesUpstreamModel(account, originalModel)
 	if err := validateClaude55Request(body, mappedModel); err != nil {
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err

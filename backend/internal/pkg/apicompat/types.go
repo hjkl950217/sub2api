@@ -125,6 +125,8 @@ type AnthropicImageSource struct {
 	Data      string `json:"data,omitempty"`
 	URL       string `json:"url,omitempty"`
 	FileID    string `json:"file_id,omitempty"`
+	// FORK-ANCHOR: anthropic-document-source-content（二开：承载 document source.type=content 的内嵌内容数组）
+	Content json.RawMessage `json:"content,omitempty"`
 }
 
 // AnthropicTool describes a tool available to the model.

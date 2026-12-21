@@ -1,6 +1,7 @@
 package apicompat
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -287,10 +288,10 @@ func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error)
 	}
 
 	var out []ResponsesInputItem
-	var toolResultImageParts []ResponsesContentPart
+	var toolResultMediaParts []ResponsesContentPart
 
 	// Extract tool_result blocks → function_call_output items.
-	// Images inside tool_results are extracted separately because the
+	// Media inside tool_results are extracted separately because the
 	// Responses API function_call_output.output only accepts strings.
 	for _, b := range blocks {
 		if b.Type != "tool_result" {
@@ -307,11 +308,11 @@ func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error)
 			CallID: callID,
 			Output: outputText,
 		})
-		toolResultImageParts = append(toolResultImageParts, imageParts...)
+		toolResultMediaParts = append(toolResultMediaParts, imageParts...)
 	}
 
-	// Remaining text + image blocks → user message with content parts.
-	// Also include images extracted from tool_results so the model can see them.
+	// Remaining text + image/document blocks → user message with content parts.
+	// Also include media extracted from tool_results so the model can see them.
 	var parts []ResponsesContentPart
 	for _, b := range blocks {
 		switch b.Type {
@@ -320,12 +321,19 @@ func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error)
 				parts = append(parts, ResponsesContentPart{Type: "input_text", Text: b.Text})
 			}
 		case "image":
-			if uri := anthropicImageToDataURI(b.Source); uri != "" {
-				parts = append(parts, ResponsesContentPart{Type: "input_image", ImageURL: uri})
+			// FORK-ANCHOR: anthropic-to-responses-file-document（二开：image source file_id → input_image.file_id）
+			if part := anthropicImageSourceToResponsesPart(b.Source); part != nil {
+				parts = append(parts, *part)
+			}
+		case "document":
+			// FORK-ANCHOR: anthropic-to-responses-file-document（二开：document 块 → input_file，text/content/url → input_text）
+			if part, ok := anthropicDocumentToResponsesPart(b); ok {
+				parts = append(parts, part)
 			}
 		}
 	}
-	parts = append(parts, toolResultImageParts...)
+	// FORK-ANCHOR: anthropic-to-responses-file-document（二开：tool_result 内的 image/document 分片按顺序附到后续 user 消息）
+	parts = append(parts, toolResultMediaParts...)
 
 	if len(parts) > 0 {
 		content, err := json.Marshal(parts)
@@ -488,6 +496,92 @@ func anthropicImageToDataURI(src *AnthropicImageSource) string {
 	return "data:" + mediaType + ";base64," + src.Data
 }
 
+// FORK-ANCHOR: anthropic-to-responses-file-document（二开：image source file_id → input_image.file_id，
+// 其余 url/base64 保持原有 input_image.image_url 形态）
+func anthropicImageSourceToResponsesPart(src *AnthropicImageSource) *ResponsesContentPart {
+	if src == nil {
+		return nil
+	}
+	if src.Type == "file" {
+		if fileID := strings.TrimSpace(src.FileID); fileID != "" {
+			return &ResponsesContentPart{Type: "input_image", FileID: fileID}
+		}
+		return nil
+	}
+	if uri := anthropicImageToDataURI(src); uri != "" {
+		return &ResponsesContentPart{Type: "input_image", ImageURL: uri}
+	}
+	return nil
+}
+
+// FORK-ANCHOR: anthropic-to-responses-file-document（二开：Anthropic document 块转 Responses 分片，
+// 规则与 legacy document 一致：base64/file → input_file，text/content/url → input_text，其余降级为说明文本）
+func anthropicDocumentToResponsesPart(b AnthropicContentBlock) (ResponsesContentPart, bool) {
+	title := strings.TrimSpace(b.Title)
+	unsupported := ResponsesContentPart{Type: "input_text", Text: "[document omitted: unsupported document source]"}
+	if b.Source == nil {
+		return unsupported, true
+	}
+	switch strings.TrimSpace(b.Source.Type) {
+	case "base64":
+		if !anthropicValidBase64Payload(b.Source.Data) {
+			return ResponsesContentPart{Type: "input_text", Text: "[document omitted: invalid base64 data]"}, true
+		}
+		mediaType := strings.TrimSpace(b.Source.MediaType)
+		if mediaType == "" {
+			mediaType = "application/pdf"
+		}
+		return ResponsesContentPart{
+			Type:     "input_file",
+			Filename: title,
+			FileData: "data:" + mediaType + ";base64," + b.Source.Data,
+		}, true
+	case "file":
+		fileID := strings.TrimSpace(b.Source.FileID)
+		if fileID == "" {
+			return unsupported, true
+		}
+		return ResponsesContentPart{Type: "input_file", Filename: title, FileID: fileID}, true
+	case "text":
+		if strings.TrimSpace(b.Source.Data) != "" {
+			return ResponsesContentPart{Type: "input_text", Text: b.Source.Data}, true
+		}
+	case "content":
+		var inner []AnthropicContentBlock
+		if len(b.Source.Content) > 0 && json.Unmarshal(b.Source.Content, &inner) == nil {
+			var texts []string
+			for _, ib := range inner {
+				if ib.Type == "text" && ib.Text != "" {
+					texts = append(texts, ib.Text)
+				}
+			}
+			if len(texts) > 0 {
+				return ResponsesContentPart{Type: "input_text", Text: strings.Join(texts, "\n")}, true
+			}
+		}
+	case "url":
+		if url := strings.TrimSpace(b.Source.URL); url != "" {
+			text := url
+			if title != "" {
+				text = title + "\n" + url
+			}
+			return ResponsesContentPart{Type: "input_text", Text: text}, true
+		}
+	}
+	return unsupported, true
+}
+
+func anthropicValidBase64Payload(data string) bool {
+	if strings.TrimSpace(data) == "" {
+		return false
+	}
+	if _, err := base64.StdEncoding.DecodeString(data); err == nil {
+		return true
+	}
+	_, err := base64.RawStdEncoding.DecodeString(data)
+	return err == nil
+}
+
 // convertToolResultOutput extracts text and image content from a tool_result
 // block. Returns the text as a string for the function_call_output Output
 // field, plus any image parts that must be sent in a separate user message
@@ -512,9 +606,11 @@ func convertToolResultOutput(b AnthropicContentBlock) (string, []ResponsesConten
 		return formatAnthropicToolResultOutput("(empty)", b.IsError), nil
 	}
 
-	// Separate text (for function_call_output) from images (for user message).
+	// Separate text (for function_call_output) from media (for user message).
+	// FORK-ANCHOR: anthropic-to-responses-file-document（二开：tool_result 内 image file_id 与 document
+	// 提取为 input_image/input_file 分片，按出现顺序附到后续 user 消息）
 	var textParts []string
-	var imageParts []ResponsesContentPart
+	var mediaParts []ResponsesContentPart
 	for _, ib := range inner {
 		switch ib.Type {
 		case "text":
@@ -522,8 +618,12 @@ func convertToolResultOutput(b AnthropicContentBlock) (string, []ResponsesConten
 				textParts = append(textParts, ib.Text)
 			}
 		case "image":
-			if uri := anthropicImageToDataURI(ib.Source); uri != "" {
-				imageParts = append(imageParts, ResponsesContentPart{Type: "input_image", ImageURL: uri})
+			if part := anthropicImageSourceToResponsesPart(ib.Source); part != nil {
+				mediaParts = append(mediaParts, *part)
+			}
+		case "document":
+			if part, ok := anthropicDocumentToResponsesPart(ib); ok {
+				mediaParts = append(mediaParts, part)
 			}
 		}
 	}
@@ -532,7 +632,7 @@ func convertToolResultOutput(b AnthropicContentBlock) (string, []ResponsesConten
 	if text == "" {
 		text = "(empty)"
 	}
-	return formatAnthropicToolResultOutput(text, b.IsError), imageParts
+	return formatAnthropicToolResultOutput(text, b.IsError), mediaParts
 }
 
 func formatAnthropicToolResultOutput(text string, isError bool) string {

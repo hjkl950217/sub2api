@@ -18,6 +18,29 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// FORK-ANCHOR: legacy-messages-normalize-mapped-model-openai-gateway（二开：抽 OpenAI Forward 的目标模型解析，
+// 使 legacy 归一化门控与请求实际发送模型一致）
+func (s *OpenAIGatewayService) resolveOpenAIResponsesLegacyIngressModel(account *Account, c *gin.Context, body []byte) string {
+	requested := gjson.GetBytes(body, "model").String()
+	if account == nil {
+		return requested
+	}
+	if account.IsOpenAI() {
+		compact := isOpenAIResponsesCompactPath(c) && !shouldForwardOpenAIResponsesViaRawChatCompletions(account)
+		model := resolveOpenAIAccountUpstreamModelForRequest(account, requested, compact)
+		if compact {
+			if fallback := s.resolveOpenAICompactFallbackModel(account, requested); fallback != "" {
+				model = fallback
+			}
+		}
+		return model
+	}
+	if account.IsOpenAIPassthroughEnabled() {
+		return requested
+	}
+	return account.GetMappedModel(requested)
+}
+
 // Forward forwards request to OpenAI API
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
 	// HTTP Responses has stricter call_id requirements than native WS.
@@ -40,14 +63,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
 	}
 	if account.IsOpenAI() {
-		requested := gjson.GetBytes(body, "model").String()
-		compact := isOpenAIResponsesCompactPath(c) && !shouldForwardOpenAIResponsesViaRawChatCompletions(account)
-		model := resolveOpenAIAccountUpstreamModelForRequest(account, requested, compact)
-		if compact {
-			if fallback := s.resolveOpenAICompactFallbackModel(account, requested); fallback != "" {
-				model = fallback
-			}
-		}
+		// FORK-ANCHOR: legacy-messages-normalize-mapped-model-openai-gateway（二开：复用共享映射解析）
+		model := s.resolveOpenAIResponsesLegacyIngressModel(account, c, body)
 		normalized, err := normalizeGPT63ResponsesRequest(body, model)
 		if err != nil {
 			if StopOpenAICompactSSEKeepaliveCommitted(c) || (c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
@@ -110,7 +127,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		body = normalizedBody
 	}
 	bodyValidated := isOpenAIRequestBodyJSONValidated(c)
-	legacyIngressBody, legacyIngressChanged, legacyIngressErr := normalizeOpenAIResponsesLegacyIngressValidated(s.cfg, body, bodyValidated)
+	// FORK-ANCHOR: legacy-messages-normalize-mapped-model-openai-gateway（二开：归一化前解析映射后的目标模型）
+	legacyIngressModel := s.resolveOpenAIResponsesLegacyIngressModel(account, c, body)
+	legacyIngressBody, legacyIngressChanged, legacyIngressErr := normalizeOpenAIResponsesLegacyIngressValidatedWithModel(s.cfg, legacyIngressModel, body, bodyValidated)
 	if legacyIngressErr != nil {
 		return nil, legacyIngressErr
 	}

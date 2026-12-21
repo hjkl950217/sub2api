@@ -623,7 +623,8 @@ func responsesFunctionOutputToAnthropicContent(item ResponsesInputItem) json.Raw
 			case "input_file":
 				// FORK-ANCHOR: responses-to-anthropic-file-id-source（二开：工具结果里的 input_file 保留 data URI 或 file_id 引用，不再静默丢弃）
 				if source := dataURIToAnthropicFileSource(part.FileData); source != nil {
-					blocks = append(blocks, AnthropicContentBlock{Type: "document", Source: source})
+					// FORK-ANCHOR: responses-to-anthropic-input-file-datauri-title（二开：data URI 路径同样用 filename 写 document.title）
+					blocks = append(blocks, AnthropicContentBlock{Type: "document", Title: strings.TrimSpace(part.Filename), Source: source})
 				} else if source := fileIDAnthropicSource(part.FileID); source != nil {
 					blocks = append(blocks, AnthropicContentBlock{Type: "document", Title: strings.TrimSpace(part.Filename), Source: source})
 				}
@@ -889,8 +890,10 @@ func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessag
 		case "input_file":
 			// FORK-ANCHOR: responses-to-anthropic-file-id-source（二开：只带 file_id 的 input_file 还原为 Anthropic document file source，filename 保留为 title）
 			if src := dataURIToAnthropicFileSource(p.FileData); src != nil {
+				// FORK-ANCHOR: responses-to-anthropic-input-file-datauri-title（二开：data URI 路径同样用 filename 写 document.title，与 file_id 路径一致）
 				blocks = append(blocks, AnthropicContentBlock{
 					Type:   "document",
+					Title:  strings.TrimSpace(p.Filename),
 					Source: src,
 				})
 			} else if src := fileIDAnthropicSource(p.FileID); src != nil {

@@ -45,9 +45,12 @@ func TestThinkingSignatureEnvelopeWideGating_NonAdaptiveSignedRoundTrip(t *testi
 
 				converted, err := ResponsesToAnthropicRequest(&ResponsesRequest{Model: model, Input: raw})
 				require.NoError(t, err)
-				require.Len(t, converted.Messages, 2)
+				// 历史从 assistant/function_call 起头时，ResponsesToAnthropicRequest 按 Anthropic
+				// 首条必须为 user 的不变量前置一条 user 占位消息。
+				require.Len(t, converted.Messages, 3)
+				require.Equal(t, "user", converted.Messages[0].Role)
 				var got []AnthropicContentBlock
-				require.NoError(t, json.Unmarshal(converted.Messages[0].Content, &got))
+				require.NoError(t, json.Unmarshal(converted.Messages[1].Content, &got))
 				require.Len(t, got, 2)
 				require.Equal(t, block, got[0])
 				require.Equal(t, "tool_use", got[1].Type)
@@ -108,9 +111,11 @@ func TestThinkingSignatureEnvelopeWideGating_NonAdaptiveStreamRoundTrip(t *testi
 
 			converted, err := ResponsesToAnthropicRequest(&ResponsesRequest{Model: model, Input: raw})
 			require.NoError(t, err)
-			require.Len(t, converted.Messages, 1)
+			// 历史只有 assistant 时前置一条 user 占位消息。
+			require.Len(t, converted.Messages, 2)
+			require.Equal(t, "user", converted.Messages[0].Role)
 			var blocks []AnthropicContentBlock
-			require.NoError(t, json.Unmarshal(converted.Messages[0].Content, &blocks))
+			require.NoError(t, json.Unmarshal(converted.Messages[1].Content, &blocks))
 			require.Len(t, blocks, 1)
 			require.Equal(t, AnthropicContentBlock{Type: "thinking", Thinking: "plan", Signature: "real-stream-sig"}, blocks[0])
 		})
@@ -173,9 +178,11 @@ func TestThinkingSignatureEnvelopeWideGating_AdaptiveModelsUnchanged(t *testing.
 
 			converted, err := ResponsesToAnthropicRequest(&ResponsesRequest{Model: model, Input: raw})
 			require.NoError(t, err)
-			require.Len(t, converted.Messages, 1)
+			// 历史只有 assistant 时前置一条 user 占位消息。
+			require.Len(t, converted.Messages, 2)
+			require.Equal(t, "user", converted.Messages[0].Role)
 			var blocks []AnthropicContentBlock
-			require.NoError(t, json.Unmarshal(converted.Messages[0].Content, &blocks))
+			require.NoError(t, json.Unmarshal(converted.Messages[1].Content, &blocks))
 			require.Len(t, blocks, 1)
 			require.Equal(t, block, blocks[0])
 

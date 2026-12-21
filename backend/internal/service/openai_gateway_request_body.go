@@ -2248,7 +2248,9 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 	changed := false
 	if account.IsOpenAIOAuthLike() {
 		var err error
-		normalized, changed, err = normalizeOpenAIResponsesLegacyIngressWithConfig(opts.Config, body)
+		// FORK-ANCHOR: legacy-messages-normalize-mapped-model-ws（二开：WS 兼容归一化使用账号映射链解析的目标模型）
+		mappedModel := resolveOpenAIAccountUpstreamModelForRequest(account, gjson.GetBytes(body, "model").String(), opts.Compact)
+		normalized, changed, err = normalizeOpenAIResponsesLegacyIngressWithModel(opts.Config, mappedModel, body)
 		if err != nil {
 			return body, false, err
 		}

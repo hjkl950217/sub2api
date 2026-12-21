@@ -108,6 +108,10 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 		mappedModel = account.GetMappedModel(req.Model)
 	}
 
+	// FORK-ANCHOR: gemini-compat-filter-websearch-history（二开：Gemini 兼容路径同样剥离仿真
+	// web_search 历史块；按客户端原始 model 判定协议，覆盖 Responses 与 Chat 兼容入口）
+	claudeBody = FilterWebSearchHistoryBlocks(claudeBody, originalModel)
+
 	geminiReq, err := convertClaudeMessagesToGeminiGenerateContent(claudeBody, mappedModel)
 	if err != nil {
 		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadRequest, "invalid_request_error", err.Error())

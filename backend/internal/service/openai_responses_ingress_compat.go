@@ -25,10 +25,19 @@ var (
 // messages history first and the native input after it; only an input shape
 // that cannot be merged keeps native input and drops the messages alias.
 func normalizeOpenAIResponsesLegacyIngress(body []byte) ([]byte, bool, error) {
-	return normalizeOpenAIResponsesLegacyIngressWithConfig(nil, body)
+	return normalizeOpenAIResponsesLegacyIngressWithModel(nil, "", body)
+}
+
+func normalizeOpenAIResponsesLegacyIngressWithConfig(cfg *config.Config, body []byte) ([]byte, bool, error) {
+	return normalizeOpenAIResponsesLegacyIngressWithModel(cfg, "", body)
 }
 
 func normalizeOpenAIResponsesLegacyIngressValidated(cfg *config.Config, body []byte, validated bool) ([]byte, bool, error) {
+	return normalizeOpenAIResponsesLegacyIngressValidatedWithModel(cfg, "", body, validated)
+}
+
+// FORK-ANCHOR: legacy-messages-normalize-mapped-model（二开：validated 快速路径同样透传映射后模型）
+func normalizeOpenAIResponsesLegacyIngressValidatedWithModel(cfg *config.Config, mappedModel string, body []byte, validated bool) ([]byte, bool, error) {
 	if len(body) == 0 {
 		return body, false, nil
 	}
@@ -56,13 +65,16 @@ func normalizeOpenAIResponsesLegacyIngressValidated(cfg *config.Config, body []b
 			}
 		}
 	}
-	return normalizeOpenAIResponsesLegacyIngressWithConfig(cfg, body)
+	return normalizeOpenAIResponsesLegacyIngressWithModel(cfg, mappedModel, body)
 }
 
-func normalizeOpenAIResponsesLegacyIngressWithConfig(cfg *config.Config, body []byte) ([]byte, bool, error) {
+// FORK-ANCHOR: legacy-messages-normalize-mapped-model（二开：归一化入口接收映射后的目标模型，
+// 供采样参数门控与 thinking 密文分流使用；空值回退请求自身 model）
+func normalizeOpenAIResponsesLegacyIngressWithModel(cfg *config.Config, mappedModel string, body []byte) ([]byte, bool, error) {
 	if len(body) == 0 {
 		return body, false, nil
 	}
+	mappedModel = strings.TrimSpace(mappedModel)
 	// Native requests can contain large image data URLs. Decode the full object
 	// only when a legacy top-level field needs compatibility handling.
 	view := parseRawJSONView(body)
@@ -85,15 +97,28 @@ func normalizeOpenAIResponsesLegacyIngressWithConfig(cfg *config.Config, body []
 		return body, false, fmt.Errorf("normalize legacy Responses ingress: %w", err)
 	}
 
+	// FORK-ANCHOR: legacy-messages-normalize-mapped-model（二开：映射后模型仅在归一化门控内使用，
+	// 不回写请求 model 字段；调用方未提供映射模型时回退请求自身 model）
+	effectiveModel := mappedModel
+	if effectiveModel == "" {
+		if model, _ := request["model"].(string); strings.TrimSpace(model) != "" {
+			effectiveModel = strings.TrimSpace(model)
+		}
+	}
+
 	changed := false
 	// FORK-ANCHOR: legacy-messages-chat-only-top-level-strip（二开：记录是否已通过 messages 分支回写顶层字段，
 	// 决定后续是否仍需独立清理 Chat-only 顶层字段）
 	topLevelApplied := false
+	// FORK-ANCHOR: legacy-messages-non-messages-top-level-conversion（二开：仅 messages 键存在或 prompt
+	// 为字符串别名时执行 Chat 顶层字段转换与清理，commands-only 不清洗原生字段）
+	normalizeLegacyTopLevel := false
 	messagesValue, hasMessages := request["messages"]
 	if hasMessages {
+		normalizeLegacyTopLevel = true
 		messages, messagesAreArray := messagesValue.([]any)
 		if messagesAreArray && len(messages) > 0 {
-			legacy, err := convertLegacyResponsesMessages(cfg, body)
+			legacy, err := convertLegacyResponsesMessages(cfg, effectiveModel, body)
 			if err != nil {
 				return body, false, err
 			}
@@ -130,6 +155,7 @@ func normalizeOpenAIResponsesLegacyIngressWithConfig(cfg *config.Config, body []
 		// prompt; arrays and other shapes are left for upstream validation rather
 		// than being relabeled as a structurally different input value.
 		if promptText, isLegacyString := prompt.(string); isLegacyString {
+			normalizeLegacyTopLevel = true
 			if input, hasInput := request["input"]; !hasInput || input == nil {
 				request["input"] = promptText
 			}
@@ -142,10 +168,13 @@ func normalizeOpenAIResponsesLegacyIngressWithConfig(cfg *config.Config, body []
 		changed = true
 	}
 
-	// FORK-ANCHOR: legacy-messages-chat-only-top-level-strip（二开：prompt 别名、messages 为空
-	// 或 input 不可合并分支没有走字段回写，同样清理 Chat-only 顶层字段与推理模型采样参数）
-	if changed && !topLevelApplied {
-		stripLegacyResponsesChatOnlyTopLevelFields(request, legacyResponsesSamplingAllowed(request))
+	// FORK-ANCHOR: legacy-messages-non-messages-top-level-conversion（二开：messages 为空/非数组、
+	// prompt 字符串别名或 input 不可合并分支先转换为 Responses 顶层字段再清理 Chat-only 字段）
+	if changed && !topLevelApplied && normalizeLegacyTopLevel {
+		if err := applyLegacyResponsesNonMessagesTopLevelFields(cfg, request); err != nil {
+			return body, false, err
+		}
+		stripLegacyResponsesChatOnlyTopLevelFields(request, legacyResponsesSamplingAllowed(effectiveModel, request))
 	}
 
 	if !changed {
@@ -166,18 +195,19 @@ type convertedLegacyResponsesMessages struct {
 	topP                *float64
 	tools               any
 	textFormat          json.RawMessage
-	reasoning           any
+	reasoningEffort     string
 	toolChoice          any
 	serviceTier         string
 	hasChatTools        bool
 	hasChatToolChoice   bool
 	hasWebSearchOptions bool
-	hasReasoningEffort  bool
 	// FORK-ANCHOR: legacy-messages-reasoning-strip-sampling（二开：记录当前模型是否允许 temperature/top_p）
 	samplingAllowed bool
 }
 
-func convertLegacyResponsesMessages(cfg *config.Config, body []byte) (convertedLegacyResponsesMessages, error) {
+// FORK-ANCHOR: legacy-messages-normalize-mapped-model（二开：messages 分支转换前使用映射后的目标模型，
+// 供采样门控与 gAAAA thinking 密文分流使用，不改写请求自身 model）
+func convertLegacyResponsesMessages(cfg *config.Config, mappedModel string, body []byte) (convertedLegacyResponsesMessages, error) {
 	var converted convertedLegacyResponsesMessages
 	var rawRequest map[string]any
 	if err := decodeOpenAIJSONUseNumber(body, &rawRequest); err != nil {
@@ -199,6 +229,11 @@ func convertLegacyResponsesMessages(cfg *config.Config, body []byte) (convertedL
 	if err := json.Unmarshal(chatBody, &chatRequest); err != nil {
 		return converted, fmt.Errorf("normalize legacy Responses messages: %w", err)
 	}
+	// FORK-ANCHOR: legacy-messages-normalize-mapped-model（二开：本地 chatRequest 使用映射后模型参与转换判定，
+	// 不回写 rawRequest 的 model 字段）
+	if mappedModel = strings.TrimSpace(mappedModel); mappedModel != "" {
+		chatRequest.Model = mappedModel
+	}
 	responsesRequest, err := chatCompletionsToResponses(cfg, &chatRequest)
 	if err != nil {
 		return converted, fmt.Errorf("normalize legacy Responses messages: %w", err)
@@ -215,21 +250,12 @@ func convertLegacyResponsesMessages(cfg *config.Config, body []byte) (convertedL
 	converted.temperature = responsesRequest.Temperature
 	converted.topP = responsesRequest.TopP
 	converted.serviceTier = strings.TrimSpace(responsesRequest.ServiceTier)
-	converted.hasReasoningEffort = strings.TrimSpace(chatRequest.ReasoningEffort) != ""
 	// FORK-ANCHOR: legacy-messages-reasoning-strip-sampling（二开：复用 ChatCompletionsToResponses
 	// 的推理模型判定，推理模型在顶层字段清理阶段剥离 temperature/top_p；Chat reasoning_effort
 	// 为空时回退读取原生 reasoning.effort，与非 messages 分支一致）
-	legacyReasoningEffort := strings.TrimSpace(chatRequest.ReasoningEffort)
-	if legacyReasoningEffort == "" {
-		if reasoning, ok := rawRequest["reasoning"].(map[string]any); ok {
-			legacyReasoningEffort, _ = reasoning["effort"].(string)
-			legacyReasoningEffort = strings.TrimSpace(legacyReasoningEffort)
-		}
-	}
+	converted.reasoningEffort = strings.TrimSpace(chatRequest.ReasoningEffort)
+	legacyReasoningEffort := legacyResponsesReasoningEffort(rawRequest)
 	converted.samplingAllowed = apicompat.ChatSamplingParamsAllowed(chatRequest.Model, legacyReasoningEffort)
-	if responsesRequest.Reasoning != nil {
-		converted.reasoning = responsesRequest.Reasoning
-	}
 	// FORK-ANCHOR: legacy-messages-response-format-websearch（二开：legacy messages
 	// 归一化回写 ChatCompletionsToResponses 已产出的 text.format 与 web_search 工具，
 	// 并在顶层字段清理时删除 response_format / web_search_options）
@@ -324,6 +350,60 @@ func normalizeLegacyResponsesToolChoice(raw json.RawMessage) (any, error) {
 	return map[string]any{"type": "function", "name": name}, nil
 }
 
+// FORK-ANCHOR: legacy-messages-non-messages-top-level-conversion（二开：非 messages 分支复用
+// apicompat 共享顶层字段转换，max_tokens/max_completion_tokens、response_format、Chat 形状
+// tools/functions/tool_choice/function_call 与 web_search_options 转为 Responses 形状而非直接删除）
+func applyLegacyResponsesNonMessagesTopLevelFields(cfg *config.Config, request map[string]any) error {
+	projected := make(map[string]any, 8)
+	for _, key := range []string{
+		"max_tokens", "max_completion_tokens", "response_format",
+		"tools", "functions", "tool_choice", "function_call", "web_search_options",
+	} {
+		if value, ok := request[key]; ok {
+			projected[key] = value
+		}
+	}
+	raw, err := marshalOpenAIUpstreamJSON(projected)
+	if err != nil {
+		return fmt.Errorf("normalize legacy Responses top-level fields: %w", err)
+	}
+	var chatRequest apicompat.ChatCompletionsRequest
+	if err := json.Unmarshal(raw, &chatRequest); err != nil {
+		return fmt.Errorf("normalize legacy Responses top-level fields: %w", err)
+	}
+	converted, err := apicompat.ConvertChatTopLevelFieldsToResponses(&chatRequest, configuredMinOutputTokens(cfg))
+	if err != nil {
+		return err
+	}
+	if converted.MaxOutputTokens != nil {
+		request["max_output_tokens"] = *converted.MaxOutputTokens
+	}
+	if converted.Text != nil && len(converted.Text.Format) > 0 {
+		textObject, _ := request["text"].(map[string]any)
+		if textObject == nil {
+			textObject = map[string]any{}
+		}
+		textObject["format"] = converted.Text.Format
+		request["text"] = textObject
+	}
+	hasChatTools := hasChatStyleTools(request) || request["functions"] != nil
+	if hasChatTools && len(converted.Tools) > 0 {
+		request["tools"] = converted.Tools
+	} else if legacyWebSearchOptionsPresent(request["web_search_options"]) {
+		request["tools"] = appendLegacyWebSearchTool(request["tools"])
+	}
+	if hasChatStyleToolChoice(request) || request["function_call"] != nil {
+		if len(converted.ToolChoice) > 0 {
+			choice, err := normalizeLegacyResponsesToolChoice(converted.ToolChoice)
+			if err != nil {
+				return err
+			}
+			request["tool_choice"] = choice
+		}
+	}
+	return nil
+}
+
 func applyLegacyResponsesTopLevelFields(request map[string]any, legacy convertedLegacyResponsesMessages) {
 	if legacy.instructions != "" && strings.TrimSpace(firstNonEmptyString(request["instructions"])) == "" {
 		request["instructions"] = legacy.instructions
@@ -352,9 +432,9 @@ func applyLegacyResponsesTopLevelFields(request map[string]any, legacy converted
 		// FORK-ANCHOR: legacy-messages-websearch-tool-append（二开：web_search_options 生成的 web_search 工具追加到 tools）
 		request["tools"] = appendLegacyWebSearchTool(request["tools"])
 	}
-	if legacy.hasReasoningEffort && legacy.reasoning != nil {
-		request["reasoning"] = legacy.reasoning
-	}
+	// FORK-ANCHOR: legacy-messages-reasoning-effort-precedence（二开：messages 与非 messages 分支共用
+	// reasoning_effort 覆盖规则，保留原生 reasoning 其它字段）
+	applyLegacyResponsesReasoningEffort(request, legacy.reasoningEffort)
 	if legacy.hasChatToolChoice && legacy.toolChoice != nil {
 		request["tool_choice"] = legacy.toolChoice
 	}
@@ -371,18 +451,10 @@ func applyLegacyResponsesTopLevelFields(request map[string]any, legacy converted
 // 协议不接受的 Chat-only 顶层字段，避免带到 Responses 上游）
 func stripLegacyResponsesChatOnlyTopLevelFields(request map[string]any, samplingAllowed bool) {
 	// FORK-ANCHOR: legacy-messages-reasoning-effort-to-reasoning（二开：顶层 reasoning_effort
-	// 转成 Responses 的 reasoning.effort，避免非 messages 分支直接删除导致推理档位丢失）
+	// 转成 Responses 的 reasoning.effort，避免非 messages 分支直接删除导致推理档位丢失；
+	// 与非 messages 分支共享同一覆盖与保留规则）
 	if effort, ok := request["reasoning_effort"].(string); ok {
-		if trimmed := strings.TrimSpace(effort); trimmed != "" {
-			switch reasoning := request["reasoning"].(type) {
-			case nil:
-				request["reasoning"] = map[string]any{"effort": trimmed, "summary": "auto"}
-			case map[string]any:
-				if existing, _ := reasoning["effort"].(string); strings.TrimSpace(existing) == "" {
-					reasoning["effort"] = trimmed
-				}
-			}
-		}
+		applyLegacyResponsesReasoningEffort(request, effort)
 	}
 	if !samplingAllowed {
 		delete(request, "temperature")
@@ -398,19 +470,50 @@ func stripLegacyResponsesChatOnlyTopLevelFields(request map[string]any, sampling
 	}
 }
 
-// FORK-ANCHOR: legacy-messages-reasoning-strip-sampling（二开：非 messages 分支按请求自身判定
-// 是否保留 temperature/top_p）
+// FORK-ANCHOR: legacy-messages-reasoning-strip-sampling（二开：非 messages 分支按映射后目标模型
+// 与统一的 effort 优先级判定是否保留 temperature/top_p）
 // legacyResponsesSamplingAllowed 在没有经过 convertLegacyResponsesMessages 的分支里，
-// 从请求本身读取模型与推理档位，判断是否应保留 temperature/top_p。
-func legacyResponsesSamplingAllowed(request map[string]any) bool {
-	model, _ := request["model"].(string)
-	effort, _ := request["reasoning_effort"].(string)
-	if strings.TrimSpace(effort) == "" {
-		if reasoning, ok := request["reasoning"].(map[string]any); ok {
-			effort, _ = reasoning["effort"].(string)
+// 优先使用映射后的目标模型，从请求本身读取推理档位，判断是否应保留 temperature/top_p。
+func legacyResponsesSamplingAllowed(mappedModel string, request map[string]any) bool {
+	model := strings.TrimSpace(mappedModel)
+	if model == "" {
+		model, _ = request["model"].(string)
+		model = strings.TrimSpace(model)
+	}
+	return apicompat.ChatSamplingParamsAllowed(model, legacyResponsesReasoningEffort(request))
+}
+
+// FORK-ANCHOR: legacy-messages-reasoning-effort-precedence（二开：抽取共享 effort 解析，
+// 顶层 reasoning_effort 优先于原生 reasoning.effort，messages 与非 messages 分支共用）
+func legacyResponsesReasoningEffort(request map[string]any) string {
+	if effort, ok := request["reasoning_effort"].(string); ok {
+		if trimmed := strings.TrimSpace(effort); trimmed != "" {
+			return trimmed
 		}
 	}
-	return apicompat.ChatSamplingParamsAllowed(model, strings.TrimSpace(effort))
+	if reasoning, ok := request["reasoning"].(map[string]any); ok {
+		effort, _ := reasoning["effort"].(string)
+		return strings.TrimSpace(effort)
+	}
+	return ""
+}
+
+// FORK-ANCHOR: legacy-messages-reasoning-effort-precedence（二开：顶层 reasoning_effort 强制覆盖
+// 原生 reasoning.effort，无原生 summary 时补 summary="auto"，保留其它原生 reasoning 字段）
+func applyLegacyResponsesReasoningEffort(request map[string]any, effort string) {
+	trimmed := strings.TrimSpace(effort)
+	if trimmed == "" {
+		return
+	}
+	switch reasoning := request["reasoning"].(type) {
+	case nil:
+		request["reasoning"] = map[string]any{"effort": trimmed, "summary": "auto"}
+	case map[string]any:
+		reasoning["effort"] = trimmed
+		if summary, _ := reasoning["summary"].(string); strings.TrimSpace(summary) == "" {
+			reasoning["summary"] = "auto"
+		}
+	}
 }
 
 // FORK-ANCHOR: legacy-messages-websearch-options-present（二开：判断 legacy 请求是否带 web_search_options 对象）

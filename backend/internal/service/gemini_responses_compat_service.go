@@ -11,6 +11,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 type geminiOpenAIProtocol int
@@ -42,7 +43,13 @@ func (s *GeminiMessagesCompatService) ForwardAsResponses(
 ) (*ForwardResult, error) {
 	startTime := time.Now()
 
-	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)
+	// FORK-ANCHOR: legacy-messages-normalize-mapped-model-gemini（二开：Gemini Responses 兼容路径按
+	// forwardClaudeBodyAsOpenAI 同款映射规则预解析目标模型，再做 legacy 归一化门控）
+	normalizeModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
+	if account != nil && (account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount) {
+		normalizeModel = account.GetMappedModel(normalizeModel)
+	}
+	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithModel(s.cfg, normalizeModel, body)
 	if err != nil {
 		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())
 	}

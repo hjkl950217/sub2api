@@ -553,6 +553,10 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		mappedModel = account.GetMappedModel(req.Model)
 	}
 
+	// FORK-ANCHOR: gemini-messages-filter-websearch-history（二开：Gemini Messages 兼容路径同样
+	// 剥离仿真 web_search 历史块；按客户端原始 model 判定协议，与 forwardClaudeBodyAsOpenAI 对齐）
+	body = FilterWebSearchHistoryBlocks(body, originalModel)
+
 	// Vertex 账号的响应由 antigravity 处理器渲染：思考内容、thoughtSignature 与缓存用量都会回传给客户端，
 	// 非流式响应同样带思考内容；回给客户端的思考签名带 geminiVertexThinkingSignatureMarker。
 	renderWithAntigravity := account.IsVertexServiceAccount()
