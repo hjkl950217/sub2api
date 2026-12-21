@@ -39,16 +39,26 @@ func TestRMNativeSamplingClampedToUnitInterval(t *testing.T) {
 	require.Equal(t, 1.5, *def.TopP)
 }
 
-// R→M#7：首条为 assistant 时前置 user 占位；NativeAnthropicTarget 下空 input 合成占位。
+// R→M#7：NativeAnthropicTarget 下首条为 assistant 时前置 user 占位、空 input 合成占位；
+// 默认（Gemini/Antigravity）路径两者都不做，保持既有结构。
 func TestRMMessagesInvariants(t *testing.T) {
 	assistantFirst := &ResponsesRequest{
 		Model: "claude-sonnet-4-6",
 		Input: json.RawMessage(`[{"type":"message","role":"assistant","content":"prior"},{"type":"message","role":"user","content":"next"}]`),
 	}
-	out, err := ResponsesToAnthropicRequest(assistantFirst)
+	out, err := ResponsesToAnthropicRequestWithOptions(assistantFirst, ResponsesAnthropicOptions{NativeAnthropicTarget: true})
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, len(out.Messages), 2)
 	require.Equal(t, "user", out.Messages[0].Role)
+
+	// 默认路径不前置占位：首条仍是 assistant，不改变 Gemini/Antigravity 请求结构。
+	defaultPrepend, err := ResponsesToAnthropicRequest(&ResponsesRequest{
+		Model: "claude-sonnet-4-6",
+		Input: json.RawMessage(`[{"type":"message","role":"assistant","content":"prior"},{"type":"message","role":"user","content":"next"}]`),
+	})
+	require.NoError(t, err)
+	require.Len(t, defaultPrepend.Messages, 2)
+	require.Equal(t, "assistant", defaultPrepend.Messages[0].Role)
 
 	empty := &ResponsesRequest{Model: "claude-sonnet-4-6", Input: json.RawMessage(`[]`)}
 	nativeOut, err := ResponsesToAnthropicRequestWithOptions(empty, ResponsesAnthropicOptions{NativeAnthropicTarget: true})

@@ -37,13 +37,18 @@ func TestStreamAccumulationAnthropicPublicStringsAndReset(t *testing.T) {
 				block.Signature = "seed-"
 			}
 			AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "content_block_start", ContentBlock: block}, state)
+			appendDelta := func(value string) {
+				AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "content_block_delta", Delta: tc.delta(value)}, state)
+			}
 			if tc.name == "thinking" || tc.name == "signature" {
 				require.Equal(t, "seed-", *tc.field(state), "content block seeds remain visible")
 			} else {
+				if tc.name == "text" {
+					// 文本块改为懒开 item/part：首个可见 delta 才打开 part 并重置累积器，
+					// 所以先喂一个 delta 打开 part，再模拟外部赋值。
+					appendDelta("open")
+				}
 				*tc.field(state) = "seed-"
-			}
-			appendDelta := func(value string) {
-				AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "content_block_delta", Delta: tc.delta(value)}, state)
 			}
 
 			appendDelta("one")

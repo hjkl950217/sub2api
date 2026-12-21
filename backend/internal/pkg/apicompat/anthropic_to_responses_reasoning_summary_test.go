@@ -284,12 +284,9 @@ func TestAnthropicEventToResponses_SignatureOnlyThinkingRoundTrip(t *testing.T) 
 	require.NoError(t, err)
 	converted, err := ResponsesToAnthropicRequest(&ResponsesRequest{Model: model, Input: raw})
 	require.NoError(t, err)
-	// FORK: 历史以 reasoning/function_call 起头时，转换层按 Anthropic「首条必须是 user」不变量前置
-	// 一条 user 占位消息；断言实际签名块与工具调用仍原样保留在后一条 assistant 消息里。
-	require.Len(t, converted.Messages, 3)
-	require.Equal(t, "user", converted.Messages[0].Role)
+	require.Len(t, converted.Messages, 2)
 	var blocks []AnthropicContentBlock
-	require.NoError(t, json.Unmarshal(converted.Messages[1].Content, &blocks))
+	require.NoError(t, json.Unmarshal(converted.Messages[0].Content, &blocks))
 	require.Len(t, blocks, 2)
 	require.Equal(t, AnthropicContentBlock{Type: "thinking", Signature: "opaque-signature"}, blocks[0])
 	require.Equal(t, "lookup", blocks[1].Name)

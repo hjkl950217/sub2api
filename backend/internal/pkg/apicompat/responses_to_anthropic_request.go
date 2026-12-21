@@ -772,15 +772,18 @@ func anthropicPlaceholderUserMessage() AnthropicMessage {
 // 重排）之后修复 Anthropic 的两条对话不变量：首条消息必须是 user；messages 不能为空。
 //
 // 首条为 assistant/function_call（历史被裁剪）时前置一条 user 占位消息——tool 配对
-// 已经完成，前置的 user 不会拆散 tool_use↔tool_result 相邻配对。messages 为空的兜底
-// 仅在 allowEmptyFallback（NativeAnthropicTarget）下生效：默认 Gemini/Antigravity
-// 路径保留「丢弃不可识别分片得到空 messages」的既有行为。
-// FORK-ANCHOR: responses-anthropic-messages-invariants（二开：首条 assistant 前置 user 占位；NativeAnthropicTarget 下空 messages 合成 user 占位）
-func ensureAnthropicMessagesInvariants(messages []AnthropicMessage, allowEmptyFallback bool) []AnthropicMessage {
+// 已经完成，前置的 user 不会拆散 tool_use↔tool_result 相邻配对。
+//
+// 两条兜底都只对原生 Anthropic 上游（NativeAnthropicTarget）生效：Gemini/Antigravity
+// 兼容路径不需要 Anthropic 的首条 user 规则，也不该被塞进一条 "(empty)" 轮次——那会
+// 改变 Gemini 请求的 contents 结构。默认路径保留「丢弃不可识别分片得到空 messages」
+// 与「首条 assistant 原样下发」的既有行为。
+// FORK-ANCHOR: responses-anthropic-messages-invariants（二开：NativeAnthropicTarget 下首条 assistant 前置 user 占位、空 messages 合成 user 占位）
+func ensureAnthropicMessagesInvariants(messages []AnthropicMessage, nativeAnthropicTarget bool) []AnthropicMessage {
+	if !nativeAnthropicTarget {
+		return messages
+	}
 	if len(messages) == 0 {
-		if !allowEmptyFallback {
-			return messages
-		}
 		return []AnthropicMessage{anthropicPlaceholderUserMessage()}
 	}
 	if messages[0].Role != "user" {
