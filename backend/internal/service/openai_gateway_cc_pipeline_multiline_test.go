@@ -1,3 +1,5 @@
+//go:build unit
+
 package service
 
 import (
@@ -22,6 +24,64 @@ func runScanCCStream(t *testing.T, body string) (ccStreamScanState, []apicompat.
 		chunks = append(chunks, *chunk)
 	})
 	return st, chunks
+}
+
+// runScanCCStreamWithAccount 用指定账号驱动 scanCCStream，覆盖需要 reasoning
+// 归一化钩子的场景（Ollama Cloud / openai_chat_reasoning_content extra）。
+func runScanCCStreamWithAccount(t *testing.T, account *Account, model, body string) (ccStreamScanState, []apicompat.ChatCompletionsChunk) {
+	t.Helper()
+	svc := &OpenAIGatewayService{}
+	resp := &http.Response{Body: io.NopCloser(strings.NewReader(body))}
+	var chunks []apicompat.ChatCompletionsChunk
+	st := svc.scanCCStream(nil, resp, account, model, "test", "req-test", time.Now(), func(chunk *apicompat.ChatCompletionsChunk) {
+		chunks = append(chunks, *chunk)
+	})
+	return st, chunks
+}
+
+// TestScanCCStream_MultiLineDataFrameNormalizesReasoning 覆盖 Ollama Cloud 账号
+// 上被拆成多行 data 的帧：每行单独看都不是合法 JSON，逐物理行归一化无法识别
+// 字段，归一化必须作用在拼接完成的 payload 上，否则 thinking 字段会被静默丢弃。
+func TestScanCCStream_MultiLineDataFrameNormalizesReasoning(t *testing.T) {
+	account := ollamaUpstreamTestAccount(PlatformDeepseek, 951)
+	body := strings.Join([]string{
+		`data: {"id":"c1","object":"chat.completion.chunk","model":"deepseek-v4-flash",`,
+		`data: "choices":[{"index":0,"delta":{"thinking":"multi-line thought"},`,
+		`data: "finish_reason":null}]}`,
+		``,
+		`data: {"id":"c2","object":"chat.completion.chunk","model":"deepseek-v4-flash","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+
+	st, chunks := runScanCCStreamWithAccount(t, account, "deepseek-v4-flash", body)
+
+	require.True(t, st.SawDone)
+	require.NoError(t, st.Err)
+	require.Len(t, chunks, 2)
+	require.NotNil(t, chunks[0].Choices[0].Delta.ReasoningContent, "多行 data 帧的 thinking 必须归一化成 reasoning_content")
+	require.Equal(t, "multi-line thought", *chunks[0].Choices[0].Delta.ReasoningContent)
+}
+
+// TestScanCCStream_SingleLineDataReasoningUnchanged 是单行帧对照：归一化仍按
+// 原行为生效，reasoning 与 thinking 别名都映射到 reasoning_content。
+func TestScanCCStream_SingleLineDataReasoningUnchanged(t *testing.T) {
+	account := ollamaUpstreamTestAccount(PlatformDeepseek, 952)
+	for _, field := range []string{"reasoning", "thinking"} {
+		t.Run(field, func(t *testing.T) {
+			body := strings.Join([]string{
+				`data: {"id":"c1","object":"chat.completion.chunk","model":"deepseek-v4-flash","choices":[{"index":0,"delta":{"` + field + `":"single thought"},"finish_reason":null}]}`,
+				``,
+				`data: [DONE]`,
+				``,
+			}, "\n")
+			_, chunks := runScanCCStreamWithAccount(t, account, "deepseek-v4-flash", body)
+			require.Len(t, chunks, 1)
+			require.NotNil(t, chunks[0].Choices[0].Delta.ReasoningContent)
+			require.Equal(t, "single thought", *chunks[0].Choices[0].Delta.ReasoningContent)
+		})
+	}
 }
 
 // TestScanCCStream_SingleLineDataUnchanged 是单行 data 的对照用例：行为必须与

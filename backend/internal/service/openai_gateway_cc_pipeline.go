@@ -348,6 +348,11 @@ func (s *OpenAIGatewayService) scanCCStream(
 			st.Err = failure
 			return true, true, nil
 		}
+		// FORK-ANCHOR: cc-scan-multiline-reasoning-normalize（二开：reasoning/thinking
+		// 归一化作用于拼接完成的 payload。被拆成多行 data 的帧每一行单独看都不是
+		// 合法 JSON，逐物理行归一化无法识别字段，必须在解析前对完整载荷再做一次；
+		// 已含 reasoning_content 的帧不改写，单行帧结果与原逐行钩子一致。）
+		payload = string(applyRawChatCompletionsReasoningCompatResponse(account, upstreamModel, []byte(payload)))
 		// 观察上游 CC chunk 回显的 model / service_tier（计费以回显为准）。
 		// CC chunk 无 type 字段，按 untyped payload 观察（上游约束：只有终止
 		// 事件与无类型 body 报告实际处理档位）。

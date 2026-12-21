@@ -61,6 +61,26 @@ func TestChatChunkStartsResponsesOutputOnlyChoiceZero(t *testing.T) {
 			payload: `{"choices":[{"index":0,"delta":{"reasoning":"thought"}}]}`,
 			want:    true,
 		},
+		{
+			name:    "choice0_blank_reasoning_content",
+			payload: `{"choices":[{"index":0,"delta":{"reasoning_content":"   "}}]}`,
+			want:    false,
+		},
+		{
+			name:    "choice0_newline_only_reasoning_content",
+			payload: `{"choices":[{"index":0,"delta":{"reasoning_content":"\n\t"}}]}`,
+			want:    false,
+		},
+		{
+			name:    "choice0_blank_reasoning_alias",
+			payload: `{"choices":[{"index":0,"delta":{"reasoning":"  \n"}}]}`,
+			want:    false,
+		},
+		{
+			name:    "choice0_blank_content_still_counts",
+			payload: `{"choices":[{"index":0,"delta":{"content":"  "}}]}`,
+			want:    true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -113,4 +133,44 @@ func TestResponsesChatFallback_MultiLineDataFrame(t *testing.T) {
 	require.Contains(t, out, `"delta":"multi-line hello"`)
 	require.Contains(t, out, "event: response.completed")
 	require.Contains(t, out, "multi-line hello")
+}
+
+// 只有空白推理的流：桥接层抑制空白 reasoning 项，service 层首输出判定也按
+// TrimSpace 非空计算，因此整条流没有任何模型输出，必须走 EMPTY_RESPONSE
+// 换号，而不是给客户端一个 output 为空的 completed。
+func TestResponsesChatFallback_BlankReasoningOnlyStreamBecomesFailover(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	body := []byte(`{"model":"deepseek-reasoner","input":"hello","stream":true}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	upstreamBody := strings.Join([]string{
+		`data: {"id":"chatcmpl_blank","object":"chat.completion.chunk","model":"deepseek-reasoner","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"   "},"finish_reason":null}]}`,
+		"",
+		`data: {"id":"chatcmpl_blank","object":"chat.completion.chunk","model":"deepseek-reasoner","choices":[{"index":0,"delta":{"reasoning_content":"\n\t"},"finish_reason":null}]}`,
+		"",
+		`data: {"id":"chatcmpl_blank","object":"chat.completion.chunk","model":"deepseek-reasoner","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n")
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_blank_reasoning_stream"}},
+		Body:       io.NopCloser(strings.NewReader(upstreamBody)),
+	}}
+	svc := &OpenAIGatewayService{
+		cfg:          rawChatCompletionsTestConfig(),
+		httpUpstream: upstream,
+	}
+
+	result, err := svc.Forward(context.Background(), c, forceChatResponsesFallbackAccount(), body)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr, "空白推理流必须按空响应换号")
+	require.Nil(t, result)
+	require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+	require.Empty(t, rec.Body.String(), "空白推理流不得向客户端写出 completed 事件")
 }

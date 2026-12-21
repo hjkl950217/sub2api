@@ -385,6 +385,12 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 // FORK-ANCHOR: responses-chat-fallback-reasoning-alias-output（二开：首输出判定
 // 与 ChatDelta.reasoningText 对齐，reasoning 别名非空也算模型输出，避免只有
 // reasoning 别名的流被判成 EMPTY_RESPONSE。）
+// FORK-ANCHOR: responses-chat-fallback-blank-reasoning-not-output（二开：推理按
+// strings.TrimSpace 非空才算模型输出，与桥接层空白推理抑制、M→C 静默拒绝判定
+// 口径一致；只有空白的推理流不应算作已产出。）
+// 范围声明：本判定只服务 R→C 回退的流式首输出与 messages 回退的 FirstTokenMs。
+// 非流式（pickChoiceZero 回退首候选、空白推理产项）与 C→A 边界的既有行为不在
+// 本次范围内，均已有测试固定。
 func chatChunkStartsResponsesOutput(chunk *apicompat.ChatCompletionsChunk) bool {
 	if chunk == nil {
 		return false
@@ -397,9 +403,10 @@ func chatChunkStartsResponsesOutput(chunk *apicompat.ChatCompletionsChunk) bool 
 			continue
 		}
 		delta := choice.Delta
+		// 正文仍按非空字符串判定：空白正文会写出 output_text，不随之收窄。
 		if (delta.Content != nil && *delta.Content != "") ||
-			(delta.ReasoningContent != nil && *delta.ReasoningContent != "") ||
-			(delta.Reasoning != nil && *delta.Reasoning != "") ||
+			(delta.ReasoningContent != nil && strings.TrimSpace(*delta.ReasoningContent) != "") ||
+			(delta.Reasoning != nil && strings.TrimSpace(*delta.Reasoning) != "") ||
 			len(delta.ToolCalls) > 0 {
 			return true
 		}

@@ -1738,6 +1738,13 @@ type ChatCompletionsToResponsesStreamState struct {
 
 	Text      strings.Builder
 	Reasoning strings.Builder
+	// FORK-ANCHOR: responses-chat-reasoning-sealed-snapshot（二开：记录 reasoning 项
+	// 封口时的文本快照。封口后上游仍可能补发 reasoning，终止输出必须用快照，
+	// 保证 completed.output 与流内 reasoning_summary_text.done 的摘要一致。
+	// ReasoningSealed 表示快照已记录，与 ReasoningDone 区分——从未流式打开过的
+	// 推理也会被标 done。）
+	ReasoningSealedText string
+	ReasoningSealed     bool
 	// FORK-ANCHOR: responses-chat-blank-reasoning-pending（二开：暂存 reasoning
 	// 项打开前的空白推理增量，等真实推理到达时一并写出。）
 	ReasoningPending strings.Builder
@@ -2256,6 +2263,10 @@ func closeChatReasoningItem(state *ChatCompletionsToResponsesStreamState) []Resp
 	}
 	state.ReasoningOpen = false
 	reasoning := state.Reasoning.String()
+	// FORK-ANCHOR: responses-chat-reasoning-seal-snapshot（二开：封口时记录文本
+	// 快照，封口后迟到的推理只留在 state.Reasoning，不再进入终止输出。）
+	state.ReasoningSealedText = reasoning
+	state.ReasoningSealed = true
 	return []ResponsesStreamEvent{
 		chatToResponsesEvent(state, "response.reasoning_summary_text.done", &ResponsesStreamEvent{
 			OutputIndex:  state.ReasoningIndex,
@@ -2519,12 +2530,18 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 	if strings.TrimSpace(state.Reasoning.String()) != "" && state.ReasoningItemID != "" {
 		// FORK-ANCHOR: responses-chat-completed-reasoning-item-id（二开：completed.output
 		// 的 reasoning 项沿用流事件里的 ReasoningItemID，不再重新生成。）
+		// FORK-ANCHOR: responses-chat-reasoning-sealed-output（二开：已封口的项用
+		// 封口时快照，不把封口后迟到的增量并进终止输出，保证与 done 事件文本一致。）
+		reasoningText := state.Reasoning.String()
+		if state.ReasoningSealed {
+			reasoningText = state.ReasoningSealedText
+		}
 		entries = append(entries, outputEntry{outputIndex: state.ReasoningIndex, output: ResponsesOutput{
 			Type: "reasoning",
 			ID:   state.ReasoningItemID,
 			Summary: []ResponsesSummary{{
 				Type: "summary_text",
-				Text: state.Reasoning.String(),
+				Text: reasoningText,
 			}},
 		}})
 	}
