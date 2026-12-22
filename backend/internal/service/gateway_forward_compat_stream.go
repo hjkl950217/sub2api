@@ -53,6 +53,51 @@ type anthropicCompatStream struct {
 	upstreamErrPayload string
 	// readErr 是上游流结束的原因（io.EOF、读错误或 errAnthropicNativeStreamIdle）。
 	readErr error
+	// pendingFrameErr 保存读完最后一个未以空行收尾的帧后应返回的读错误。
+	pendingFrameErr error
+}
+
+// FORK-ANCHOR: cc-platform-sse-frame-reader（二开：平台 Anthropic C→M 路径按完整事件帧
+// 读取，兼容 data-only 帧、多行 data、event/data 顺序颠倒与 [DONE] 终止哨兵）
+// nextFrame 返回下一个事件的 event 名与拼接后的 data；ok=false 表示上游流结束。
+func (st *anthropicCompatStream) nextFrame() (string, string, bool) {
+	if st.pendingFrameErr != nil {
+		st.readErr = st.pendingFrameErr
+		st.pendingFrameErr = nil
+		return "", "", false
+	}
+	var eventName string
+	var dataLines []string
+	for {
+		line, ok := st.nextLine()
+		if !ok {
+			if len(dataLines) > 0 || eventName != "" {
+				st.pendingFrameErr = st.readErr
+				return eventName, strings.Join(dataLines, "\n"), true
+			}
+			return "", "", false
+		}
+		trimmed := strings.TrimSpace(line)
+		// FORK-ANCHOR: cc-platform-sse-frame-boundary-cr（二开：只有真正的空行才是 SSE 事件边界，
+		// 纯空白行不是；与 anthropicSSEFrameReader 的 R→M-10 口径一致）
+		if strings.TrimRight(line, "\r") == "" {
+			if len(dataLines) > 0 || eventName != "" {
+				return eventName, strings.Join(dataLines, "\n"), true
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, ":") {
+			continue
+		}
+		if payload, ok := extractOpenAISSEDataLine(line); ok {
+			dataLines = append(dataLines, payload)
+			continue
+		}
+		if name, ok := extractOpenAISSEEventLine(line); ok {
+			eventName = name
+			continue
+		}
+	}
 }
 
 // anthropicCompatStreamFailure 描述客户端在线时上游流未正常结束的原因：

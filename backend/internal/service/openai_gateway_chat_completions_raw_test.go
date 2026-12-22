@@ -539,6 +539,10 @@ func TestForwardAsRawChatCompletions_StreamErrorFailover(t *testing.T) {
 		{name: "after content", event: "error", payload: `{"error":{"type":"server_is_overloaded","message":"try again later"}}`, content: true},
 		{name: "invalid request", event: "error", payload: `{"error":{"type":"invalid_request_error","message":"invalid request"}}`},
 		{name: "context window", payload: `{"error":{"code":"context_length_exceeded","message":"input exceeds the context window"}}`},
+		{name: "content policy violation", event: "error", payload: `{"error":{"type":"content_policy_violation","message":"content policy violation"}}`},
+		{name: "invalid prompt", event: "error", payload: `{"error":{"code":"invalid_prompt","message":"invalid prompt"}}`},
+		{name: "policy message", event: "error", payload: `{"error":{"type":"invalid_request_error","message":"request violates policy"}}`},
+		{name: "non-account forbidden", event: "error", payload: `{"error":{"type":"permission_error","message":"forbidden"}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte(`{"model":"gpt-5.5","messages":[{"role":"user","content":"hello"}],"stream":true}`)
@@ -580,6 +584,37 @@ func TestForwardAsRawChatCompletions_StreamErrorFailover(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestForwardAsRawChatCompletions_StreamErrorDeterministicMultilineDoesNotFailover(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"model":"gpt-5.5","messages":[{"role":"user","content":"hello"}],"stream":true}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	lines := []string{
+		`data: {"id":"chatcmpl_policy","object":"chat.completion.chunk","model":"gpt-5.5","choices":[{"index":0,"delta":{"role":"assistant"}}]}`,
+		"",
+		`data: {`,
+		`data: "error":{"type":"content_policy_violation","message":"content policy violation"}}`,
+		"",
+		`data: [DONE]`,
+		"",
+	}
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(strings.Join(lines, "\n"))),
+	}}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+	result, err := svc.forwardAsRawChatCompletions(context.Background(), c, rawChatCompletionsTestAccount(), body, "")
+	require.Error(t, err)
+	var failoverErr *UpstreamFailoverError
+	require.False(t, errors.As(err, &failoverErr), "deterministic multiline stream error must not rotate accounts")
+	require.NotNil(t, result)
+	require.Contains(t, rec.Body.String(), "content policy violation")
+	require.NotContains(t, rec.Body.String(), "[DONE]")
 }
 
 func TestForwardAsRawChatCompletions_SilentRefusalToolCallsExempt(t *testing.T) {

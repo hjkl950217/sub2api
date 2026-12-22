@@ -132,7 +132,9 @@ func (s *GatewayService) ForwardAsResponses(
 
 	// FORK-ANCHOR: responses-forward-filter-websearch-history（二开：Responses→Anthropic 转换后
 	// 剥离仿真 web_search 历史块，与 openai_gateway_responses_anthropic_native.go 对齐）
-	anthropicBody = FilterWebSearchHistoryBlocks(anthropicBody, mappedModel)
+	// FORK-ANCHOR: responses-forward-strip-empty-text-blocks（二开：补 StripEmptyTextBlocks，
+	// 与 openai_gateway_responses_anthropic_native.go 的预过滤链对齐）
+	anthropicBody = StripEmptyTextBlocks(FilterWebSearchHistoryBlocks(anthropicBody, mappedModel))
 
 	// 6. Apply Claude Code mimicry for OAuth accounts (non-Claude-Code endpoints).
 	// OpenAI Responses 协议进来的请求永远不是 Claude Code 客户端，所以对 OAuth 账号

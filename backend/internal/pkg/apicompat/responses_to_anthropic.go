@@ -462,6 +462,10 @@ func resToAnthHandleCreated(evt *ResponsesStreamEvent, state *ResponsesEventToAn
 
 // FORK-ANCHOR: mtr-message-start-fallback-helper（二开：message_start 构造逻辑抽出，供 response.created 与省略 created 的兜底共用）
 func resToAnthMessageStartEvent(state *ResponsesEventToAnthropicState) AnthropicStreamEvent {
+	// FORK-ANCHOR: mtr-message-start-id-fallback（二开：上游省略 response.created 时合成非空 message.id）
+	if strings.TrimSpace(state.ResponseID) == "" {
+		state.ResponseID = generateResponsesID()
+	}
 	return AnthropicStreamEvent{
 		Type: "message_start",
 		Message: &AnthropicResponse{
@@ -494,6 +498,9 @@ func resToAnthHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesE
 			return nil
 		}
 		var events []AnthropicStreamEvent
+		// FORK-ANCHOR: mtr-tag-guard-finish-on-block-boundary（二开：工具调用/新块边界先收尾标签
+		// 守卫并重置 mode，否则工具调用后的新文本块行首思考标签不会被拦截；对齐 CC 直桥）
+		events = append(events, resToAnthEmitSpans(state.textGuard.finish(), responsesTextPart{}, state)...)
 		events = append(events, closeCurrentBlock(state)...)
 
 		idx := state.ContentBlockIndex
@@ -524,6 +531,9 @@ func resToAnthHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesE
 
 	case "reasoning":
 		var events []AnthropicStreamEvent
+		// FORK-ANCHOR: mtr-tag-guard-finish-on-block-boundary（二开：工具调用/新块边界先收尾标签
+		// 守卫并重置 mode，否则工具调用后的新文本块行首思考标签不会被拦截；对齐 CC 直桥）
+		events = append(events, resToAnthEmitSpans(state.textGuard.finish(), responsesTextPart{}, state)...)
 		events = append(events, closeCurrentBlock(state)...)
 
 		idx := state.ContentBlockIndex
@@ -599,8 +609,10 @@ func resToAnthEmitThinkingText(text string, state *ResponsesEventToAnthropicStat
 		state.CurrentBlockType = "thinking"
 		// FORK-ANCHOR: responses-anthropic-empty-thinking-no-synthetic-sig（二开：新开 thinking 块时重置正文标记）
 		// FORK-ANCHOR: mtr-thinking-terminal-signature-backfill-tag-open（二开：标签改道开启的 thinking 块没有对应 reasoning item）
+		// FORK-ANCHOR: mtr-pending-thinking-signature-reset（二开：新开 thinking 块不继承上一 reasoning 的残留签名）
 		state.currentThinkingHasText = false
 		state.currentThinkingItemID = ""
+		state.PendingThinkingSignature = ""
 
 		events = append(events, AnthropicStreamEvent{
 			Type:  "content_block_start",

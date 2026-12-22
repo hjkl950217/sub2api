@@ -375,11 +375,20 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	usage := scan.Usage
 
 	if scan.Err != nil {
+		// FORK-ANCHOR: cc-fallback-stream-chunk-shape-validation（二开：畸形流式 chunk
+		// 未输出时走 upstream_stream_invalid_chunk 换号，已输出时保留已写内容并按流错误返回）
+		if errors.Is(scan.Err, ErrOpenAIUpstreamStreamInvalidChunk) && !clientOutputStarted && !c.Writer.Written() {
+			return nil, newOpenAIRawStreamInvalidChunkFailoverError(c, account, requestID, scan.Err)
+		}
 		// FORK-ANCHOR: messages-cc-stream-error-failover（二开：HTTP 200 流内 error 且尚无正文时换号，与 responses chat fallback 一致；已写出正文时补发 error 事件）
 		var failure *ccStreamUpstreamError
 		if errors.As(scan.Err, &failure) {
 			if !clientOutputStarted && !c.Writer.Written() {
-				return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, failure.Payload, failure.Message, upstreamModel, resp.Header)
+				// FORK-ANCHOR: messages-fallback-deterministic-stream-error-no-failover（二开：确定性
+				// 客户端错误未输出时也不跨账号重放，与 R→C 回退及 C→C 直转一致）
+				if !ccStreamErrorIsDeterministic(failure.Payload, failure.Message) {
+					return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, failure.Payload, failure.Message, upstreamModel, resp.Header)
+				}
 			}
 			// FORK-ANCHOR: messages-cc-stream-error-after-output-sse（二开：已输出后流内错误写 Anthropic event: error；不写 message_stop，仍按流错误返回）
 			message := s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", failure.Payload, failure.Message)

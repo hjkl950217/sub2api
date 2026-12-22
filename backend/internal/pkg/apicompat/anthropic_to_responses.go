@@ -408,6 +408,12 @@ func anthropicAssistantToResponses(raw json.RawMessage, model string) ([]Respons
 		if b.Thinking != "" {
 			summary = append(summary, ResponsesSummary{Type: "summary_text", Text: b.Thinking})
 		}
+		// FORK-ANCHOR: anthropic-thinking-signature-target-matrix（二开：GPT 目标不接收外来
+		// Anthropic 签名，丢弃 encrypted_content 仅保留 summary）
+		if isForeignAnthropicSignatureForGPTTarget(model, sig) {
+			items = append(items, ResponsesInputItem{Type: "reasoning", Summary: &summary})
+			continue
+		}
 		items = append(items, ResponsesInputItem{
 			Type:             "reasoning",
 			EncryptedContent: sig,
@@ -696,6 +702,11 @@ func convertAnthropicToolsToResponses(tools []AnthropicTool) []ResponsesTool {
 		if unsupportedAnthropicServerTool(t.Type) {
 			continue
 		}
+		// FORK-ANCHOR: responses-anthropic-empty-tool-name-filter（二开：空名工具跳过，与 Chat 路径
+		// responses-nested-function-tool 的防御口径一致，避免上游 400）
+		if strings.TrimSpace(t.Name) == "" {
+			continue
+		}
 		out = append(out, ResponsesTool{
 			Type:        "function",
 			Name:        t.Name,
@@ -792,4 +803,11 @@ func isGPTReasoningResponsesTarget(model string) bool {
 		model = model[i+1:]
 	}
 	return isReasoningModel(model)
+}
+
+// FORK-ANCHOR: anthropic-thinking-signature-target-matrix（二开：GPT 推理目标只回放 gAAAA 密文，
+// 其余外来 Anthropic 签名丢弃 encrypted_content 仅留 summary；非 GPT 目标保持原有回放形式）
+// isForeignAnthropicSignatureForGPTTarget 判断该签名在 GPT 推理目标上是否属于不可回放的外来签名。
+func isForeignAnthropicSignatureForGPTTarget(model, signature string) bool {
+	return isGPTReasoningResponsesTarget(model) && !strings.HasPrefix(signature, "gAAAA")
 }

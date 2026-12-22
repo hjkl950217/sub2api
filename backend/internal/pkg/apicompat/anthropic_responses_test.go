@@ -219,7 +219,8 @@ func TestAnthropicToResponses_ForeignReasoningEnvelopePreservesToolHistory(t *te
 			})
 			require.NoError(t, err)
 			resp, err := AnthropicToResponses(&AnthropicRequest{
-				Model: "gpt-6.1-sol", MaxTokens: 1024,
+				// FORK: 非 GPT 目标保留外来签名原文；GPT 目标只回放 gAAAA 密文的矩阵见 anthropic_reasoning_replay_test.go
+				Model: "claude-sonnet-4-6", MaxTokens: 1024,
 				Messages: []AnthropicMessage{
 					{Role: "user", Content: json.RawMessage(`"Check this"`)},
 					{Role: "assistant", Content: blocks},
@@ -1933,6 +1934,29 @@ func TestAnthropicEventToResponses_CacheTokensFromMessageDelta(t *testing.T) {
 }
 
 func TestOpus55ResponsesAdaptiveThinkingAndToolChoice(t *testing.T) {
+	// FORK: Opus 5.5 与 Fable/Mythos 5.2 同口径拒绝非默认 temperature/top_p（adaptive 分支提前 return 也要校验）。
+	for _, tc := range []struct {
+		name string
+		req  *ResponsesRequest
+		want string
+	}{
+		{name: "temperature 0.7 rejected", req: &ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), Temperature: floatPtr(0.7)}, want: "non-default temperature"},
+		{name: "top_p 0.5 rejected", req: &ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), TopP: floatPtr(0.5)}, want: "non-default top_p"},
+		{name: "temperature and top_p together rejected", req: &ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), Temperature: floatPtr(1), TopP: floatPtr(0.99)}, want: "together"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ResponsesToAnthropicRequest(tc.req)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+	temp, topP := 1.0, 0.99
+	out, err := ResponsesToAnthropicRequest(&ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), Temperature: &temp})
+	require.NoError(t, err)
+	require.NotNil(t, out.Temperature)
+	out, err = ResponsesToAnthropicRequest(&ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), TopP: &topP})
+	require.NoError(t, err)
+	require.NotNil(t, out.TopP)
+
 	for _, effort := range []string{"", "low", "medium", "high", "xhigh", "max"} {
 		req := &ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), Reasoning: &ResponsesReasoning{Effort: effort}}
 		out, err := ResponsesToAnthropicRequest(req)
@@ -1948,7 +1972,7 @@ func TestOpus55ResponsesAdaptiveThinkingAndToolChoice(t *testing.T) {
 		_, err := ResponsesToAnthropicRequest(&ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), ToolChoice: json.RawMessage(choice)})
 		require.ErrorContains(t, err, "forced tool_choice")
 	}
-	_, err := ResponsesToAnthropicRequest(&ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), Reasoning: &ResponsesReasoning{Effort: "none"}})
+	_, err = ResponsesToAnthropicRequest(&ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), Reasoning: &ResponsesReasoning{Effort: "none"}})
 	require.ErrorContains(t, err, "reasoning effort")
 	adaptiveOnly, err := ResponsesToAnthropicRequest(&ResponsesRequest{Model: "claude-opus-5", Input: json.RawMessage(`"hello"`), Reasoning: &ResponsesReasoning{Effort: "xhigh"}})
 	require.NoError(t, err)

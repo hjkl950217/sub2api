@@ -43,6 +43,16 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return nil, fmt.Errorf("missing model in request")
 	}
+	// FORK-ANCHOR: rc-previous-response-id-reject（二开：R→C 没有会话状态重放能力，
+	// previous_response_id / item_reference 显式拒绝，避免静默丢失上下文）
+	if strings.TrimSpace(responsesReq.PreviousResponseID) != "" {
+		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", "previous_response_id is not supported for Chat Completions upstreams; resend the full conversation input")
+		return nil, fmt.Errorf("previous_response_id is not supported for chat completions fallback")
+	}
+	if len(responsesReq.Input) > 0 && gjson.GetBytes(responsesReq.Input, `#(type=="item_reference")`).Exists() {
+		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", "item_reference is not supported for Chat Completions upstreams; resend the full conversation input")
+		return nil, fmt.Errorf("item_reference is not supported for chat completions fallback")
+	}
 
 	clientStream := responsesReq.Stream
 	// custom 工具（如 codex 的 exec）降级为 function 工具转发，回程需按名字还原为
@@ -109,7 +119,13 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	}
 
 	chatReq.Model = upstreamModel
-	if openai.GPT62ModelID(upstreamModel) != "" || openai.GPT63ModelID(upstreamModel) != "" {
+	// FORK-ANCHOR: rc-sampling-params-gate（二开：与 C→R / M→C 口径一致，推理模型默认清理
+	// temperature/top_p，仅 GPT-6 Sol/Luna 且 effort=none 时允许保留）
+	effortForSampling := ""
+	if chatReq.ReasoningEffort != "" {
+		effortForSampling = strings.ToLower(strings.TrimSpace(chatReq.ReasoningEffort))
+	}
+	if !apicompat.ChatSamplingParamsAllowed(upstreamModel, effortForSampling) {
 		chatReq.Temperature = nil
 		chatReq.TopP = nil
 	}
@@ -295,14 +311,27 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		scan.Err = &ccStreamUpstreamError{Payload: []byte(`{"error":{"code":"EMPTY_RESPONSE","message":"Upstream completed without any model output"}}`), Message: "Upstream completed without any model output"}
 	}
 	if scan.Err != nil {
+		// FORK-ANCHOR: cc-fallback-stream-chunk-shape-validation（二开：畸形流式 chunk
+		// 未输出时走 upstream_stream_invalid_chunk 换号，已输出时保留已写内容并按流错误返回）
+		if errors.Is(scan.Err, ErrOpenAIUpstreamStreamInvalidChunk) && !hasModelOutput && !c.Writer.Written() {
+			return nil, newOpenAIRawStreamInvalidChunkFailoverError(c, account, requestID, scan.Err)
+		}
 		var failure *ccStreamUpstreamError
 		if errors.As(scan.Err, &failure) {
 			if !hasModelOutput && !c.Writer.Written() {
-				return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, failure.Payload, failure.Message, upstreamModel, resp.Header)
+				// FORK-ANCHOR: rc-fallback-deterministic-stream-error-no-failover（二开：确定性客户端
+				// 错误（invalid_request/content_policy 等）未输出时也不跨账号重放，与 C→C 直转一致）
+				if !ccStreamErrorIsDeterministic(failure.Payload, failure.Message) {
+					return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, failure.Payload, failure.Message, upstreamModel, resp.Header)
+				}
 			}
 			s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", failure.Payload, failure.Message)
 			source, _ := sjson.SetBytes(failure.Payload, "sequence_number", state.SequenceNumber)
 			failedEvent := buildOpenAIResponseFailedSSE(state.ResponseID, originalModel, state.Created, source, failure.Message)
+			// FORK-ANCHOR: responses-cc-stream-error-after-output-committed（二开：已输出/已写响应后
+			// 流内错误由本层写 response.failed 并标记响应已提交，避免 handler 再追加第二帧 generic
+			// response.failed；与 M→C 的 messages-cc-stream-error-after-output-committed 对齐）
+			MarkResponseCommitted(c)
 			if !clientDisconnected {
 				writeStreamHeaders()
 				_, _ = fmt.Fprint(c.Writer, failedEvent)
@@ -405,9 +434,13 @@ func chatChunkStartsResponsesOutput(chunk *apicompat.ChatCompletionsChunk) bool 
 		}
 		delta := choice.Delta
 		// 正文仍按非空字符串判定：空白正文会写出 output_text，不随之收窄。
+		// FORK-ANCHOR: responses-chat-fallback-refusal-first-output（二开：0.2.31 新增
+		// delta.refusal 流式输出后，refusal-only 流也要算模型输出，否则会被判成
+		// EMPTY_RESPONSE 换号；空白 refusal 不算）
 		if (delta.Content != nil && *delta.Content != "") ||
 			(delta.ReasoningContent != nil && strings.TrimSpace(*delta.ReasoningContent) != "") ||
 			(delta.Reasoning != nil && strings.TrimSpace(*delta.Reasoning) != "") ||
+			(delta.Refusal != nil && strings.TrimSpace(*delta.Refusal) != "") ||
 			len(delta.ToolCalls) > 0 {
 			return true
 		}

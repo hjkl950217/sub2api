@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // FORK-ANCHOR: legacy-messages-normalize-mapped-model-openai-gateway（二开：抽 OpenAI Forward 的目标模型解析，
@@ -40,6 +42,14 @@ func (s *OpenAIGatewayService) resolveOpenAIResponsesLegacyIngressModel(account 
 		return requested
 	}
 	return account.GetMappedModel(requested)
+}
+
+// FORK-ANCHOR: r2r-stop-official-base-gate（二开：判断 R→R 出站是否要剔除顶层 stop）
+func shouldStripResponsesStopForR2R(account *Account, body []byte) bool {
+	if len(body) == 0 || !gjson.GetBytes(body, "stop").Exists() {
+		return false
+	}
+	return !shouldMapAnthropicStopSequencesToResponses(account)
 }
 
 // Forward forwards request to OpenAI API
@@ -135,6 +145,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	legacyIngressModel := s.resolveOpenAIResponsesLegacyIngressModel(account, c, body)
 	legacyIngressBody, legacyIngressChanged, legacyIngressErr := normalizeOpenAIResponsesLegacyIngressValidatedWithModel(s.cfg, legacyIngressModel, body, bodyValidated)
 	if legacyIngressErr != nil {
+		// FORK-ANCHOR: legacy-ingress-error-400（二开：legacy 归一化错误属客户端请求错误，回 400 而非 502）
+		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", legacyIngressErr.Error())
 		return nil, legacyIngressErr
 	}
 	if legacyIngressChanged {
@@ -294,6 +306,38 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return s.forwardResponsesViaRawChatCompletions(ctx, c, account, body, startTime)
 	}
 	SetActualOpenAIUpstreamEndpoint(c, openAIResponsesUpstreamEndpoint)
+	// FORK-ANCHOR: r2r-official-openai-summary-only-reasoning-strip（二开：R→R 发往官方
+	// OpenAI APIKey Responses 端点前，与 C→R 一样剔除无 encrypted_content 的 summary-only
+	// reasoning 输入项；legacy messages 的 reasoning_content / 无签名 thinking 会写成这种项，
+	// 官方 Responses 端点会据此 400。只作用于 Responses 协议分支，ChatCompletions 回退路径
+	// 需要保留 reasoning_content 上下文，不在此处剥离）
+	if isOfficialOpenAIResponsesReasoningReplayTarget(account) {
+		if input := gjson.GetBytes(body, "input"); input.Exists() && input.IsArray() {
+			filtered, changed, filterErr := dropSummaryOnlyReasoningResponsesInput(json.RawMessage(input.Raw))
+			if filterErr != nil {
+				return nil, fmt.Errorf("filter summary-only reasoning input: %w", filterErr)
+			}
+			if changed {
+				updated, setErr := sjson.SetRawBytes(body, "input", filtered)
+				if setErr != nil {
+					return nil, fmt.Errorf("filter summary-only reasoning input: %w", setErr)
+				}
+				body = updated
+				originalBody = updated
+			}
+		}
+	}
+	// FORK-ANCHOR: r2r-stop-official-base-gate（二开：Responses 协议没有 stop 字段，官方 OpenAI /
+	// Codex 上游会直接 400；legacy 归一化保留的顶层 stop 只对第三方兼容基址透传，与 C→R 一致）
+	if shouldStripResponsesStopForR2R(account, body) {
+		if stripped, delErr := sjson.DeleteBytes(body, "stop"); delErr == nil {
+			body = stripped
+			originalBody = stripped
+			requestView = newOpenAIRequestView(body)
+			reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
+			originalModel = reqModel
+		}
+	}
 	if account.IsOpenAI() && (account.IsOpenAIApiKey() || account.IsOpenAIOAuthLike()) {
 		normalizedReasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningContentReplayWithInput(body, requestView.Input)
 		if reasoningErr != nil {

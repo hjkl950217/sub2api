@@ -998,6 +998,33 @@ func TestOpenAIResponses_RejectsUnownedHTTPContinuation(t *testing.T) {
 // call_id guidance; it proceeds to forwarding (which has no upstream in this
 // test, hence 502). The guidance must still never suggest reusing
 // previous_response_id.
+// FORK-ANCHOR: legacy-messages-handler-precheck-defer-test（二开：legacy messages 请求的
+// previous_response_id 与 function_call_output 预校验放宽，不在 handler 阶段误拒）
+func TestOpenAIResponses_LegacyMessagesSkipsPreviousResponseAndToolOutputPrechecks(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(
+		`{"model":"gpt-5.1","stream":false,"previous_response_id":"resp_stale","messages":[`+
+			`{"role":"user","content":"question"},`+
+			`{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},`+
+			`{"role":"tool","tool_call_id":"call_1","content":"result"}],`+
+			`"input":[{"type":"function_call_output","call_id":"call_1","output":"result"}]}`,
+	))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	groupID := int64(2)
+	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{ID: 101, UserID: 1, GroupID: &groupID, User: &service.User{ID: 1}})
+	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1, Concurrency: 1})
+
+	h := newOpenAIHandlerForPreviousResponseIDValidation(t, nil)
+	h.Responses(c)
+
+	require.NotEqual(t, http.StatusBadRequest, w.Code, "legacy messages 请求不得被 previous_response_id 归属或 function_call_output 预校验误拒: %s", w.Body.String())
+	require.NotContains(t, w.Body.String(), "previous_response_id is not available for this user")
+}
+
 func TestOpenAIResponses_UnnamedFunctionCallOutputDroppedBeforeValidation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

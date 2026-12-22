@@ -81,11 +81,13 @@ func stripEmptyChatToolCallIdentity(payload []byte) ([]byte, bool) {
 				return true
 			}
 			dropID := false
-			if id := tc.Get("id"); id.Exists() && id.Type == gjson.String && id.Str == "" {
+			// FORK-ANCHOR: cc-tool-call-identity-null（二开：显式 null 的 id/function.name 同样剔除，
+			// 否则 dsh 等按 !== undefined 合并的客户端会被 null 覆盖首包合法 id/name）
+			if id := tc.Get("id"); id.Exists() && (id.Type == gjson.Null || (id.Type == gjson.String && id.Str == "")) {
 				dropID = true
 			}
 			dropName := false
-			if name := tc.Get("function.name"); name.Exists() && name.Type == gjson.String && name.Str == "" {
+			if name := tc.Get("function.name"); name.Exists() && (name.Type == gjson.Null || (name.Type == gjson.String && name.Str == "")) {
 				dropName = true
 			}
 			if !dropID && !dropName {

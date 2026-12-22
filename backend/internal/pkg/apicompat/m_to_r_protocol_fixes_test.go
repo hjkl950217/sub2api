@@ -652,3 +652,49 @@ func TestMToR_TerminalReasoningSignatureRecovered(t *testing.T) {
 		require.Empty(t, mtrSignatureDeltas(noText), "空正文且无真签名不得补合成签名")
 	})
 }
+
+// M→R 流式标签守卫在工具调用边界必须 finish() 并重置回 Deciding：
+// 工具调用后的新文本块行首思考标签仍要改道进 thinking 块，不能泄露到可见正文。
+func TestMToR_TagGuardFinishesAtToolCallBoundary(t *testing.T) {
+	state := NewResponsesEventToAnthropicState()
+	state.Model = "claude-opus-4-6"
+
+	var events []AnthropicStreamEvent
+	for _, evt := range []*ResponsesStreamEvent{
+		{Type: "response.output_text.delta", OutputIndex: 0, ContentIndex: 0, Delta: "hello"},
+		{
+			Type:        "response.output_item.added",
+			OutputIndex: 1,
+			Item:        &ResponsesOutput{Type: "function_call", CallID: "call_1", Name: "lookup"},
+		},
+		{Type: "response.output_text.delta", OutputIndex: 2, ContentIndex: 0, Delta: "<thinking>secret</thinking>answer"},
+		{
+			Type: "response.completed",
+			Response: &ResponsesResponse{
+				ID:     "resp_tag_guard_boundary",
+				Status: "completed",
+				Usage:  &ResponsesUsage{InputTokens: 3, OutputTokens: 4},
+			},
+		},
+	} {
+		events = append(events, ResponsesEventToAnthropicEvents(evt, state)...)
+	}
+
+	var textDeltas, thinkingDeltas strings.Builder
+	for _, evt := range events {
+		if evt.Type != "content_block_delta" || evt.Delta == nil {
+			continue
+		}
+		switch evt.Delta.Type {
+		case "text_delta":
+			_, _ = textDeltas.WriteString(evt.Delta.Text)
+		case "thinking_delta":
+			_, _ = thinkingDeltas.WriteString(evt.Delta.Thinking)
+		}
+	}
+	require.NotContains(t, textDeltas.String(), "secret", "工具调用后的行首思考标签不得进入可见正文")
+	require.NotContains(t, textDeltas.String(), "<thinking>", "思考标签本身不得进入可见正文")
+	require.Contains(t, thinkingDeltas.String(), "secret", "思考内容应改道进入 thinking 块")
+	require.Contains(t, textDeltas.String(), "answer", "标签后的正文仍应输出")
+	requireAnthropicBlockLifecycle(t, events)
+}

@@ -558,6 +558,12 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 				pendingReasoning = ""
 				continue
 			}
+			// FORK-ANCHOR: rc-skip-empty-call-id-function-output（二开：缺 call_id 的 function_call_output
+			// 直接跳过，避免产出无 tool_call_id 的裸 tool 消息被 Chat 上游 400 拒绝）
+			if callID == "" {
+				pendingReasoning = ""
+				continue
+			}
 			if _, skipped := invalidFunctionCallIDs[callID]; skipped {
 				pendingReasoning = ""
 				continue
@@ -645,6 +651,11 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			return nil, nil, err
 		}
 		msg := ChatMessage{Role: role, Content: chatContent}
+		// FORK-ANCHOR: responses-chat-request-refusal-history（二开：Responses 历史里的 refusal 内容块 /
+		// 顶层 refusal 字段映射到 ChatMessage.Refusal，不再退化成空 assistant 消息被丢弃）
+		if refusalText := responsesMessageRefusalText(item); refusalText != "" {
+			msg.Refusal = refusalText
+		}
 		// DeepSeek thinking mode requires the reasoning_content from a prior
 		// reasoning-only / plain-text assistant turn to be passed back on its
 		// assistant message; dropping it yields 400 "The `reasoning_content` in
@@ -699,7 +710,57 @@ func appendAssistantMessage(messages []ChatMessage, msg ChatMessage) []ChatMessa
 			prev.ReasoningContent += "\n\n" + msg.ReasoningContent
 		}
 	}
+	// FORK-ANCHOR: responses-chat-request-refusal-history（二开：相邻 assistant 合并时保留 refusal 文本）
+	if msg.Refusal != "" {
+		if prev.Refusal == "" {
+			prev.Refusal = msg.Refusal
+		} else {
+			prev.Refusal += "\n\n" + msg.Refusal
+		}
+	}
 	return messages
+}
+
+// FORK-ANCHOR: responses-chat-request-refusal-history（二开：从 Responses 消息内容块或顶层
+// refusal 字段提取拒答文本）
+func responsesMessageRefusalText(item map[string]json.RawMessage) string {
+	var parts []string
+	if top := strings.TrimSpace(rawString(item["refusal"])); top != "" {
+		parts = append(parts, top)
+	}
+	content := bytesTrimSpace(item["content"])
+	var rawParts []json.RawMessage
+	if len(content) > 0 && json.Unmarshal(content, &rawParts) == nil {
+		for _, rawPart := range rawParts {
+			var part map[string]json.RawMessage
+			if err := json.Unmarshal(rawPart, &part); err != nil {
+				continue
+			}
+			if rawString(part["type"]) != "refusal" {
+				continue
+			}
+			text := rawString(part["refusal"])
+			if text == "" {
+				text = rawString(part["text"])
+			}
+			if strings.TrimSpace(text) != "" {
+				parts = append(parts, text)
+			}
+		}
+	} else if len(content) > 0 {
+		// FORK-ANCHOR: responses-chat-request-refusal-history（二开：单对象形态的 refusal content 同样识别）
+		var part map[string]json.RawMessage
+		if err := json.Unmarshal(content, &part); err == nil && rawString(part["type"]) == "refusal" {
+			text := rawString(part["refusal"])
+			if text == "" {
+				text = rawString(part["text"])
+			}
+			if strings.TrimSpace(text) != "" {
+				parts = append(parts, text)
+			}
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 // AgentMessageText concatenates agent_message text and plaintext encrypted_content
@@ -1470,13 +1531,19 @@ func ChatCompletionsResponseToResponses(resp *ChatCompletionsResponse, model str
 		// FORK-ANCHOR: cc-responses-bridge-single-choice（二开：非流式多候选
 		// 与流式一致，只取 index 0 的候选；数组顺序不保证按 index 排列。）
 		choice := pickChoiceZero(resp.Choices)
-		out.Output = chatMessageToResponsesOutput(choice.Message, choice.FinishReason, customTools, functionTools, toolSearch, namespaceTools)
+		var droppedInvalidToolArgs bool
+		out.Output, droppedInvalidToolArgs = chatMessageToResponsesOutput(choice.Message, choice.FinishReason, customTools, functionTools, toolSearch, namespaceTools)
 		// FORK-ANCHOR: cc-responses-bridge-content-filter-terminal（二开：finish_reason=content_filter
 		// 映射为 incomplete/content_filter；上游 f80c27712 的 chatResponsesIncompleteReason
 		// 已覆盖 length 与 content_filter 两种收尾，二开 switch 被其取代。）
 		if reason := chatResponsesIncompleteReason(choice.FinishReason); reason != "" {
 			out.Status = "incomplete"
 			out.IncompleteDetails = &ResponsesIncompleteDetails{Reason: reason}
+		} else if droppedInvalidToolArgs {
+			// FORK-ANCHOR: rc-nonstream-invalid-tool-args-incomplete（二开：非法工具参数被丢弃时
+			// 标记 incomplete，避免客户端收到 completed + 空消息而不知道调用被丢弃）
+			out.Status = "incomplete"
+			out.IncompleteDetails = &ResponsesIncompleteDetails{Reason: "invalid_tool_arguments"}
 		}
 	}
 	if len(out.Output) == 0 {
@@ -1516,10 +1583,13 @@ func chatResponsesIncompleteReason(finishReason string) string {
 	return ""
 }
 
-func chatMessageToResponsesOutput(message ChatMessage, finishReason string, customTools, functionTools map[string]bool, toolSearch bool, namespaceTools map[string]NamespacedToolName) []ResponsesOutput {
+func chatMessageToResponsesOutput(message ChatMessage, finishReason string, customTools, functionTools map[string]bool, toolSearch bool, namespaceTools map[string]NamespacedToolName) ([]ResponsesOutput, bool) {
 	var outputs []ResponsesOutput
+	droppedInvalidToolArgs := false
 	reasoning := message.reasoningText()
-	if reasoning != "" {
+	// FORK-ANCHOR: rc-nonstream-blank-reasoning-suppress（二开：非流式空白 reasoning 与流式同口径
+	// 不产出 reasoning 项）
+	if strings.TrimSpace(reasoning) != "" {
 		outputs = append(outputs, ResponsesOutput{
 			Type: "reasoning",
 			ID:   generateItemID(),
@@ -1614,6 +1684,8 @@ func chatMessageToResponsesOutput(message ChatMessage, finishReason string, cust
 		// Codex would persist it and poison the next request in the same way as
 		// the streaming variant guarded by ValidateToolCallArguments.
 		if !json.Valid([]byte(arguments)) {
+			// FORK-ANCHOR: rc-nonstream-invalid-tool-args-incomplete（二开：记录非法工具参数被丢弃）
+			droppedInvalidToolArgs = true
 			continue
 		}
 		if ns, ok := namespaceTools[toolCall.Function.Name]; ok {
@@ -1638,7 +1710,7 @@ func chatMessageToResponsesOutput(message ChatMessage, finishReason string, cust
 		})
 	}
 
-	return outputs
+	return outputs, droppedInvalidToolArgs
 }
 
 // toolSearchCallArgumentsJSON 把降级 function 调用累积的 arguments 字符串还原为
@@ -1703,10 +1775,29 @@ func ChatUsageToResponsesUsage(usage *ChatUsage) *ResponsesUsage {
 	if out.TotalTokens == 0 {
 		out.TotalTokens = out.InputTokens + out.OutputTokens
 	}
-	if usage.PromptTokensDetails != nil && (usage.PromptTokensDetails.CachedTokens > 0 ||
+	// FORK-ANCHOR: cc-responses-usage-details-symmetric（二开：补全 completion_tokens_details →
+	// output_tokens_details；DeepSeek prompt_cache_hit_tokens 回填 cached_tokens，与计费口径一致）
+	if details := usage.CompletionTokensDetails; details != nil &&
+		(details.ReasoningTokens > 0 || details.AudioTokens > 0 ||
+			details.AcceptedPredictionTokens > 0 || details.RejectedPredictionTokens > 0) {
+		out.OutputTokensDetails = &ResponsesOutputTokensDetails{
+			ReasoningTokens:          details.ReasoningTokens,
+			AudioTokens:              details.AudioTokens,
+			AcceptedPredictionTokens: details.AcceptedPredictionTokens,
+			RejectedPredictionTokens: details.RejectedPredictionTokens,
+		}
+	}
+	cachedTokens := 0
+	if usage.PromptTokensDetails != nil {
+		cachedTokens = usage.PromptTokensDetails.CachedTokens
+	}
+	if cachedTokens == 0 && usage.PromptCacheHitTokens != nil && *usage.PromptCacheHitTokens > 0 {
+		cachedTokens = *usage.PromptCacheHitTokens
+	}
+	if usage.PromptTokensDetails != nil && (cachedTokens > 0 ||
 		usage.PromptTokensDetails.CacheCreationTokens > 0 || usage.PromptTokensDetails.CacheWriteTokens > 0) {
 		out.InputTokensDetails = &ResponsesInputTokensDetails{
-			CachedTokens:        usage.PromptTokensDetails.CachedTokens,
+			CachedTokens:        cachedTokens,
 			CacheCreationTokens: usage.PromptTokensDetails.CacheCreationTokens,
 			CacheWriteTokens:    usage.PromptTokensDetails.CacheWriteTokens,
 		}
@@ -1714,6 +1805,8 @@ func ChatUsageToResponsesUsage(usage *ChatUsage) *ResponsesUsage {
 			out.InputTokensDetails.CacheCreationTokens = 0
 			out.InputTokensDetails.CacheWriteTokens = 0
 		}
+	} else if cachedTokens > 0 {
+		out.InputTokensDetails = &ResponsesInputTokensDetails{CachedTokens: cachedTokens}
 	}
 	return out
 }

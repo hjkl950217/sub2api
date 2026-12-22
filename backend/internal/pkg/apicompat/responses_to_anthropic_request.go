@@ -120,7 +120,9 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 				return nil, fmt.Errorf("claude-sonnet-5-5 does not support non-default top_p")
 			}
 		}
-		if isHaiku55 || isFableOrMythos52 {
+		// FORK-ANCHOR: opus55-adaptive-sampling-validation（二开：Opus 5.5 与 Fable/Mythos 5.2
+		// 一样拒绝非默认 temperature/top_p；adaptive 分支提前 return 绕过了通用裁剪，这里补齐校验）
+		if isHaiku55 || isFableOrMythos52 || isOpus55 {
 			if req.Temperature != nil && *req.Temperature != 1 {
 				return nil, fmt.Errorf("%s does not support non-default temperature", req.Model)
 			}
@@ -852,6 +854,12 @@ func anthropicContentIsEmpty(content json.RawMessage) bool {
 	case "", "null", `""`, "[]":
 		return true
 	}
+	// FORK-ANCHOR: responses-anthropic-user-blank-string-content（二开：字符串形态的纯空白 content
+	// 与数组形态口径一致，按空内容处理）
+	var s string
+	if err := json.Unmarshal(content, &s); err == nil && strings.TrimSpace(s) == "" {
+		return true
+	}
 	return false
 }
 
@@ -968,6 +976,15 @@ func convertResponsesAssistantToAnthropicContent(raw json.RawMessage) (json.RawM
 					Text: p.Text,
 				})
 			}
+		case "refusal":
+			// FORK-ANCHOR: responses-anthropic-assistant-refusal-history（二开：assistant 历史里的
+			// refusal 分片不再被丢弃，按 M→R 的 visibleOpenAIRefusal 口径降级为文本块）
+			if text := visibleOpenAIRefusal(p.Refusal); text != "" {
+				blocks = append(blocks, AnthropicContentBlock{
+					Type: "text",
+					Text: text,
+				})
+			}
 		}
 	}
 
@@ -1073,11 +1090,24 @@ func dataURIToAnthropicFileSource(fileData string) *AnthropicImageSource {
 		return nil
 	}
 	// FORK-ANCHOR: responses-anthropic-document-text-source（二开：text/* 文档按 Anthropic 规范改用 source.type=text，不再被包成 base64）
+	// FORK-ANCHOR: responses-anthropic-document-text-decode（二开：source.type=text 的 data 必须是明文，
+	// data URI 载荷是 base64，需先解码；解码失败退回 base64 源避免丢内容）
 	if strings.HasPrefix(mediaType, "text/") {
+		decoded, err := base64.StdEncoding.DecodeString(data)
+		if err != nil {
+			decoded, err = base64.RawStdEncoding.DecodeString(data)
+		}
+		if err != nil {
+			return &AnthropicImageSource{
+				Type:      "base64",
+				MediaType: mediaType,
+				Data:      data,
+			}
+		}
 		return &AnthropicImageSource{
 			Type:      "text",
 			MediaType: mediaType,
-			Data:      data,
+			Data:      string(decoded),
 		}
 	}
 	return &AnthropicImageSource{

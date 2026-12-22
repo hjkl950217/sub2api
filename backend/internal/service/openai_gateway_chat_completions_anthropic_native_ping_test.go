@@ -55,7 +55,9 @@ func TestHandleCCStreamingFromNativeAnthropic_PingDoesNotSetFirstToken(t *testin
 		&http.Response{Body: io.NopCloser(strings.NewReader("event: ping\ndata: {\"type\":\"ping\"}\n\n"))},
 		context, "glm-4.7", "glm-4.7", "glm-4.7", nil, time.Now(),
 	)
-	require.NoError(t, err)
+	// FORK: 只有 ping 的 200 空流按空流失败返回（C-M-08），且 ping 不设置首 token
+	require.ErrorContains(t, err, "empty upstream stream")
+	require.NotNil(t, result)
 	require.Nil(t, result.FirstTokenMs)
 	require.True(t, strings.HasPrefix(writer.Body.String(), ": ping\n\n"))
 }

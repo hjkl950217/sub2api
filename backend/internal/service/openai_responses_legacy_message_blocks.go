@@ -108,6 +108,12 @@ func rewriteLegacyResponsesMessage(message map[string]any) ([]any, bool) {
 				continue
 			}
 			remaining = append(remaining, rawBlock)
+		case "input_text", "output_text":
+			// FORK-ANCHOR: legacy-messages-native-text-part（二开：Responses 原生 input_text/output_text
+			// 分片还原为 Chat text 分片，不再被 JSON 包装降级）
+			text, _ := block["text"].(string)
+			remaining = append(remaining, map[string]any{"type": "text", "text": text})
+			changed = true
 		case "tool_use":
 			toolCalls = append(toolCalls, legacyResponsesAnthropicToolCall(block))
 			changed = true

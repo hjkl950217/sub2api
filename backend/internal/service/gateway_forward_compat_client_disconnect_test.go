@@ -358,6 +358,14 @@ func TestAnthropicCompatStreaming_EOFBeforeMessageStartKeepsExistingEnding(t *te
 
 			result, err := handle(&GatewayService{}, &http.Response{Header: http.Header{}, Body: io.NopCloser(strings.NewReader("event: ping\ndata: {\"type\":\"ping\"}\n\n"))}, c)
 
+			if name == "chat_completions" {
+				// FORK: 平台 C→M 路径 200 空流（无 message_start）按空流失败返回并写协议内错误帧（C-M-08），
+				// 不再写出空 finish + [DONE]；responses 路径维持既有成功收尾
+				require.ErrorContains(t, err, "empty upstream stream")
+				require.Nil(t, result)
+				require.Contains(t, rec.Body.String(), compatStreamFailureMarkers[name])
+				return
+			}
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.NotContains(t, rec.Body.String(), compatStreamFailureMarkers[name])

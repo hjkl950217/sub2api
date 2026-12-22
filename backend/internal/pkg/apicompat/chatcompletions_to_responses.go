@@ -27,7 +27,9 @@ func ChatCompletionsToResponses(req *ChatCompletionsRequest) (*ResponsesRequest,
 // openai/gpt-5.4、openai/gpt-6-astra 等前缀形态绕过推理模型门控）
 // ChatSamplingParamsAllowed reports whether model accepts sampling parameters.
 func ChatSamplingParamsAllowed(model, reasoningEffort string) bool {
-	return !isGPTReasoningResponsesTarget(model) || (openai.IsGPT6SolOrLunaModelSpelling(model) && reasoningEffort == "none")
+	// FORK-ANCHOR: legacy-ingress-effort-case-insensitive（二开：effort 比较统一小写去空白，
+	// 客户端传 "None" 时 GPT-6 Sol/Luna 的采样参数不再被误剥）
+	return !isGPTReasoningResponsesTarget(model) || (openai.IsGPT6SolOrLunaModelSpelling(model) && strings.EqualFold(strings.TrimSpace(reasoningEffort), "none"))
 }
 
 // ChatCompletionsToResponsesWithMinOutputTokens converts a Chat Completions
@@ -473,8 +475,16 @@ func chatAssistantToResponses(model string, m ChatMessage) ([]ResponsesInputItem
 	items = append(items, parsed.items...)
 
 	// Emit assistant message with output_text if content is non-empty.
+	// FORK-ANCHOR: chat-refusal-history-input-item（二开：ChatMessage.Refusal 映射为 Responses refusal
+	// 内容分片，不再随空 content 被静默丢弃）
+	var parts []ResponsesContentPart
 	if text != "" {
-		parts := []ResponsesContentPart{{Type: "output_text", Text: text}}
+		parts = append(parts, ResponsesContentPart{Type: "output_text", Text: text})
+	}
+	if strings.TrimSpace(m.Refusal) != "" {
+		parts = append(parts, ResponsesContentPart{Type: "refusal", Refusal: m.Refusal})
+	}
+	if len(parts) > 0 {
 		partsJSON, err := json.Marshal(parts)
 		if err != nil {
 			return nil, err
@@ -744,6 +754,12 @@ func parseAssistantContent(model string, raw json.RawMessage) (parsedAssistantCo
 				if v != "" {
 					summary = append(summary, ResponsesSummary{Type: "summary_text", Text: v})
 				}
+				// FORK-ANCHOR: anthropic-thinking-signature-target-matrix（二开：GPT 推理目标只回放
+				// gAAAA 密文，其余外来 Anthropic 签名丢弃 encrypted_content 仅留 summary，不再封信封）
+				if isForeignAnthropicSignatureForGPTTarget(model, signature) {
+					out.items = append(out.items, ResponsesInputItem{Type: "reasoning", Summary: &summary})
+					continue
+				}
 				out.items = append(out.items, ResponsesInputItem{
 					Type:             "reasoning",
 					EncryptedContent: encodeAnthropicThinking(AnthropicContentBlock{Type: "thinking", Thinking: v, Signature: signature}),
@@ -753,6 +769,15 @@ func parseAssistantContent(model string, raw json.RawMessage) (parsedAssistantCo
 			}
 			if err := write(&reasoningBuilder, v, true); err != nil {
 				return parsedAssistantContent{}, err
+			}
+		case "refusal":
+			// FORK-ANCHOR: chat-refusal-history-input-item（二开：assistant 历史里的 refusal 分片
+			// 还原为纯文本，不再降级成 JSON 倾倒）
+			refusal, _ := p["refusal"].(string)
+			if strings.TrimSpace(refusal) != "" {
+				if err := write(&textBuilder, refusal, true); err != nil {
+					return parsedAssistantContent{}, err
+				}
 			}
 		case "redacted_thinking":
 			data, _ := p["data"].(string)
@@ -765,6 +790,12 @@ func parseAssistantContent(model string, raw json.RawMessage) (parsedAssistantCo
 				continue
 			}
 			summary := []ResponsesSummary{}
+			// FORK-ANCHOR: anthropic-thinking-signature-target-matrix（二开：GPT 推理目标不接收
+			// Anthropic 信封，redacted_thinking 丢弃 encrypted_content 仅留 summary）
+			if isGPTReasoningResponsesTarget(model) {
+				out.items = append(out.items, ResponsesInputItem{Type: "reasoning", Summary: &summary})
+				continue
+			}
 			out.items = append(out.items, ResponsesInputItem{
 				Type:             "reasoning",
 				EncryptedContent: encodeAnthropicThinking(AnthropicContentBlock{Type: "redacted_thinking", Data: data}),

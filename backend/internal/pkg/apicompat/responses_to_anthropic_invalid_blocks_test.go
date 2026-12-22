@@ -155,12 +155,25 @@ func TestResponsesToAnthropic_UserMessageWithOnlyUnknownPartsIsDropped(t *testin
 func TestResponsesToAnthropic_AssistantMessageWithOnlyUnknownPartsIsDropped(t *testing.T) {
 	messages := responsesToAnthropicMessages(t, `[
 		{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
-		{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"no"}]}
+		{"type":"message","role":"assistant","content":[{"type":"future_unknown_part","payload":"x"}]}
 	]`)
 
 	requireAnthropicMessagesAreSendable(t, messages)
 	require.Len(t, messages, 1)
 	require.Equal(t, "user", messages[0].Role)
+}
+
+// FORK: assistant 历史里的 refusal 分片不再被丢弃，按 M→R 的 visibleOpenAIRefusal 口径降级为文本块。
+func TestResponsesToAnthropic_AssistantRefusalHistoryKeptAsText(t *testing.T) {
+	messages := responsesToAnthropicMessages(t, `[
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
+		{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"no"}]}
+	]`)
+
+	requireAnthropicMessagesAreSendable(t, messages)
+	require.Len(t, messages, 2)
+	require.Equal(t, "assistant", messages[1].Role)
+	require.Contains(t, string(messages[1].Content), "Refusal: no")
 }
 
 // 完整的 Codex 工具续接回放：tool_use / tool_result 配对必须保持不变，

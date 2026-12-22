@@ -778,6 +778,17 @@ func chatUsageToAnthropicUsage(usage *ChatUsage) AnthropicUsage {
 		inputTokens = 0
 	}
 
+	// FORK-ANCHOR: cc-anthropic-bridge-output-tokens-details（二开：completion_tokens_details.reasoning_tokens
+	// 映射到 output_tokens_details.thinking_tokens，与 R→C-04 的 Responses 方向口径一致）
+	var outputDetails *AnthropicOutputTokensDetails
+	if usage.CompletionTokensDetails != nil && usage.CompletionTokensDetails.ReasoningTokens > 0 {
+		thinking := usage.CompletionTokensDetails.ReasoningTokens
+		if thinking > usage.CompletionTokens {
+			thinking = usage.CompletionTokens
+		}
+		outputDetails = &AnthropicOutputTokensDetails{ThinkingTokens: thinking}
+	}
+
 	return AnthropicUsage{
 		InputTokens:                     inputTokens,
 		OutputTokens:                    usage.CompletionTokens,
@@ -785,6 +796,7 @@ func chatUsageToAnthropicUsage(usage *ChatUsage) AnthropicUsage {
 		CacheCreationInputTokens:        cacheCreationTokens,
 		CacheCreationInputTokensPresent: true,
 		CacheReadInputTokensPresent:     true,
+		OutputTokensDetails:             outputDetails,
 	}
 }
 
@@ -859,6 +871,8 @@ type ChatCompletionsToAnthropicStreamState struct {
 	OutputTokens             int
 	CacheReadInputTokens     int
 	CacheCreationInputTokens int
+	// FORK-ANCHOR: cc-anthropic-bridge-output-tokens-details（二开：流式 message_delta 复用 output_tokens_details）
+	OutputTokensDetails *AnthropicOutputTokensDetails
 
 	ResponseID string
 	Model      string
@@ -946,6 +960,7 @@ func ChatCompletionsChunkToAnthropicEvents(
 		state.OutputTokens = u.OutputTokens
 		state.CacheReadInputTokens = u.CacheReadInputTokens
 		state.CacheCreationInputTokens = u.CacheCreationInputTokens
+		state.OutputTokensDetails = u.OutputTokensDetails
 	}
 
 	var events []AnthropicStreamEvent
@@ -1038,6 +1053,7 @@ func FinalizeChatCompletionsAnthropicStream(state *ChatCompletionsToAnthropicStr
 				CacheCreationInputTokens:        state.CacheCreationInputTokens,
 				CacheCreationInputTokensPresent: true,
 				CacheReadInputTokensPresent:     true,
+				OutputTokensDetails:             state.OutputTokensDetails,
 			},
 		},
 		AnthropicStreamEvent{Type: "message_stop"},

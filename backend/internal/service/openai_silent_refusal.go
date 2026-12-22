@@ -97,7 +97,9 @@ func (d *openAIChatSilentRefusalDetector) ObserveChatChunk(chunk apicompat.ChatC
 			d.observeFinishReason(*choice.FinishReason)
 		}
 		delta := choice.Delta
-		if delta.Content != nil && *delta.Content != "" {
+		// FORK-ANCHOR: silent-refusal-chat-chunk-content-blank（二开：纯空白 content 与 payload 侧口径一致，
+		// 不算已产出，避免两路径判定不对称）
+		if delta.Content != nil && strings.TrimSpace(*delta.Content) != "" {
 			d.sawContent = true
 		}
 		// FORK-ANCHOR: silent-refusal-chat-chunk-reasoning-alias（二开：ObserveChatChunk
@@ -177,19 +179,22 @@ func (d *openAIChatSilentRefusalDetector) observeChatChoicesPayload(payload []by
 		if !delta.Exists() {
 			continue
 		}
-		if content := delta.Get("content"); content.Exists() && content.String() != "" {
+		if content := delta.Get("content"); content.Exists() && strings.TrimSpace(content.String()) != "" {
 			d.sawContent = true
 		}
-		if delta.Get("tool_calls").Exists() {
+		// FORK-ANCHOR: cc-function-call-null-not-output（二开：显式 null 的 tool_calls / function_call
+		// 不再判为工具调用，避免首包带 null 提前释放输出或跳过静默拒绝判定）
+		if tc := delta.Get("tool_calls"); tc.IsArray() && len(tc.Array()) > 0 {
 			d.sawToolCall = true
 		}
-		if delta.Get("function_call").Exists() {
+		if fc := delta.Get("function_call"); fc.IsObject() {
 			d.sawFunctionCall = true
 		}
 		// FORK-ANCHOR: silent-refusal-chat-chunk-reasoning-alias（二开：payload 侧 reasoning 判断改为字符串值非空，空串不算已产出）
 		if strings.TrimSpace(delta.Get("reasoning").String()) != "" ||
 			strings.TrimSpace(delta.Get("reasoning_content").String()) != "" ||
-			strings.TrimSpace(delta.Get("reasoning_summary").String()) != "" {
+			strings.TrimSpace(delta.Get("reasoning_summary").String()) != "" ||
+			strings.TrimSpace(delta.Get("thinking").String()) != "" {
 			d.sawReasoning = true
 		}
 		// FORK-ANCHOR: silent-refusal-chat-chunk-refusal-output（二开：payload 侧 refusal 非空同样计入已产出）

@@ -36,29 +36,27 @@ func parseCCStreamUpstreamError(payload string) *ccStreamUpstreamError {
 // 请求形状错误、上下文超限、内容策略拒绝。这类错误换号只会把同一个请求
 // 在整池账号上重放一遍，所以即使还没给客户端任何内容也不换号。
 func ccStreamErrorIsDeterministic(payload []byte, message string) bool {
-	if hit, _, _ := detectOpenAICyberPolicy(payload); hit {
-		return true
-	}
-	if isOpenAIContextWindowError(message, payload) {
-		return true
-	}
-	code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "error.code").String()))
-	if code == "invalid_encrypted_content" || code == "context_length_exceeded" {
-		return true
-	}
-	typ := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "error.type").String()))
-	return typ == "invalid_request_error" || typ == "invalid_request"
+	// FORK-ANCHOR: cc-raw-stream-error-classification-consistent（二开：与
+	// isOpenAIStreamDeterministicClientError 复用同一判定，覆盖 content_policy_violation、
+	// invalid_prompt、非账号级 403 等不可跨账号重放的确定性错误）
+	return isOpenAIStreamDeterministicClientError(payload, message)
 }
 
 func ccPayloadHasModelOutput(payload string) bool {
 	for _, choice := range gjson.Get(payload, "choices").Array() {
 		delta := choice.Get("delta")
-		for _, field := range []string{"content", "reasoning_content", "reasoning", "refusal"} {
-			if delta.Get(field).String() != "" {
+		// FORK-ANCHOR: cc-thinking-only-stream-output（二开：首输出/静默拒绝判定同时识别
+		// thinking / reasoning_summary 别名，并按 TrimSpace 非空口径与 observeChatChoicesPayload 一致）
+		for _, field := range []string{"content", "reasoning_content", "reasoning", "reasoning_summary", "thinking", "refusal"} {
+			if strings.TrimSpace(delta.Get(field).String()) != "" {
 				return true
 			}
 		}
-		if len(delta.Get("tool_calls").Array()) > 0 || delta.Get("function_call").Exists() {
+		if delta.Get("tool_calls").IsArray() && len(delta.Get("tool_calls").Array()) > 0 {
+			return true
+		}
+		// FORK-ANCHOR: cc-function-call-null-not-output（二开：显式 null 的 function_call 不算模型输出）
+		if fc := delta.Get("function_call"); fc.IsObject() {
 			return true
 		}
 	}

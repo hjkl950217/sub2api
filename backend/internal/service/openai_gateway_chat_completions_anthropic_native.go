@@ -567,6 +567,17 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 		UpdateOpsCyberPolicyUsage(c, usage.InputTokens+usage.CacheCreationInputTokens+usage.CacheReadInputTokens, usage.OutputTokens)
 		return resultWithUsage(), nil
 	}
+	// FORK-ANCHOR: cc-empty-upstream-stream-failure（二开：上游 200 空流不再按成功写出
+	// 空 finish + [DONE]；没有任何模型事件时按流失败返回错误并写协议内错误帧）
+	if !streamStatus.sawMessageStart && firstChunk {
+		failure := &anthropicCompatStreamFailure{
+			err:     errors.New("stream usage incomplete: empty upstream stream"),
+			errType: "empty_response",
+			message: "Upstream completed without any model output",
+		}
+		writeAnthropicCompatCCStreamFailure(c, failure)
+		return resultWithUsage(), failure.err
+	}
 
 	// Finalize only after the upstream has supplied a terminal event.
 	finalResEvents := apicompat.FinalizeAnthropicResponsesStream(anthState)

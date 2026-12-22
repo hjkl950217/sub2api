@@ -81,8 +81,9 @@ func TestAnthropicChatStreamAuthoritativeUsage(t *testing.T) {
 						}
 						count, done := 0, 0
 						var last *apicompat.ChatCompletionsChunk
-						// FORK-ANCHOR: cc-native-include-usage-from-client-test（二开：native 适配器的 usage-only 块只在客户端显式 include_usage=true 时下发）
-						clientRequestedUsage := adapter != "native" || options == `,"stream_options":{"include_usage":true}`
+						// FORK-ANCHOR: cc-native-include-usage-from-client-test（二开：native 与平台适配器的 usage-only 块
+						// 都只在客户端显式 include_usage=true 时下发）
+						clientRequestedUsage := options == `,"stream_options":{"include_usage":true}`
 						emitUsageChunk := tc.want && clientRequestedUsage
 						for _, line := range strings.Split(rec.Body.String(), "\n") {
 							if !strings.HasPrefix(line, "data: ") {

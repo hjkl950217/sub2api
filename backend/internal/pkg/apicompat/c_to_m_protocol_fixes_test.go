@@ -299,6 +299,8 @@ func TestCMAudioImageInputDropped(t *testing.T) {
 	textDoc := dataURIToAnthropicFileSource("data:text/plain;base64,aGk=")
 	require.NotNil(t, textDoc)
 	require.Equal(t, "text/plain", textDoc.MediaType)
+	require.Equal(t, "text", textDoc.Type)
+	require.Equal(t, "hi", textDoc.Data, "source.type=text 的 data 必须是解码后的明文")
 
 	// 混合 text + audio：Anthropic 请求侧只剩 text 块。
 	out, err := ResponsesToAnthropicRequest(&ResponsesRequest{
@@ -859,4 +861,49 @@ func TestCMResponsesHistoryEmptyCallIDFallbackPairing(t *testing.T) {
 	}
 	require.Equal(t, []string{"call_keep", "toolu_abc"}, gotUse)
 	require.Equal(t, []string{"call_keep", "toolu_abc"}, gotResult)
+}
+
+// Anthropic stop_reason=refusal 必须映射为 Responses incomplete + content_filter，
+// 流式与非流式一致，避免下游 Chat 把拒答当成正常 stop。
+func TestAnthropicRefusalStopReasonMapsToContentFilter(t *testing.T) {
+	nonStream := AnthropicToResponsesResponse(&AnthropicResponse{
+		ID:         "msg_refusal",
+		Type:       "message",
+		Role:       "assistant",
+		Model:      "claude-sonnet-4-6",
+		Content:    []AnthropicContentBlock{{Type: "text", Text: ""}},
+		StopReason: AnthropicStopReasonPtr("refusal"),
+		Usage:      AnthropicUsage{InputTokens: 3, OutputTokens: 1},
+	})
+	require.Equal(t, "incomplete", nonStream.Status)
+	require.NotNil(t, nonStream.IncompleteDetails)
+	require.Equal(t, "content_filter", nonStream.IncompleteDetails.Reason)
+
+	state := NewAnthropicEventToResponsesState()
+	AnthropicEventToResponsesEvents(&AnthropicStreamEvent{
+		Type: "message_start",
+		Message: &AnthropicResponse{
+			ID:    "msg_refusal_stream",
+			Model: "claude-sonnet-4-6",
+		},
+	}, state)
+	AnthropicEventToResponsesEvents(&AnthropicStreamEvent{
+		Type:  "message_delta",
+		Delta: &AnthropicDelta{StopReason: "refusal"},
+		Usage: &AnthropicUsage{OutputTokens: 1},
+	}, state)
+	events := AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "message_stop"}, state)
+
+	var terminal *ResponsesStreamEvent
+	for i := range events {
+		if events[i].Type == "response.incomplete" || events[i].Type == "response.completed" {
+			terminal = &events[i]
+		}
+	}
+	require.NotNil(t, terminal)
+	require.Equal(t, "response.incomplete", terminal.Type)
+	require.NotNil(t, terminal.Response)
+	require.Equal(t, "incomplete", terminal.Response.Status)
+	require.NotNil(t, terminal.Response.IncompleteDetails)
+	require.Equal(t, "content_filter", terminal.Response.IncompleteDetails.Reason)
 }

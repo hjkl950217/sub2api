@@ -8,6 +8,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/tidwall/gjson"
 )
 
@@ -34,6 +35,27 @@ func normalizeOpenAIResponsesLegacyIngressWithConfig(cfg *config.Config, body []
 
 func normalizeOpenAIResponsesLegacyIngressValidated(cfg *config.Config, body []byte, validated bool) ([]byte, bool, error) {
 	return normalizeOpenAIResponsesLegacyIngressValidatedWithModel(cfg, "", body, validated)
+}
+
+// FORK-ANCHOR: legacy-messages-handler-precheck-defer（二开：handler 预校验前识别 legacy
+// messages 请求；这类请求的 previous_response_id 会在服务层归一化时删除，原生 input 中的
+// function_call_output 也可能与 messages 历史配对，强校验要等归一化之后再做）
+func OpenAIResponsesLegacyMessagesRequest(body []byte) bool {
+	if len(body) == 0 || !gjson.ValidBytes(body) {
+		return false
+	}
+	messages := gjson.GetBytes(body, "messages")
+	if !messages.IsArray() || len(messages.Array()) == 0 {
+		return false
+	}
+	// FORK-ANCHOR: legacy-messages-handler-precheck-defer（二开：只有归一化会删除 previous_response_id 的
+	// 分支才跳过归属强校验——messages 与不可合并的原生 input（对象等）并存时归一化保留
+	// previous_response_id，必须继续走归属校验，避免未校验的续接 ID 出站）
+	input := gjson.GetBytes(body, "input")
+	if !input.Exists() || input.Type == gjson.Null {
+		return true
+	}
+	return input.IsArray() || input.Type == gjson.String
 }
 
 // FORK-ANCHOR: legacy-messages-normalize-mapped-model（二开：validated 快速路径同样透传映射后模型）
@@ -158,8 +180,13 @@ func normalizeOpenAIResponsesLegacyIngressWithModel(cfg *config.Config, mappedMo
 			normalizeLegacyTopLevel = true
 			if input, hasInput := request["input"]; !hasInput || input == nil {
 				request["input"] = promptText
+			} else {
+				// FORK-ANCHOR: legacy-prompt-input-merge（二开：prompt 字符串与原生 input 并存时
+				// 按 messages 分支同口径合并，不再静默丢弃 prompt；同时删除 previous_response_id）
+				request["input"] = mergeLegacyPromptInput(promptText, input)
 			}
 			delete(request, "prompt")
+			delete(request, "previous_response_id")
 			changed = true
 		}
 	}
@@ -171,7 +198,7 @@ func normalizeOpenAIResponsesLegacyIngressWithModel(cfg *config.Config, mappedMo
 	// FORK-ANCHOR: legacy-messages-non-messages-top-level-conversion（二开：messages 为空/非数组、
 	// prompt 字符串别名或 input 不可合并分支先转换为 Responses 顶层字段再清理 Chat-only 字段）
 	if changed && !topLevelApplied && normalizeLegacyTopLevel {
-		if err := applyLegacyResponsesNonMessagesTopLevelFields(cfg, request); err != nil {
+		if err := applyLegacyResponsesNonMessagesTopLevelFields(cfg, effectiveModel, request); err != nil {
 			return body, false, err
 		}
 		stripLegacyResponsesChatOnlyTopLevelFields(request, legacyResponsesSamplingAllowed(effectiveModel, request))
@@ -238,7 +265,9 @@ func convertLegacyResponsesMessages(cfg *config.Config, mappedModel string, body
 	if err != nil {
 		return converted, fmt.Errorf("normalize legacy Responses messages: %w", err)
 	}
-	if len(responsesRequest.Input) == 0 {
+	// FORK-ANCHOR: legacy-ingress-empty-input-check（二开：Input 是 json.Marshal 产物，nil 切片序列化为
+	// "null" 而非空串，判空需同时识别 "null"）
+	if trimmedInput := bytes.TrimSpace(responsesRequest.Input); len(trimmedInput) == 0 || string(trimmedInput) == "null" {
 		return converted, fmt.Errorf("normalize legacy Responses messages: empty input")
 	}
 	if err := json.Unmarshal(responsesRequest.Input, &converted.input); err != nil {
@@ -310,6 +339,31 @@ func mergeLegacyResponsesInput(legacyInput any, nativeInput any) ([]any, bool) {
 	}
 }
 
+// FORK-ANCHOR: legacy-prompt-input-merge（二开：prompt 字符串与原生 input 并存时合并为
+// 一条 user 消息在前、原生 input 在后的数组；无法识别的 input 形状保持原样）
+func mergeLegacyPromptInput(promptText string, nativeInput any) any {
+	promptItem := map[string]any{
+		"type":    "message",
+		"role":    "user",
+		"content": promptText,
+	}
+	switch native := nativeInput.(type) {
+	case []any:
+		merged := make([]any, 0, len(native)+1)
+		merged = append(merged, promptItem)
+		merged = append(merged, native...)
+		return merged
+	case string:
+		return []any{promptItem, map[string]any{
+			"type":    "message",
+			"role":    "user",
+			"content": native,
+		}}
+	default:
+		return nativeInput
+	}
+}
+
 func hasChatStyleTools(request map[string]any) bool {
 	tools, ok := request["tools"].([]any)
 	if !ok {
@@ -353,7 +407,7 @@ func normalizeLegacyResponsesToolChoice(raw json.RawMessage) (any, error) {
 // FORK-ANCHOR: legacy-messages-non-messages-top-level-conversion（二开：非 messages 分支复用
 // apicompat 共享顶层字段转换，max_tokens/max_completion_tokens、response_format、Chat 形状
 // tools/functions/tool_choice/function_call 与 web_search_options 转为 Responses 形状而非直接删除）
-func applyLegacyResponsesNonMessagesTopLevelFields(cfg *config.Config, request map[string]any) error {
+func applyLegacyResponsesNonMessagesTopLevelFields(cfg *config.Config, model string, request map[string]any) error {
 	projected := make(map[string]any, 8)
 	for _, key := range []string{
 		"max_tokens", "max_completion_tokens", "response_format",
@@ -370,6 +424,12 @@ func applyLegacyResponsesNonMessagesTopLevelFields(cfg *config.Config, request m
 	var chatRequest apicompat.ChatCompletionsRequest
 	if err := json.Unmarshal(raw, &chatRequest); err != nil {
 		return fmt.Errorf("normalize legacy Responses top-level fields: %w", err)
+	}
+	// FORK-ANCHOR: legacy-ingress-non-messages-effort-validation（二开：非 messages 分支补
+	// GPT-6.x reasoning_effort 校验，与 messages 分支口径一致）
+	chatRequest.ReasoningEffort = legacyResponsesReasoningEffort(request)
+	if err := openai.ValidateGPT61ReasoningEffort(model, chatRequest.ReasoningEffort); err != nil {
+		return err
 	}
 	converted, err := apicompat.ConvertChatTopLevelFieldsToResponses(&chatRequest, configuredMinOutputTokens(cfg))
 	if err != nil {

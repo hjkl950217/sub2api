@@ -156,6 +156,7 @@ func TestRMDocumentTextSourceType(t *testing.T) {
 	require.NotNil(t, textDoc)
 	require.Equal(t, "text", textDoc.Type)
 	require.Equal(t, "text/plain", textDoc.MediaType)
+	require.Equal(t, "hi", textDoc.Data, "source.type=text 的 data 必须是解码后的明文")
 
 	pdf := dataURIToAnthropicFileSource("data:application/pdf;base64,JVBERi0=")
 	require.NotNil(t, pdf)

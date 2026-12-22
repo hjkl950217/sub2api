@@ -233,6 +233,9 @@ type anthropicPassthroughSSEGuard struct {
 	deferredBlockIndex  int
 	deferring           bool
 	passthrough         bool
+	// FORK-ANCHOR: anthropic-passthrough-thinking-signature-backfill（二开：API Key 透传流式
+	// 在空签名 thinking 块 stop 前补合成 signature_delta，与 native 直通补签口径一致）
+	thinkingSigGuard nativeAnthropicThinkingSigGuard
 }
 
 func newAnthropicPassthroughSSEGuard() *anthropicPassthroughSSEGuard {
@@ -377,6 +380,17 @@ func (g *anthropicPassthroughSSEGuard) transformEvent(lines []string) ([]string,
 	}
 	if dataLineIndex < 0 || data == "" || data == "[DONE]" || !gjson.Valid(data) {
 		return append([]string(nil), lines...), nil
+	}
+
+	// FORK-ANCHOR: anthropic-passthrough-thinking-signature-backfill（二开：API Key 透传流式
+	// 在空签名 thinking 块 content_block_stop 之前插入合成 signature_delta 事件帧）
+	if idx, need := g.thinkingSigGuard.observeData(data); need {
+		synthetic := strings.Split(strings.TrimSuffix(nativeAnthropicSyntheticSigSSE(idx), "\n\n"), "\n")
+		out := make([]string, 0, len(synthetic)+1+len(lines))
+		out = append(out, synthetic...)
+		out = append(out, "")
+		out = append(out, lines...)
+		return out, nil
 	}
 
 	eventType := gjson.Get(data, "type").String()

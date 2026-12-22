@@ -360,6 +360,9 @@ func (s *OpenAIGatewayService) scanCCStream(
 		}
 		if failure := parseCCStreamUpstreamError(payload); failure != nil {
 			st.Err = failure
+			// FORK-ANCHOR: cc-fallback-stream-error-safety-mark（二开：流内错误帧同样留安全事件证据，
+			// 与 C→R 路径口径一致）
+			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), requestID)
 			return true, true, nil
 		}
 		// FORK-ANCHOR: cc-scan-multiline-reasoning-normalize（二开：reasoning/thinking
@@ -367,14 +370,18 @@ func (s *OpenAIGatewayService) scanCCStream(
 		// 合法 JSON，逐物理行归一化无法识别字段，必须在解析前对完整载荷再做一次；
 		// 已含 reasoning_content 的帧不改写，单行帧结果与原逐行钩子一致。）
 		payload = string(applyRawChatCompletionsReasoningCompatResponse(account, upstreamModel, []byte(payload)))
+		// FORK-ANCHOR: cc-fallback-stream-chunk-shape-validation（二开：CC 回退流式 chunk
+		// 形态校验与 C→C 直转对齐；合法 JSON 但缺 choices/非数组/元素非对象的帧按
+		// upstream_stream_invalid_chunk 处理，非法 JSON 半截帧仍交给 pendingData 拼接）
+		if gjson.Valid(payload) {
+			if shapeErr := validateRawChatCompletionsStreamChunk([]byte(payload)); shapeErr != nil {
+				st.Err = fmt.Errorf("%w: %v", ErrOpenAIUpstreamStreamInvalidChunk, shapeErr)
+				return true, true, nil
+			}
+		}
 		// 观察上游 CC chunk 回显的 model / service_tier（计费以回显为准）。
 		// CC chunk 无 type 字段，按 untyped payload 观察（上游约束：只有终止
 		// 事件与无类型 body 报告实际处理档位）。
-		if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
-			observer.ObserveOpenAI([]byte(payload), "")
-		}
-		MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), requestID)
-
 		var chunk apicompat.ChatCompletionsChunk
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
 			// FORK-ANCHOR: cc-fallback-malformed-usage-tolerant-stream（二开：流式 chunk 的 usage 畸形不丢弃整帧，剥离后重试并按缺失处理）
@@ -389,9 +396,20 @@ func (s *OpenAIGatewayService) scanCCStream(
 				return false, false, err
 			}
 		}
+		// FORK-ANCHOR: cc-fallback-observe-after-parse（二开：观察与安全标记移到 chunk 解析成功后，
+		// 坏帧不再污染模型观察与安全事件；错误帧已在错误分支内打标）
+		if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
+			observer.ObserveOpenAI([]byte(payload), "")
+		}
+		MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), requestID)
 		// FORK-ANCHOR: cc-fallback-stream-usage-strict（二开：scanCCStream 只在严格识别到有效 usage 时更新，空/未识别 usage 不覆盖已采集的有效值）
 		// FORK-ANCHOR: cc-fallback-stream-usage-after-parse（二开：usage 提取与计费状态更新只在 chunk 解析成功后执行，解析失败的坏帧不污染 st.Usage/UsageSeen）
-		validUsage := extractCCStreamUsage(payload)
+		// FORK-ANCHOR: cc-fallback-stream-usage-from-parsed-chunk（二开：畸形 usage 被剥离重试后 chunk.Usage 为 nil，
+		// 不能再从原 payload 提取计费 usage，否则客户端无 usage 而计费非零）
+		var validUsage *OpenAIUsage
+		if chunk.Usage != nil {
+			validUsage = extractCCStreamUsage(payload)
+		}
 		if validUsage != nil {
 			st.Usage = *validUsage
 			st.UsageSeen = true
@@ -460,6 +478,9 @@ func (s *OpenAIGatewayService) scanCCStream(
 			}
 			return false
 		}
+		// FORK-ANCHOR: cc-scan-multiline-preserve-payload（二开：多行 data 拼接保留原始字节，
+		// trimmed 副本只用于判空与 [DONE] 判定，避免行边界空白被 TrimSpace 改写）
+		rawPayload := payload
 		payload = strings.TrimSpace(payload)
 		if payload == "" {
 			return false
@@ -471,7 +492,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 			return true
 		}
 		if len(pendingData) > 0 {
-			pendingData = append(pendingData, payload)
+			pendingData = append(pendingData, rawPayload)
 			stop, parsed, _ := handlePayload(strings.Join(pendingData, "\n"))
 			if stop || parsed {
 				pendingData = pendingData[:0]
@@ -499,7 +520,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 			return false
 		}
 		// 单行解析失败：可能是多行 data 帧的第一行，先缓存等后续行拼接。
-		pendingData = append(pendingData, payload)
+		pendingData = append(pendingData, rawPayload)
 		// FORK-ANCHOR: cc-scan-pending-bad-frame-recovery（二开：单行即超限时直接丢弃，避免巨行常驻 pendingData）
 		if len(pendingData) > ccPendingDataMaxLines || pendingDataBytes() > ccPendingDataMaxBytes {
 			droppingPendingWarn("dropping oversized pending chat stream frame")
@@ -547,7 +568,8 @@ func (s *OpenAIGatewayService) scanCCStream(
 			zap.String("model", upstreamModel),
 			zap.Duration("interval", streamInterval),
 		)
-		if s.rateLimitService != nil && c.Request != nil {
+		// FORK-ANCHOR: cc-fallback-nil-guard（二开：c 可能为 nil，判空后再取 Request）
+		if s.rateLimitService != nil && c != nil && c.Request != nil {
 			s.rateLimitService.HandleStreamTimeout(c.Request.Context(), account, upstreamModel)
 		}
 	} else if err := st.Err; err != nil {
@@ -630,6 +652,9 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 	}
 	if !usageOK {
 		// FORK-ANCHOR: cc-fallback-nonstream-missing-usage-warn（二开：usage 缺失或无法识别时记 warn，仍按 0 计费）
+		// FORK-ANCHOR: cc-fallback-nonstream-usage-clear-unrecognized（二开：严格提取失败时清掉结构体里的不可识别
+		// usage，避免客户端看到 total_tokens 而计费为 0）
+		ccResp.Usage = nil
 		logCCFallbackMissingUsage(c, account, resp, "openai chat completions fallback: upstream response missing usage", resp.Header.Get("x-request-id"), upstreamModel)
 	}
 	return &ccResp, usage, nil

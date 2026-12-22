@@ -241,7 +241,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		if account != nil && account.IsBedrock() && isBedrockContentFilterError(resp.StatusCode, respBody) && upstreamMsg != "" {
 			statusCode, message = http.StatusBadRequest, upstreamMsg
 		}
-		errType := "server_error"
+		// FORK-ANCHOR: cc-platform-error-type-by-status（二开：平台路径 4xx 错误 type 按状态码映射，
+		// 与 native 路径 chatCompletionsErrorTypeForStatus 对齐；折叠后的 statusCode 保证 type 与状态码一致）
+		errType := chatCompletionsErrorTypeForStatus(statusCode)
 		if statusCode == http.StatusBadRequest && GetOpsCyberPolicy(c) != nil {
 			errType = "invalid_request_error"
 		}
@@ -259,7 +261,10 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	var handleErr error
 	if clientStream {
 		writerSizeBeforeStream := c.Writer.Size()
-		result, handleErr = s.handleCCStreamingFromAnthropic(resp, c, originalModel, mappedModel, reasoningEffort, startTime)
+		result, handleErr = s.handleCCStreamingFromAnthropic(resp, c, originalModel, mappedModel, reasoningEffort, startTime,
+			// FORK-ANCHOR: cc-platform-include-usage-from-client（二开：平台路径 usage-only 块与 native 对齐，
+			// 只在客户端显式请求 stream_options.include_usage 时下发）
+			ccNativeStreamOptions{IncludeUsage: ccReq.StreamOptions != nil && ccReq.StreamOptions.IncludeUsage})
 		var sseErr *sseStreamErrorEventError
 		switch {
 		case errors.As(handleErr, &sseErr):
@@ -390,25 +395,39 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	// FORK-ANCHOR: responses-anthropic-buffered-tool-seed（二开：CC 缓冲组装的工具参数种子与 delta 状态）
 	toolInputs := make(map[int]*anthropicBufferedToolInputs)
 
-	for scanner.Scan() {
-		line := scanner.Text()
-		// SSE 规范允许 `event:xxx`（冒号后无空格）：Kimi 等 Anthropic 兼容上游
-		// 返回紧凑格式，严格匹配 "event: " 会丢弃全部事件（#4653 同根因）。
-		if _, ok := extractOpenAISSEEventLine(line); !ok {
-			continue
-		}
-
-		if !scanner.Scan() {
+	// FORK-ANCHOR: cc-platform-sse-frame-reader（二开：缓冲路径也按完整 SSE 事件帧读取，
+	// 支持 data-only、多行 data、event 在 data 之后、payload 缺 type 时用 event 名回填与 [DONE]）
+	streamInterval := anthropicNativeStreamInterval(s.cfg)
+	pump := newAnthropicNativeLinePump(scanner, streamInterval, s.cfg)
+	defer pump.stop()
+	frameReader := newAnthropicSSEFrameReader(pump)
+	for {
+		eventName, payload, rerr := frameReader.next()
+		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) && !errors.Is(rerr, context.Canceled) && !errors.Is(rerr, context.DeadlineExceeded) {
+				logger.L().Warn("forward_as_cc buffered: read error",
+					zap.Error(rerr),
+					zap.String("request_id", requestID),
+				)
+			}
+			streamStatus.readErr = rerr
 			break
 		}
-		payload, ok := extractOpenAISSEDataLine(scanner.Text())
-		if !ok {
+		if payload == "" {
 			continue
+		}
+		if isAnthropicNativeDoneSentinel(payload) {
+			streamStatus.markTerminal()
+			sawMessageStop = true
+			break
 		}
 
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			continue
+		}
+		if event.Type == "" {
+			event.Type = eventName
 		}
 
 		observer.ObserveAnthropic([]byte(payload))
@@ -450,16 +469,6 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			logger.L().Warn("forward_as_cc buffered: read error",
-				zap.Error(err),
-				zap.String("request_id", requestID),
-			)
-		}
-	}
-
-	streamStatus.readErr = scanner.Err()
 	if failure := streamStatus.failure(); failure != nil {
 		_ = resp.Body.Close()
 		if failure.errType == "stream_incomplete" && !usage.hasObservedTokens() && !c.Writer.Written() && !IsResponseCommitted(c) {
@@ -562,7 +571,12 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	mappedModel string,
 	reasoningEffort *string,
 	startTime time.Time,
+	opts ...ccNativeStreamOptions,
 ) (*ForwardResult, error) {
+	var includeUsage bool
+	if len(opts) > 0 {
+		includeUsage = opts[0].IncludeUsage
+	}
 	observer := beginUpstreamResponseModelObservation(c)
 	requestID := resp.Header.Get("x-request-id")
 
@@ -580,6 +594,13 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	anthState.Model = originalModel
 	ccState := apicompat.NewResponsesEventToChatState()
 	ccState.Model = originalModel
+	// FORK-ANCHOR: cc-platform-include-usage-from-client（二开：usage-only 块要求客户端显式请求且上游确实报过 usage，
+	// 与 native 路径 cc-native-include-usage-from-client 同口径）
+	ccState.IncludeUsage = false
+	sawUsageObject := false
+	refreshIncludeUsage := func() {
+		ccState.IncludeUsage = includeUsage && sawUsageObject
+	}
 	toolNameRestorer := newToolNameStreamRestorer(toolNameRewriteFromContext(c))
 
 	var usage ClaudeUsage
@@ -674,23 +695,19 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		c.Writer.Flush()
 	}
 
+	// FORK-ANCHOR: cc-platform-sse-frame-reader（二开：流式路径按完整 SSE 事件帧读取，
+	// 支持 data-only、多行 data、event/data 顺序颠倒与 [DONE] 终止哨兵）
 	for {
-		line, ok := stream.nextLine()
+		eventName, payload, ok := stream.nextFrame()
 		if !ok {
 			break
 		}
-		// 与缓冲路径一致：接受 SSE 紧凑格式（冒号后无空格，#4653 同根因）。
-		if _, ok := extractOpenAISSEEventLine(line); !ok {
+		if strings.TrimSpace(payload) == "" {
 			continue
 		}
-
-		dataLine, ok := stream.nextLine()
-		if !ok {
+		if isAnthropicNativeDoneSentinel(payload) {
+			stream.markTerminal()
 			break
-		}
-		payload, ok := extractOpenAISSEDataLine(dataLine)
-		if !ok {
-			continue
 		}
 
 		var restored [2][]byte
@@ -700,19 +717,25 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		} else {
 			n = toolNameRestorer.restoreInto(streamEventBytes(payload), &restored)
 		}
-		for _, payload := range restored[:n] {
+		for _, eventPayload := range restored[:n] {
 			var event apicompat.AnthropicStreamEvent
-			if err := json.Unmarshal(payload, &event); err != nil {
+			if err := json.Unmarshal(eventPayload, &event); err != nil {
 				continue
 			}
+			if event.Type == "" {
+				event.Type = eventName
+			}
 
-			// Forward received usage regardless of the client stream_options.
-			// The intermediate Responses converter synthesizes usage even when absent.
-			ccState.IncludeUsage = ccState.IncludeUsage || anthropicChatStreamHasUsage(&event, string(payload)) || event.Usage != nil
+			// FORK-ANCHOR: cc-platform-include-usage-from-client（二开：记录上游是否真的报过 usage 对象，
+			// usage-only 块需同时满足客户端显式请求）
+			if anthropicChatStreamHasUsage(&event, string(eventPayload)) || event.Usage != nil {
+				sawUsageObject = true
+			}
+			refreshIncludeUsage()
 
-			observer.ObserveAnthropic(payload)
-			MarkClaudeRefusalPayload(c, "", payload, &usage)
-			stream.observe(&event, string(payload))
+			observer.ObserveAnthropic(eventPayload)
+			MarkClaudeRefusalPayload(c, "", eventPayload, &usage)
+			stream.observe(&event, string(eventPayload))
 			if stream.upstreamErrType != "" {
 				break
 			}
@@ -731,6 +754,18 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	}
 	if stream.clientDisconnected {
 		return resultWithUsage(), nil
+	}
+	// FORK-ANCHOR: cc-empty-upstream-stream-failure（二开：上游 200 空流不再按成功写出
+	// 空 finish + [DONE]；没有任何模型事件时按流失败返回错误并写协议内错误帧）
+	if !stream.sawMessageStart && firstChunk {
+		failure := &anthropicCompatStreamFailure{
+			err:     errors.New("stream usage incomplete: empty upstream stream"),
+			errType: "empty_response",
+			message: "Upstream completed without any model output",
+		}
+		return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {
+			writeAnthropicCompatCCStreamFailure(c, failure)
+		})
 	}
 
 	// Finalize both state machines

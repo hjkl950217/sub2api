@@ -476,6 +476,14 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			}
 		}
 	}
+	// FORK-ANCHOR: anthropic-passthrough-stream-interruption-error-event（二开：已输出后流中断补 Anthropic
+	// 标准 event: error，与 M→R 的 writeInterruptionError 对齐；未输出时不写，交给上层 failover）
+	writeInterruptionError := func() {
+		if clientDisconnected || !streamCommitted {
+			return
+		}
+		writeAnthropicError(c, http.StatusBadGateway, "api_error", "Upstream stream interrupted")
+	}
 
 	scanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
@@ -601,6 +609,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	currentEventIsPing := false
 	resetCurrentEvent := func() {
 		pendingEventLines = pendingEventLines[:0]
+		// FORK-ANCHOR: anthropic-passthrough-frame-data-reset（二开：事件边界清空未完成的
+		// frameDataLines；否则非完整 JSON 的 data 残片会跨事件污染后续多行 data 帧）
+		frameDataLines = frameDataLines[:0]
 		currentEventName = ""
 		currentEventIsError = false
 		currentEventHasErrorData = false
@@ -708,12 +719,31 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 							}
 						}
 					}
+					if !sawInBandError {
+						writeInterruptionError()
+					}
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, fmt.Errorf("stream usage incomplete: missing terminal event")
 				}
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 			}
 			if ev.err != nil {
 				flushFrameData()
+				// FORK-ANCHOR: anthropic-passthrough-read-error-guard-flush（二开：读错误分支
+				// 也要刷出协议守卫缓冲；否则末事件 data 行之后、空行之前的读错误会丢掉
+				// guard 内待发的 message_stop/补签/带内 error 帧）
+				guardedLines, guardErr := protocolGuard.Flush()
+				if guardErr != nil && protocolGuardErr == nil {
+					protocolGuardErr = guardErr
+				}
+				// FORK-ANCHOR: anthropic-passthrough-read-error-guard-flush（二开：guard 报错时
+				// 已产出的行仍要写出，与 EOF 分支口径一致）
+				if !clientDisconnected && len(guardedLines) > 0 {
+					disconnected, _ := writeAnthropicGuardedLines(w, c, flusher, guardedLines)
+					clientDisconnected = disconnected
+				}
+				if protocolGuardErr != nil {
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, protocolGuardErr
+				}
 				if sawTerminalEvent {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 				}
@@ -725,6 +755,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				}
 				if errors.Is(ev.err, bufio.ErrTooLong) {
 					logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] SSE line too long: account=%d max_size=%d error=%v", account.ID, maxLineSize, ev.err)
+					writeInterruptionError()
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, ev.err
 				}
 				if currentEventIsError {
@@ -735,6 +766,8 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					if !clientDisconnected && streamCommitted {
 						flusher.Flush()
 					}
+				} else {
+					writeInterruptionError()
 				}
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream read error: %w", ev.err)
 			}
@@ -855,9 +888,6 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				inPartialEvent = true
 				continue
 			}
-			if line == "" {
-				frameDataLines = frameDataLines[:0]
-			}
 
 			if isClientUncommitted() || currentEventIsError || len(pendingEventLines) > 0 {
 				pendingEventLines = append(pendingEventLines, line)
@@ -880,6 +910,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			if s.rateLimitService != nil {
 				s.rateLimitService.HandleStreamTimeout(ctx, account, model)
 			}
+			writeInterruptionError()
 			return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream data interval timeout")
 
 		case <-keepaliveCh:
@@ -1312,6 +1343,9 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 			return nil, anthropicProtocolFailoverError(resp, account, protocolErr)
 		}
 		body = normalizedBody
+		// FORK-ANCHOR: anthropic-passthrough-thinking-signature-backfill（二开：非流式
+		// 空签名 thinking 块补合成签名，与 native 直通补签口径一致）
+		body = fillNativeAnthropicThinkingSignatures(body)
 	}
 
 	usage := parseClaudeUsageFromResponseBody(body)

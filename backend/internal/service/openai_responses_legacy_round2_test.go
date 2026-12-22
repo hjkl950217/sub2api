@@ -20,7 +20,8 @@ import (
 )
 
 func TestNormalizeOpenAIResponsesLegacyIngressAssistantThinkingPreservesSignature(t *testing.T) {
-	body := []byte(`{"model":"gpt-5.4","messages":[` +
+	// FORK: Claude 目标保留 anthropic-thinking-v1 信封（R→M 回放需要）；GPT 目标只留 summary。
+	body := []byte(`{"model":"claude-sonnet-4-6","messages":[` +
 		`{"role":"user","content":"think"},` +
 		`{"role":"assistant","content":[` +
 		`{"type":"thinking","thinking":"step one","signature":"sig_abc"},` +
@@ -55,8 +56,29 @@ func TestNormalizeOpenAIResponsesLegacyIngressAssistantThinkingPreservesSignatur
 	require.True(t, found, "thinking 签名必须经信封回传到 Anthropic 请求：%s", normalized)
 }
 
-func TestNormalizeOpenAIResponsesLegacyIngressAssistantRedactedThinkingAndWebSearchBlocks(t *testing.T) {
+func TestNormalizeOpenAIResponsesLegacyIngressAssistantThinkingGPTTargetDropsForeignSignature(t *testing.T) {
+	// FORK: GPT 推理目标不接收 Anthropic 信封，外来签名丢弃 encrypted_content 仅留 summary。
 	body := []byte(`{"model":"gpt-5.4","messages":[` +
+		`{"role":"user","content":"think"},` +
+		`{"role":"assistant","content":[` +
+		`{"type":"thinking","thinking":"step one","signature":"sig_abc"},` +
+		`{"type":"redacted_thinking","data":"opaque_redacted"},` +
+		`{"type":"text","text":"answer"}` +
+		`]}]}`)
+
+	normalized, changed, err := normalizeOpenAIResponsesLegacyIngress(body)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NotContains(t, string(normalized), "anthropic-thinking-v1:", "GPT 目标不得携带 Anthropic 信封：%s", normalized)
+	require.Equal(t, "reasoning", gjson.GetBytes(normalized, "input.1.type").String(), "%s", normalized)
+	require.Equal(t, "step one", gjson.GetBytes(normalized, "input.1.summary.0.text").String(), "%s", normalized)
+	require.False(t, gjson.GetBytes(normalized, "input.1.encrypted_content").Exists(), "%s", normalized)
+	require.Equal(t, "reasoning", gjson.GetBytes(normalized, "input.2.type").String(), "%s", normalized)
+	require.False(t, gjson.GetBytes(normalized, "input.2.encrypted_content").Exists(), "%s", normalized)
+}
+
+func TestNormalizeOpenAIResponsesLegacyIngressAssistantRedactedThinkingAndWebSearchBlocks(t *testing.T) {
+	body := []byte(`{"model":"claude-sonnet-4-6","messages":[` +
 		`{"role":"user","content":"search"},` +
 		`{"role":"assistant","content":[` +
 		`{"type":"thinking","thinking":"plan","signature":"sig_1"},` +

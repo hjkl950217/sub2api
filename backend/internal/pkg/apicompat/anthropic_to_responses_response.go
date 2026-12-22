@@ -72,6 +72,18 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 	for _, block := range resp.Content {
 		switch block.Type {
 		case "thinking", "redacted_thinking":
+			// FORK-ANCHOR: responses-anthropic-message-block-order（二开：thinking 块前先结算已累积的
+			// text 部分，与流式及 tool_use 分支一致，text→thinking→text 输出顺序不再失真）
+			if len(msgParts) > 0 {
+				outputs = append(outputs, ResponsesOutput{
+					Type:    "message",
+					ID:      generateItemID(),
+					Role:    "assistant",
+					Content: msgParts,
+					Status:  "completed",
+				})
+				msgParts = nil
+			}
 			// FORK-ANCHOR: thinking-signature-envelope-wide-gating（二开：不再限定 5 个 adaptive 模型，任一模型返回非空签名/密文即封信封）
 			if block.Signature != "" || block.Data != "" {
 				item := ResponsesOutput{Type: "reasoning", ID: generateItemID(), EncryptedContent: encodeAnthropicThinking(block)}
@@ -192,9 +204,15 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 	out.Output = outputs
 
 	// Map stop_reason → status
+	// FORK-ANCHOR: anthropic-refusal-stop-reason-mapping（二开：Anthropic stop_reason=refusal
+	// 映射为 Responses incomplete + content_filter，避免经 Responses→Chat 变成 finish_reason=stop）
 	out.Status = anthropicStopReasonToResponsesStatus(AnthropicStopReasonString(resp.StopReason), resp.Content)
 	if out.Status == "incomplete" {
-		out.IncompleteDetails = &ResponsesIncompleteDetails{Reason: "max_output_tokens"}
+		reason := "max_output_tokens"
+		if AnthropicStopReasonString(resp.StopReason) == "refusal" {
+			reason = "content_filter"
+		}
+		out.IncompleteDetails = &ResponsesIncompleteDetails{Reason: reason}
 	}
 
 	// Usage
@@ -237,7 +255,7 @@ func responsesReasoningTokensDetails(thinkingTokens, outputTokens int) *Response
 // anthropicStopReasonToResponsesStatus maps Anthropic stop_reason to Responses status.
 func anthropicStopReasonToResponsesStatus(stopReason string, blocks []AnthropicContentBlock) string {
 	switch stopReason {
-	case "max_tokens":
+	case "max_tokens", "refusal":
 		return "incomplete"
 	case "end_turn", "tool_use", "stop_sequence":
 		return "completed"
@@ -1005,6 +1023,10 @@ func anthToResHandleMessageStop(state *AnthropicEventToResponsesState) []Respons
 func anthropicResponsesStreamTerminalState(stopReason string) (string, *ResponsesIncompleteDetails) {
 	if stopReason == "max_tokens" {
 		return "incomplete", &ResponsesIncompleteDetails{Reason: "max_output_tokens"}
+	}
+	// FORK-ANCHOR: anthropic-refusal-stop-reason-mapping（二开：流式 stop_reason=refusal 同样映射为 content_filter）
+	if stopReason == "refusal" {
+		return "incomplete", &ResponsesIncompleteDetails{Reason: "content_filter"}
 	}
 	return "completed", nil
 }

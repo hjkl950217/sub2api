@@ -62,6 +62,8 @@ func TestHandleCCStreamingFromAnthropic_PingFlushesImmediately(t *testing.T) {
 	go func() {
 		result, err := (&GatewayService{}).handleCCStreamingFromAnthropic(
 			&http.Response{Body: reader}, context, "gpt-5", "claude-sonnet-4.5", nil, time.Now(),
+			// FORK: 本用例断言 usage 块内容，客户端显式声明 include_usage（平台路径已按客户端请求门控）
+			ccNativeStreamOptions{IncludeUsage: true},
 		)
 		finished <- outcome{result: result, err: err}
 	}()
@@ -163,8 +165,9 @@ func TestHandleCCStreamingFromAnthropic_PingDoesNotSetFirstToken(t *testing.T) {
 		&http.Response{Body: io.NopCloser(strings.NewReader("event: ping\ndata: {\"type\":\"ping\"}\n\n"))},
 		context, "gpt-5", "claude-sonnet-4.5", nil, time.Now(),
 	)
-	require.NoError(t, err)
-	require.Nil(t, result.FirstTokenMs)
+	// FORK: 只有 ping 的 200 空流按空流失败返回（C-M-08），且 ping 不设置首 token
+	require.ErrorContains(t, err, "empty upstream stream")
+	require.Nil(t, result)
 	require.True(t, strings.HasPrefix(writer.Body.String(), ": ping\n\n"))
 }
 

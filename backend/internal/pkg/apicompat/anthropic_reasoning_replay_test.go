@@ -62,13 +62,18 @@ func TestAnthropicToResponses_ReasoningCiphertextMatchesTarget(t *testing.T) {
 				require.Equal(t, "reasoning", items[0].Type)
 				require.Equal(t, "gAAAA_GPT_CIPHERTEXT", items[0].EncryptedContent)
 				localIndex = 1
+				// FORK: GPT 目标只回放 gAAAA 密文，外来 Anthropic 签名丢弃 encrypted_content 仅留 summary。
+				require.Equal(t, "reasoning", items[localIndex].Type)
+				require.Empty(t, items[localIndex].EncryptedContent)
+				require.NotNil(t, items[localIndex].Summary)
+				require.Equal(t, "local summary", (*items[localIndex].Summary)[0].Text)
 			} else {
 				require.Len(t, items, 2)
 				require.NotContains(t, string(next.Input), "gAAAA_GPT_CIPHERTEXT")
 				require.NotContains(t, string(next.Input), "GPT summary")
+				require.Equal(t, "reasoning", items[localIndex].Type)
+				require.Equal(t, "enc-provider-local", items[localIndex].EncryptedContent)
 			}
-			require.Equal(t, "reasoning", items[localIndex].Type)
-			require.Equal(t, "enc-provider-local", items[localIndex].EncryptedContent)
 			require.Equal(t, "message", items[localIndex+1].Type)
 			require.NotContains(t, string(next.Input), "unsigned summary")
 		})

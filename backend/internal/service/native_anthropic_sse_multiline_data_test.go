@@ -238,3 +238,91 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_MultilineSSEDataFrames(t *tes
 	require.Equal(t, 7, result.usage.OutputTokens)
 	require.Contains(t, rec.Body.String(), "data: {\"type\":", "转发给客户端的字节应保持原始拆行 data")
 }
+
+// 非完整 JSON 的 data 残片不能跨事件残留到后续多行 data 帧里；否则后续 message_delta
+// 的 usage 与 message_stop 的终止观测都会被吞掉，EOF 误报 missing terminal event。
+func TestGatewayService_AnthropicAPIKeyPassthrough_StaleFrameDataClearedAtEventBoundary(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+	svc := &GatewayService{
+		cfg: &config.Config{
+			Gateway: config.GatewayConfig{
+				MaxLineSize: defaultMaxLineSize,
+			},
+		},
+		rateLimitService: &RateLimitService{},
+	}
+	sse := strings.Join([]string{
+		"data: not-json-fragment",
+		"",
+		"event: message_delta",
+		`data: {"type":"message_delta",`,
+		`data: "delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}`,
+		"",
+		"event: message_stop",
+		`data: {"type":"message_stop"}`,
+		"",
+	}, "\n")
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(sse)),
+	}
+	result, err := svc.handleStreamingResponseAnthropicAPIKeyPassthrough(context.Background(), resp, c, &Account{ID: 1}, time.Now(), "claude-3-7-sonnet-20250219")
+	require.NoError(t, err, "残片 data 不应污染后续多行帧")
+	require.NotNil(t, result)
+	require.NotNil(t, result.usage)
+	require.Equal(t, 7, result.usage.OutputTokens)
+}
+
+// 末事件 data 行之后、空行之前的读错误必须 flush 协议守卫缓冲，否则 message_stop
+// 等已缓冲行丢失，客户端只能看到截断流。
+func TestGatewayService_AnthropicAPIKeyPassthrough_ReadErrorAfterTerminalDataFlushesGuard(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+	svc := &GatewayService{
+		cfg: &config.Config{
+			Gateway: config.GatewayConfig{
+				MaxLineSize: defaultMaxLineSize,
+			},
+		},
+		rateLimitService: &RateLimitService{},
+	}
+	sse := strings.Join([]string{
+		"event: message_start",
+		`data: {"type":"message_start","message":{"id":"msg_r","type":"message","role":"assistant","model":"claude-3-7-sonnet-20250219","content":[],"stop_reason":null,"usage":{"input_tokens":12,"output_tokens":4}}}`,
+		"",
+		"event: content_block_start",
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		"",
+		"event: content_block_delta",
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`,
+		"",
+		"event: content_block_stop",
+		`data: {"type":"content_block_stop","index":0}`,
+		"",
+		"event: message_delta",
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}`,
+		"",
+		"event: message_stop",
+		`data: {"type":"message_stop"}`,
+	}, "\n")
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body: &streamReadCloser{
+			payload: []byte(sse),
+			err:     io.ErrUnexpectedEOF,
+		},
+	}
+	result, err := svc.handleStreamingResponseAnthropicAPIKeyPassthrough(context.Background(), resp, c, &Account{ID: 1}, time.Now(), "claude-3-7-sonnet-20250219")
+	require.NoError(t, err, "已观测到终止事件后的读错误仍应成功收尾")
+	require.NotNil(t, result)
+	require.Contains(t, rec.Body.String(), `"type":"message_stop"`, "guard 缓冲的终止事件必须在读错误时刷出")
+}

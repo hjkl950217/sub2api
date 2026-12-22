@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -258,6 +259,12 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	if customUA == "" && account.IsGrokOAuth() {
 		customUA = defaultGrokUpstreamUserAgent()
 	}
+	// FORK-ANCHOR: cc-raw-thinking-effort-mode-before-billing（二开：聚合中转账号的
+	// thinking_effort_mode 改写要在计费档位提取之前生效，off 时计费档位为空、passthrough
+	// 时按客户端原始档位计费，与出站请求一致）
+	if rewritten, changed := ApplyThinkingEffortModeFromContext(ctx, account, upstreamBody, "reasoning_effort"); changed {
+		upstreamBody = rewritten
+	}
 	// Record the final provider-normalized effort, so usage and pricing match
 	// the outbound request (for example GLM xhigh is forwarded as max).
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(upstreamBody, upstreamModel, billingModel, originalModel)
@@ -390,8 +397,14 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
 	var terminal openAIRawStreamTerminalState
 	var streamError error
+	// FORK-ANCHOR: cc-raw-stream-error-ops-dedupe（二开：流内错误事件只在 handleLine 记一次 ops，
+	// 收尾 streamFailure 分支不重复记录）
+	streamErrorRecorded := false
 	var eventType string
 	var streamFailure *ccStreamUpstreamError
+	// FORK-ANCHOR: cc-raw-stream-error-event-type（二开：记录触发 streamFailure 的 SSE event 行名，
+	// 收尾分支与 handleLine 的事件分类口径保持一致）
+	streamFailureEventType := ""
 	var malformedChunkErr error
 	hasModelOutput := false
 
@@ -430,7 +443,27 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	transformLine := func(line string) string {
 		line = applyRawChatCompletionsReasoningCompatSSELine(account, upstreamModel, line)
 		line = stripEmptyChatToolCallIdentityFromSSELine(line)
+		// FORK-ANCHOR: cc-raw-invalid-usage-strip（二开：空/不可识别 usage 分片从客户端可见行剔除，
+		// 与计费侧 extractCCStreamUsage 同口径，避免覆盖此前有效 usage）
+		line = stripInvalidCCStreamUsageFromSSELine(line)
 		return s.replaceModelInSSELine(line, upstreamModel, originalModel)
+	}
+	// FORK-ANCHOR: cc-raw-multiline-transform-on-joined（二开：多行 data 帧拼接完成后对
+	// 完整载荷做模型回写、reasoning 归一化与空工具身份剔除，再压成单行 data 写出）
+	transformJoinedFrame := func(joined string) (string, string) {
+		line := transformLine("data: " + joined)
+		payload := joined
+		if p, ok := extractOpenAISSEDataLine(line); ok {
+			payload = p
+		}
+		if gjson.Valid(payload) {
+			var buf bytes.Buffer
+			if err := json.Compact(&buf, []byte(payload)); err == nil {
+				payload = buf.String()
+				line = "data: " + payload
+			}
+		}
+		return payload, line
 	}
 
 	// pendingData/pendingFrameLines 缓存不能单独解析成 JSON 的 data 行及其已变换行：
@@ -439,18 +472,16 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	// 写出前换号。
 	var pendingData []string
 	var pendingFrameLines []string
-	flushPendingFrameLines := func() {
-		for _, l := range pendingFrameLines {
-			writeLine(l)
-		}
-		pendingFrameLines = pendingFrameLines[:0]
-	}
 
 	// processCompletePayload 处理一条完整的 data 载荷（单行，或拼接后的多行帧）：
 	// 识别流内错误、校验形态、累计 usage 与首 token。返回 true 表示读循环应停止。
 	processCompletePayload := func(complete string, isErrorEvent bool) bool {
 		if failure := parseCCStreamUpstreamError(complete); failure != nil {
 			streamFailure = failure
+			streamFailureEventType = eventType
+			// FORK-ANCHOR: cc-raw-stream-error-safety-mark（二开：流内错误帧同样留安全事件证据，
+			// 与 C→R 路径口径一致）
+			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, failure.Payload, requestID)
 			return true
 		}
 		// FORK-ANCHOR: cc-raw-stream-response-shape-validation（二开：C→C 流式 chunk 形态非法时停止透传并按上游响应非法处理）
@@ -461,12 +492,17 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				if upstreamEndpoint == "" {
 					upstreamEndpoint = "/v1/chat/completions"
 				}
+				// FORK-ANCHOR: cc-raw-nil-guard（二开：account 可能为 nil，日志取 ID 前判空）
+				accountID := int64(0)
+				if account != nil {
+					accountID = account.ID
+				}
 				logger.L().Warn("openai chat_completions raw: upstream stream chunk malformed",
 					zap.Error(shapeErr),
 					zap.String("request_id", firstNonEmpty(requestID, resp.Header.Get("xai-request-id"))),
 					zap.String("upstream_model", upstreamModel),
 					zap.String("upstream_endpoint", upstreamEndpoint),
-					zap.Int64("account_id", account.ID),
+					zap.Int64("account_id", accountID),
 				)
 				return true
 			}
@@ -499,6 +535,13 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		transformed := transformLine(line)
 		blank := line == ""
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
+			trimmedPayload := strings.TrimSpace(payload)
+			if trimmedPayload == "" {
+				// FORK-ANCHOR: cc-raw-empty-data-line-ignored（二开：SSE 合法的空 data 事件直接跳过，
+				// 不再判为畸形 chunk 触发换号/流错误，与 scanCCStream 对齐）
+				flushPending = true
+				return false
+			}
 			payloadBytes := []byte(payload)
 			payloadType := strings.TrimSpace(gjson.Get(payload, "type").String())
 			// FORK-ANCHOR: cc-raw-stream-response-shape-validation（二开：标记错误事件，畸形 chunk 校验对其放行）
@@ -514,6 +557,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 					return true
 				}
 				message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
+				streamErrorRecorded = true
 				streamError = fmt.Errorf("upstream response failed: %s", message)
 				// Discard the buffered preamble, but preserve the raw error event.
 				if !clientOutputStarted {
@@ -526,8 +570,13 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			}
 			// Event names alone must not release a preamble before the error
 			// payload has been classified for failover.
-			refusalDetector.ObservePayload(payloadBytes)
-			trimmedPayload := strings.TrimSpace(payload)
+			// FORK-ANCHOR: cc-raw-multiline-transform-on-joined（二开：静默拒绝观察也使用变换后的
+			// 载荷，让 Ollama thinking→reasoning_content 归一化与模型回写对观察逻辑可见）
+			transformedPayload := trimmedPayload
+			if p, ok := extractOpenAISSEDataLine(transformed); ok && strings.TrimSpace(p) != "" {
+				transformedPayload = strings.TrimSpace(p)
+			}
+			refusalDetector.ObservePayload([]byte(transformedPayload))
 
 			stop := false
 			switch {
@@ -535,13 +584,18 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				if len(pendingData) > 0 {
 					joined := strings.Join(pendingData, "\n")
 					pendingData = pendingData[:0]
+					pendingFrameLines = pendingFrameLines[:0]
+					joinedPayload, joinedLine := transformJoinedFrame(joined)
+					refusalDetector.ObservePayload([]byte(joinedPayload))
 					stop = processCompletePayload(joined, false)
+					if !stop {
+						writeLine(joinedLine)
+					}
 				}
 				if !stop {
 					stop = processCompletePayload(trimmedPayload, isErrorEvent)
 				}
 				if !stop {
-					flushPendingFrameLines()
 					writeLine(transformed)
 				}
 			case len(pendingData) > 0:
@@ -550,13 +604,16 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				joined := strings.Join(pendingData, "\n")
 				if validateRawChatCompletionsStreamChunk([]byte(joined)) == nil {
 					pendingData = pendingData[:0]
+					pendingFrameLines = pendingFrameLines[:0]
+					joinedPayload, joinedLine := transformJoinedFrame(joined)
+					refusalDetector.ObservePayload([]byte(joinedPayload))
 					stop = processCompletePayload(joined, false)
 					if !stop {
-						flushPendingFrameLines()
+						writeLine(joinedLine)
 					}
 				}
 			default:
-				if validateRawChatCompletionsStreamChunk([]byte(trimmedPayload)) == nil {
+				if validateRawChatCompletionsStreamChunk([]byte(transformedPayload)) == nil {
 					stop = processCompletePayload(trimmedPayload, false)
 					if !stop {
 						writeLine(transformed)
@@ -581,10 +638,13 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		if blank && len(pendingData) > 0 {
 			joined := strings.Join(pendingData, "\n")
 			pendingData = pendingData[:0]
+			pendingFrameLines = pendingFrameLines[:0]
+			joinedPayload, joinedLine := transformJoinedFrame(joined)
+			refusalDetector.ObservePayload([]byte(joinedPayload))
 			if processCompletePayload(joined, false) {
 				return true
 			}
-			flushPendingFrameLines()
+			writeLine(joinedLine)
 		} else if len(pendingFrameLines) > 0 {
 			// 未解析出结果的帧里夹着的非 data 行（event 行、注释行等）：保持顺序随帧处理。
 			pendingFrameLines = append(pendingFrameLines, transformed)
@@ -638,8 +698,12 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	// 流结束时收尾残留的多行 data 帧：拼接成功按正常 chunk 处理并写出，仍非法按畸形处理。
 	if len(pendingData) > 0 {
 		joined := strings.Join(pendingData, "\n")
+		pendingData = pendingData[:0]
+		pendingFrameLines = pendingFrameLines[:0]
+		joinedPayload, joinedLine := transformJoinedFrame(joined)
+		refusalDetector.ObservePayload([]byte(joinedPayload))
 		if !processCompletePayload(joined, false) {
-			flushPendingFrameLines()
+			writeLine(joinedLine)
 		}
 	}
 	flushToClient()
@@ -656,7 +720,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				zap.String("model", originalModel),
 				zap.Duration("interval", streamInterval),
 			)
-			if s.rateLimitService != nil && c.Request != nil {
+			// FORK-ANCHOR: cc-raw-nil-guard（二开：c 可能为 nil，判空后再取 Request）
+			if s.rateLimitService != nil && c != nil && c.Request != nil {
 				s.rateLimitService.HandleStreamTimeout(c.Request.Context(), account, originalModel)
 			}
 		}
@@ -691,16 +756,45 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	}
 
 	if streamFailure != nil {
+		// FORK-ANCHOR: cc-raw-stream-error-classification-consistent（二开：收尾的 streamFailure 分支与
+		// handleLine 的事件分类口径保持一致；此前只走窄判定，content_policy_violation、invalid_prompt、
+		// 非账号级 403 等确定性错误在未输出时仍会跨账号换号重放）
+		payloadType := strings.TrimSpace(gjson.GetBytes(streamFailure.Payload, "type").String())
+		shouldFailover := openAIStreamErrorEventShouldFailover(account, streamFailure.Payload, streamFailure.Message)
+		if payloadType == "response.failed" || strings.TrimSpace(streamFailureEventType) == "response.failed" {
+			shouldFailover = openAIStreamFailedEventShouldFailover(account, streamFailure.Payload, streamFailure.Message)
+		}
 		// 只有可换号的错误才在「还没给客户端任何内容」时换号；invalid_request、
 		// 上下文超限这类确定性错误换号只会把请求在整池账号上重放一遍。
-		if !clientOutputStarted && !ccStreamErrorIsDeterministic(streamFailure.Payload, streamFailure.Message) {
+		if !clientOutputStarted && !clientDisconnected && shouldFailover && !ccStreamErrorIsDeterministic(streamFailure.Payload, streamFailure.Message) {
 			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, streamFailure.Payload, streamFailure.Message, upstreamModel, resp.Header)
 		}
-		s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", streamFailure.Payload, streamFailure.Message)
+		if !streamErrorRecorded {
+			s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", streamFailure.Payload, streamFailure.Message)
+		}
 		// 错误帧在循环里 break 掉了、还没写给客户端，这里补写；只写错误帧不补 [DONE]：
 		// 客户端会把 [DONE] 当成正常收尾，误把半截回答当成功（二开原有语义）。
-		_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", streamFailure.Payload)
-		c.Writer.Flush()
+		// FORK-ANCHOR: cc-raw-stream-error-headers-and-event（二开：写出错误帧前先写 SSE 响应头，
+		// 保留 event: error 行，并把多行 payload 规范为多条 data: 行）
+		if !clientDisconnected {
+			writeStreamHeaders()
+			// FORK-ANCHOR: cc-raw-stream-error-preamble-parity（二开：未输出时与单行错误帧口径一致，
+			// 丢弃缓存 preamble 只保留错误事件行，不再把前导帧写给客户端）
+			if !clientOutputStarted {
+				pendingLines = pendingLines[:0]
+				if strings.TrimSpace(streamFailureEventType) != "" {
+					pendingLines = append(pendingLines, "event: "+strings.TrimSpace(streamFailureEventType))
+				}
+			}
+			for _, pending := range pendingLines {
+				_, _ = fmt.Fprintln(c.Writer, pending)
+			}
+			for _, part := range strings.Split(string(streamFailure.Payload), "\n") {
+				_, _ = fmt.Fprintf(c.Writer, "data: %s\n", part)
+			}
+			_, _ = fmt.Fprint(c.Writer, "\n")
+			c.Writer.Flush()
+		}
 		return resultWithUsage(), newOpenAIUpstreamStreamReadError(streamFailure)
 	}
 	if streamError != nil {
@@ -730,10 +824,15 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		if cause == nil {
 			cause = ErrOpenAIUpstreamStreamTruncated
 		}
+		// FORK-ANCHOR: cc-raw-nil-guard（二开：account 可能为 nil，日志取 ID 前判空）
+		truncatedAccountID := int64(0)
+		if account != nil {
+			truncatedAccountID = account.ID
+		}
 		logger.L().Warn("openai chat_completions raw: upstream stream truncated before terminal chunk",
 			zap.Error(cause),
 			zap.String("request_id", requestID),
-			zap.Int64("account_id", account.ID),
+			zap.Int64("account_id", truncatedAccountID),
 			zap.String("upstream_model", upstreamModel),
 			zap.Bool("saw_sse_data", terminal.sawDataLine),
 			zap.Bool("client_output_started", clientOutputStarted),
@@ -748,11 +847,13 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		return resultWithUsage(), newOpenAIUpstreamStreamReadError(cause)
 	}
 
-	if scanErr == nil && !clientDisconnected && !clientOutputStarted {
-		if refusalDetector.IsSilentRefusal() {
+	// FORK-ANCHOR: cc-raw-terminal-read-error-flush（二开：已收到终止信号、尚无模型输出时即使随后
+	// 读错误结束也要写出缓存的终止帧，避免客户端收到空 200；未收到终止信号仍按截断处理）
+	if !clientDisconnected && !clientOutputStarted && (scanErr == nil || terminal.Terminated()) {
+		if scanErr == nil && refusalDetector.IsSilentRefusal() {
 			return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
 		}
-		if !hasModelOutput && usage.InputTokens == 0 && usage.OutputTokens == 0 {
+		if scanErr == nil && !hasModelOutput && usage.InputTokens == 0 && usage.OutputTokens == 0 {
 			return nil, newOpenAIRawStreamTruncatedFailoverError(c, account, requestID, ErrOpenAIUpstreamStreamTruncated)
 		}
 		if len(pendingLines) > 0 {
@@ -771,6 +872,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				c.Writer.Flush()
 				clientOutputStarted = true
 			}
+		} else if scanErr != nil {
+			return resultWithUsage(), newOpenAIUpstreamStreamReadError(scanErr)
 		}
 	}
 
@@ -808,6 +911,31 @@ func ensureOpenAIChatStreamUsage(body []byte) ([]byte, error) {
 		return body, err
 	}
 	return updated, nil
+}
+
+// FORK-ANCHOR: cc-raw-invalid-usage-strip（二开：直转流式把空/不可识别 usage 分片从客户端可见行剔除）
+func stripInvalidCCStreamUsageFromSSELine(line string) string {
+	payload, ok := extractOpenAISSEDataLine(line)
+	if !ok {
+		return line
+	}
+	trimmed := strings.TrimSpace(payload)
+	if trimmed == "" || trimmed == "[DONE]" || !strings.Contains(trimmed, "usage") || !gjson.Valid(trimmed) {
+		return line
+	}
+	usage := gjson.Get(trimmed, "usage")
+	if !usage.Exists() || extractCCStreamUsage(trimmed) != nil {
+		return line
+	}
+	updated, err := sjson.Delete(trimmed, "usage")
+	if err != nil {
+		return line
+	}
+	prefixLen := len(line) - len(payload)
+	if prefixLen < 0 {
+		return line
+	}
+	return line[:prefixLen] + updated
 }
 
 func isOpenAIChatUsageOnlyStreamChunk(payload string) bool {

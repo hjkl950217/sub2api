@@ -39,7 +39,9 @@ func (r *anthropicSSEFrameReader) next() (string, string, error) {
 			return "", "", err
 		}
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
+		// FORK-ANCHOR: anthropic-native-sse-frame-boundary-cr（二开：只有真正的空行才是 SSE 事件
+		// 边界，纯空白行不是；与 ForwardAsResponses 累积器口径一致）
+		if strings.TrimRight(line, "\r") == "" {
 			if len(dataLines) > 0 || eventName != "" {
 				return eventName, strings.Join(dataLines, "\n"), nil
 			}

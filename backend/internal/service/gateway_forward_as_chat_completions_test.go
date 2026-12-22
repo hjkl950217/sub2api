@@ -482,7 +482,9 @@ func TestHandleCCFromAnthropic_ThinkingTokensBecomeReasoningTokens(t *testing.T)
 	t.Run("streaming", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(rec)
-		result, err := (&GatewayService{}).handleCCStreamingFromAnthropic(upstream(), c, "claude-sonnet-4.5", "claude-sonnet-4.5", nil, time.Now())
+		result, err := (&GatewayService{}).handleCCStreamingFromAnthropic(upstream(), c, "claude-sonnet-4.5", "claude-sonnet-4.5", nil, time.Now(),
+			// FORK: 本用例断言 usage 块内容，客户端显式声明 include_usage
+			ccNativeStreamOptions{IncludeUsage: true})
 		require.NoError(t, err)
 		require.Equal(t, 120, result.Usage.OutputTokens)
 

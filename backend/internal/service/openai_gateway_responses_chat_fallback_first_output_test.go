@@ -81,6 +81,21 @@ func TestChatChunkStartsResponsesOutputOnlyChoiceZero(t *testing.T) {
 			payload: `{"choices":[{"index":0,"delta":{"content":"  "}}]}`,
 			want:    true,
 		},
+		{
+			name:    "choice0_refusal",
+			payload: `{"choices":[{"index":0,"delta":{"refusal":"I cannot help with that."}}]}`,
+			want:    true,
+		},
+		{
+			name:    "choice0_blank_refusal",
+			payload: `{"choices":[{"index":0,"delta":{"refusal":"   \n"}}]}`,
+			want:    false,
+		},
+		{
+			name:    "choice1_refusal_only",
+			payload: `{"choices":[{"index":1,"delta":{"refusal":"I cannot help with that."}}]}`,
+			want:    false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -138,6 +153,83 @@ func TestResponsesChatFallback_MultiLineDataFrame(t *testing.T) {
 // 只有空白推理的流：桥接层抑制空白 reasoning 项，service 层首输出判定也按
 // TrimSpace 非空计算，因此整条流没有任何模型输出，必须走 EMPTY_RESPONSE
 // 换号，而不是给客户端一个 output 为空的 completed。
+func TestResponsesChatFallback_StreamErrorAfterOutputCommitsSingleFailedEvent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	body := []byte(`{"model":"deepseek-reasoner","input":"hello","stream":true}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	upstreamBody := strings.Join([]string{
+		`data: {"id":"chatcmpl_err","object":"chat.completion.chunk","model":"deepseek-reasoner","choices":[{"index":0,"delta":{"role":"assistant","content":"partial"},"finish_reason":null}]}`,
+		"",
+		`data: {"error":{"type":"server_is_overloaded","message":"try again later"}}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n")
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_error_after_output"}},
+		Body:       io.NopCloser(strings.NewReader(upstreamBody)),
+	}}
+	svc := &OpenAIGatewayService{
+		cfg:          rawChatCompletionsTestConfig(),
+		httpUpstream: upstream,
+	}
+
+	// FORK-ANCHOR: responses-cc-stream-error-after-output-committed-test（二开：已输出后
+	// 流内错误只写一帧 response.failed 并标记响应已提交，handler 不再追加第二帧）
+	result, err := svc.Forward(context.Background(), c, forceChatResponsesFallbackAccount(), body)
+	require.Error(t, err)
+	require.NotNil(t, result)
+	require.True(t, IsResponseCommitted(c))
+	out := rec.Body.String()
+	require.Contains(t, out, "partial")
+	require.Equal(t, 1, strings.Count(out, "event: response.failed"))
+}
+
+func TestResponsesChatFallback_RefusalOnlyStreamCompletes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	body := []byte(`{"model":"deepseek-reasoner","input":"hello","stream":true}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	upstreamBody := strings.Join([]string{
+		`data: {"id":"chatcmpl_refusal","object":"chat.completion.chunk","model":"deepseek-reasoner","choices":[{"index":0,"delta":{"role":"assistant","refusal":"I cannot help with that."},"finish_reason":null}]}`,
+		"",
+		`data: {"id":"chatcmpl_refusal","object":"chat.completion.chunk","model":"deepseek-reasoner","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n")
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"rid_refusal_stream"}},
+		Body:       io.NopCloser(strings.NewReader(upstreamBody)),
+	}}
+	svc := &OpenAIGatewayService{
+		cfg:          rawChatCompletionsTestConfig(),
+		httpUpstream: upstream,
+	}
+
+	// FORK-ANCHOR: responses-chat-fallback-refusal-first-output-test（二开：refusal-only
+	// 流不得被误判为 EMPTY_RESPONSE 换号）
+	result, err := svc.Forward(context.Background(), c, forceChatResponsesFallbackAccount(), body)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+
+	out := rec.Body.String()
+	require.Contains(t, out, "event: response.refusal.delta")
+	require.Contains(t, out, `"delta":"I cannot help with that."`)
+	require.Contains(t, out, "event: response.completed")
+}
+
 func TestResponsesChatFallback_BlankReasoningOnlyStreamBecomesFailover(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
