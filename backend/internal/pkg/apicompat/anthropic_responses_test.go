@@ -1935,14 +1935,16 @@ func TestAnthropicEventToResponses_CacheTokensFromMessageDelta(t *testing.T) {
 
 func TestOpus55ResponsesAdaptiveThinkingAndToolChoice(t *testing.T) {
 	// FORK: Opus 5.5 与 Fable/Mythos 5.2 同口径拒绝非默认 temperature/top_p（adaptive 分支提前 return 也要校验）。
+	temp07, topP05 := 0.7, 0.5
+	tempDefault, topPDefault := 1.0, 0.99
 	for _, tc := range []struct {
 		name string
 		req  *ResponsesRequest
 		want string
 	}{
-		{name: "temperature 0.7 rejected", req: &ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), Temperature: floatPtr(0.7)}, want: "non-default temperature"},
-		{name: "top_p 0.5 rejected", req: &ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), TopP: floatPtr(0.5)}, want: "non-default top_p"},
-		{name: "temperature and top_p together rejected", req: &ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), Temperature: floatPtr(1), TopP: floatPtr(0.99)}, want: "together"},
+		{name: "temperature 0.7 rejected", req: &ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), Temperature: &temp07}, want: "non-default temperature"},
+		{name: "top_p 0.5 rejected", req: &ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), TopP: &topP05}, want: "non-default top_p"},
+		{name: "temperature and top_p together rejected", req: &ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), Temperature: &tempDefault, TopP: &topPDefault}, want: "together"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := ResponsesToAnthropicRequest(tc.req)
