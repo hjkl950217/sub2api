@@ -325,7 +325,14 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 					return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, failure.Payload, failure.Message, upstreamModel, resp.Header)
 				}
 			}
-			s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", failure.Payload, failure.Message)
+			// FORK-ANCHOR: rc-low-after-output-ops-kind（二开：已输出后流内错误的 ops kind 记
+			// stream_failed_after_output，与直转/透传路径的已提交失败分类一致，便于运维区分；
+			// 未输出时的确定性错误仍记 http_error）
+			opsKind := "http_error"
+			if hasModelOutput || c.Writer.Written() {
+				opsKind = openAIStreamFailedAfterOutputKind
+			}
+			s.recordOpenAIStreamUpstreamError(c, account, false, requestID, opsKind, failure.Payload, failure.Message)
 			source, _ := sjson.SetBytes(failure.Payload, "sequence_number", state.SequenceNumber)
 			failedEvent := buildOpenAIResponseFailedSSE(state.ResponseID, originalModel, state.Created, source, failure.Message)
 			// FORK-ANCHOR: responses-cc-stream-error-after-output-committed（二开：已输出/已写响应后

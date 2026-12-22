@@ -1147,6 +1147,20 @@ func TestOpenAIRawStreamTerminalState(t *testing.T) {
 			wantTruncated: true,
 		},
 		{
+			// FORK-ANCHOR: cc-low-usage-terminal-strict（二开：空 usage 对象不含可识别 token 字段，不算终止信号）
+			name:          "empty usage object is not terminal",
+			payloads:      []string{`{"choices":[{"delta":{"content":"a"}}],"usage":{}}`},
+			clientStarted: true,
+			wantTruncated: true,
+		},
+		{
+			// FORK-ANCHOR: cc-low-usage-terminal-strict（二开：仅 total_tokens 的非标准 usage 不算终止信号）
+			name:          "total-tokens-only usage is not terminal",
+			payloads:      []string{`{"choices":[{"delta":{"content":"a"}}],"usage":{"total_tokens":5}}`},
+			clientStarted: true,
+			wantTruncated: true,
+		},
+		{
 			// 上游对 stream 请求回了裸 JSON：无 data: 行，既有行为是原样透传。
 			name:          "non-sse body already forwarded",
 			payloads:      nil,

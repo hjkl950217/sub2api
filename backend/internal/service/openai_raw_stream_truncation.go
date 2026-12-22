@@ -24,7 +24,8 @@ const openAIRawStreamTruncatedUpstreamMessage = "Upstream Chat Completions strea
 // 三种终止信号任一出现即认为上游"讲完了"，只是尾巴可能丢失，不作截断处理：
 //
 //   - [DONE]        —— OpenAI CC 协议标准哨兵
-//   - usage chunk   —— include_usage 生效时的末尾用量帧（网关强制打开）
+//   - usage chunk   —— include_usage 生效时的末尾用量帧（网关强制打开；须含可识别
+//     token 字段，中途的空 usage 帧不算终止信号）
 //   - finish_reason —— 生成正常结束（stop/length/tool_calls/...）
 //
 // 只认 [DONE] 会误伤那些跑完最后一帧就直接 EOF 的兼容上游；只认 usage 会误伤
@@ -48,7 +49,10 @@ func (t *openAIRawStreamTerminalState) ObserveDataLine(payload string) {
 		t.sawDone = true
 		return
 	}
-	if usage := gjson.Get(payload, "usage"); usage.Exists() && usage.IsObject() {
+	// FORK-ANCHOR: cc-low-usage-terminal-strict（二开：usage 须含可识别 token 字段才算终止信号，
+	// 与计费侧 ccUsageHasRecognizableTokenFields 同口径；部分兼容上游每帧带空 usage:{}，
+	// 若把任意 usage 对象都当终止信号，真实截断会被掩盖成 HTTP 200 假成功）
+	if usage := gjson.Get(payload, "usage"); ccUsageHasRecognizableTokenFields(usage) {
 		t.sawUsage = true
 	}
 	if t.sawFinishReason {

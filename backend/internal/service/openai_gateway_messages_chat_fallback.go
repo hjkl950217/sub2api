@@ -391,7 +391,14 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 				}
 			}
 			// FORK-ANCHOR: messages-cc-stream-error-after-output-sse（二开：已输出后流内错误写 Anthropic event: error；不写 message_stop，仍按流错误返回）
-			message := s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", failure.Payload, failure.Message)
+			// FORK-ANCHOR: ccf-low-after-output-ops-kind（二开：已输出后流内错误的 ops kind 记
+			// stream_failed_after_output，与 R→C 回退及直转路径的已提交失败分类一致；未输出时的
+			// 确定性错误仍记 http_error）
+			opsKind := "http_error"
+			if clientOutputStarted || c.Writer.Written() {
+				opsKind = openAIStreamFailedAfterOutputKind
+			}
+			message := s.recordOpenAIStreamUpstreamError(c, account, false, requestID, opsKind, failure.Payload, failure.Message)
 			// FORK-ANCHOR: messages-cc-stream-error-after-output-committed（二开：已输出/已写响应后流内错误已由本层告知客户端，标记响应已提交，避免 handler 再追加 generic error 帧）
 			MarkResponseCommitted(c)
 			if !clientDisconnected {

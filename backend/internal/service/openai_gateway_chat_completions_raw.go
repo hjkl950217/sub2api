@@ -472,6 +472,28 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	// 写出前换号。
 	var pendingData []string
 	var pendingFrameLines []string
+	// FORK-ANCHOR: cc-low-pending-frame-cap（二开：pendingData 行数/字节上限与坏帧丢弃策略，
+	// 防止上游漏发空行时坏帧无限增长；与回退管线 scanCCStream 的 ccPendingDataMaxLines/
+	// ccPendingDataMaxBytes 口径一致。直转多一个 pendingFrameLines（已变换行），丢弃时同步清空。）
+	const (
+		ccRawPendingDataMaxLines = 64
+		ccRawPendingDataMaxBytes = 4 * 1024 * 1024
+	)
+	pendingDataBytes := func() int {
+		size := 0
+		for _, line := range pendingData {
+			size += len(line) + 1
+		}
+		return size
+	}
+	dropPendingFrame := func(reason string) {
+		logger.L().Warn("openai chat_completions raw: "+reason,
+			zap.String("request_id", requestID),
+			zap.Int("pending_lines", len(pendingData)),
+		)
+		pendingData = pendingData[:0]
+		pendingFrameLines = pendingFrameLines[:0]
+	}
 
 	// processCompletePayload 处理一条完整的 data 载荷（单行，或拼接后的多行帧）：
 	// 识别流内错误、校验形态、累计 usage 与首 token。返回 true 表示读循环应停止。
@@ -598,8 +620,20 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				if !stop {
 					writeLine(transformed)
 				}
+				// FORK-ANCHOR: cc-low-done-stops-reading（二开：[DONE] 是 CC 协议的最后哨兵，处理完即停止
+				// 读循环，不再等上游关连接或读间隔超时，[DONE] 后的尾随畸形行也不会再把已完成的流
+				// 判成畸形 chunk；补写事件结束空行保证客户端 SSE 事件完整终止；与回退管线
+				// scanCCStream 在 [DONE] 处停止的行为一致）
+				if trimmedPayload == "[DONE]" && !stop {
+					writeLine("")
+					flushPending = true
+					return true
+				}
 			case len(pendingData) > 0:
-				pendingData = append(pendingData, trimmedPayload)
+				// FORK-ANCHOR: cc-low-multiline-preserve-payload（二开：多行 data 拼接保留原始字节，
+				// trimmed 副本只用于判空与 [DONE] 判定，避免行边界空白被 TrimSpace 改写；与回退管线
+				// scanCCStream 口径一致）
+				pendingData = append(pendingData, payload)
 				pendingFrameLines = append(pendingFrameLines, transformed)
 				joined := strings.Join(pendingData, "\n")
 				if validateRawChatCompletionsStreamChunk([]byte(joined)) == nil {
@@ -611,6 +645,18 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 					if !stop {
 						writeLine(joinedLine)
 					}
+				} else if validateRawChatCompletionsStreamChunk([]byte(transformedPayload)) == nil {
+					// FORK-ANCHOR: cc-low-pending-bad-frame-recovery（二开：拼接仍失败时先尝试把当前行
+					// 当独立帧解析，坏行后漏发空行也能恢复后续正常 chunk；坏累积帧丢弃并记 warn）
+					dropPendingFrame("dropping unparseable pending chat stream frame")
+					stop = processCompletePayload(trimmedPayload, false)
+					if !stop {
+						writeLine(transformed)
+					}
+				} else if len(pendingData) > ccRawPendingDataMaxLines || pendingDataBytes() > ccRawPendingDataMaxBytes {
+					// FORK-ANCHOR: cc-low-pending-frame-cap（二开：当前行单独也解析失败时保留累积，
+					// 但超过行数/字节上限即丢弃，避免无空行时无限增长；与回退管线 scanCCStream 一致）
+					dropPendingFrame("dropping oversized pending chat stream frame")
 				}
 			default:
 				if validateRawChatCompletionsStreamChunk([]byte(transformedPayload)) == nil {
@@ -621,8 +667,13 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				} else {
 					// 单行解析失败：可能是多行 data 帧的第一行，先缓存；空行、[DONE] 或流结束
 					// 时再判非法。
-					pendingData = append(pendingData, trimmedPayload)
+					// FORK-ANCHOR: cc-low-multiline-preserve-payload（二开：拼接保留原始字节，见上方案例）
+					pendingData = append(pendingData, payload)
 					pendingFrameLines = append(pendingFrameLines, transformed)
+					// FORK-ANCHOR: cc-low-pending-frame-cap（二开：单行即超限时直接丢弃，避免巨行常驻 pendingData）
+					if len(pendingData) > ccRawPendingDataMaxLines || pendingDataBytes() > ccRawPendingDataMaxBytes {
+						dropPendingFrame("dropping oversized pending chat stream frame")
+					}
 				}
 			}
 			if stop {
@@ -968,6 +1019,10 @@ func extractCCStreamUsage(payload string) *OpenAIUsage {
 	if !ok {
 		return nil
 	}
+	// FORK-ANCHOR: cc-low-stream-usage-image-gen（二开：流式 usage 合并托管图像生成 tool_usage，
+	// 与非流式 extractRawChatCompletionsUsage 的候选路径口径一致，避免流式图片用量少计）
+	mergeHostedImageGenToolUsage(gjson.Get(payload, "tool_usage.image_gen"), &u)
+	mergeHostedImageGenToolUsage(gjson.Get(payload, "response.tool_usage.image_gen"), &u)
 	return &u
 }
 

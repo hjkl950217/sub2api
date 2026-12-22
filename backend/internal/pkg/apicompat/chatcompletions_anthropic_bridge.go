@@ -48,6 +48,11 @@ func AnthropicToChatCompletionsRequest(req *AnthropicRequest) (*ChatCompletionsR
 	return AnthropicToChatCompletionsRequestWithMinOutputTokens(req, DefaultMinMaxOutputTokens)
 }
 
+// FORK-ANCHOR: ccf-low-drop-cache-control-metadata（二开：有意设计——Anthropic 的 cache_control
+// 与 metadata.user_id 不在 Chat Completions 协议内，本桥显式丢弃：第三方 Chat 上游普遍不认
+// cache_control，透传可能 400；metadata.user_id 在 Chat 协议无对应字段。是否映射成
+// prompt_cache_options 记为待裁决项。金样测试
+// TestCCFMCLowCacheControlAndMetadataDroppedLocked 锁定丢弃行为。）
 // AnthropicToChatCompletionsRequestWithMinOutputTokens converts an Anthropic
 // Messages request using the supplied max_completion_tokens floor.
 func AnthropicToChatCompletionsRequestWithMinOutputTokens(req *AnthropicRequest, minOutputTokens int) (*ChatCompletionsRequest, error) {
@@ -1062,6 +1067,10 @@ func FinalizeChatCompletionsAnthropicStream(state *ChatCompletionsToAnthropicStr
 	return events
 }
 
+// FORK-ANCHOR: ccf-low-message-start-usage-zero（二开：已知限制——message_start 的 usage 恒为
+// 全 0，input/output_tokens 以末尾 message_delta 为准：Chat 上游的 usage 只在收尾 chunk 给出，
+// message_start 阶段拿不到真实用量，SSE 已发出也无法追改。金样测试
+// TestCCFMCLowMessageStartUsageZeroLocked 锁定该口径。）
 // ensureCCAnthropicMessageStart emits message_start on the first event.
 func ensureCCAnthropicMessageStart(state *ChatCompletionsToAnthropicStreamState) []AnthropicStreamEvent {
 	if state.MessageStartSent {
@@ -1201,6 +1210,12 @@ func flushCCAnthropicToolBlocks(state *ChatCompletionsToAnthropicStreamState, fo
 	return events
 }
 
+// FORK-ANCHOR: ccf-low-tool-id-announce-frozen（二开：已知限制/有意设计——同 index 工具调用的
+// ID 以 announce（content_block_start）时为准：内部 state 会被后到的非空 ID 覆盖，但块一旦
+// announce 不再重发 content_block_start，客户端可见 ID 保持 announce 时的值；未 announce 时
+// 最后一个非空 ID 生效、全程无 ID 则生成稳定占位 ID。这是安全口径：参数不会拼到错误块。
+// 金样测试 TestCCFMCLowToolIDAnnounceFrozenLocked 与
+// TestCCFMCLowToolIDStablePlaceholderLocked 锁定该行为。）
 // handleCCAnthropicToolCall processes one upstream tool_call delta. At most one
 // tool_use block is kept open at a time so parallel tool announcements or
 // interleaved argument chunks never close an incomplete tool block early or

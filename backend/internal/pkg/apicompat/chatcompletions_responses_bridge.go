@@ -491,6 +491,14 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 				pendingReasoning = ""
 				continue
 			}
+			// FORK-ANCHOR: rc-low-empty-call-id-function-skip（二开：参数合法但 call_id 为空的
+			// function_call 无法与任何 output 配对（output 同样缺 call_id，会被
+			// rc-skip-empty-call-id-function-output 跳过），在源头跳过，不再产出永远等不到
+			// 响应的空 id tool_call；与上方非法参数分支的处理保持一致）
+			if callID == "" {
+				pendingReasoning = ""
+				continue
+			}
 			name := rawString(item["name"])
 			// namespace 子工具的历史调用带 namespace 字段，需与请求方向的摊平
 			// 命名（namespaceChildrenToChatTools）保持一致。
