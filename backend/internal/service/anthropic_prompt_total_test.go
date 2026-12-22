@@ -245,7 +245,10 @@ func TestAnthropicPromptTotalForwardBoundary(t *testing.T) {
 					case "buffered responses":
 						result, err = service.handleResponsesBufferedStreamingResponse(response, ctx, "claude-sonnet-4", "claude-sonnet-4", nil, time.Now(), apicompat.ResponsesClientToolMapping{})
 					case "chat":
-						result, err = service.handleCCStreamingFromAnthropic(response, ctx, "claude-sonnet-4", "claude-sonnet-4", nil, time.Now())
+						// FORK-ANCHOR: cc-platform-include-usage-from-client-prompt-total-test（二开：usage-only 块需客户端显式请求）
+						// 本路由断言客户端收到 usage 块，客户端显式声明 include_usage。
+						result, err = service.handleCCStreamingFromAnthropic(response, ctx, "claude-sonnet-4", "claude-sonnet-4", nil, time.Now(),
+							ccNativeStreamOptions{IncludeUsage: true})
 					case "buffered chat":
 						result, err = service.handleCCBufferedFromAnthropic(response, ctx, "claude-sonnet-4", "claude-sonnet-4", nil, time.Now())
 					case "native responses":

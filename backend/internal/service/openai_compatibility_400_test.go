@@ -120,6 +120,14 @@ func TestOpenAICompatibility400Forward(t *testing.T) {
 					}
 					_, err := forward(account)
 					require.Error(t, err)
+					// FORK-ANCHOR: rc-reject-previous-response-id-test（二开：R→C 入口显式拒绝
+					// previous_response_id，不再发往 Chat 上游）
+					if route.name == "responses via chat" && scenario == "previous response" {
+						require.Equal(t, http.StatusBadRequest, rec.Code)
+						require.Contains(t, rec.Body.String(), "previous_response_id is not supported")
+						require.Empty(t, upstream.requests)
+						return
+					}
 					require.Len(t, upstream.requests, 1)
 					var fo *UpstreamFailoverError
 					if scenario == "written stream" || scenario == "marked committed" || scenario == "previous response" || scenario == "turn state" {

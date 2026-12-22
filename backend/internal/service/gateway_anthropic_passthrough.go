@@ -478,8 +478,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 	// FORK-ANCHOR: anthropic-passthrough-stream-interruption-error-event（二开：已输出后流中断补 Anthropic
 	// 标准 event: error，与 M→R 的 writeInterruptionError 对齐；未输出时不写，交给上层 failover）
+	// 仅有保活 ping 写入时不算已输出（sawNonPingData=false），此时仍留给上层写终止错误/换号。
 	writeInterruptionError := func() {
-		if clientDisconnected || !streamCommitted {
+		if clientDisconnected || !streamCommitted || !sawNonPingData {
 			return
 		}
 		writeAnthropicError(c, http.StatusBadGateway, "api_error", "Upstream stream interrupted")

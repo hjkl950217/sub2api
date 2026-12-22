@@ -759,14 +759,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		// FORK-ANCHOR: cc-raw-stream-error-classification-consistent（二开：收尾的 streamFailure 分支与
 		// handleLine 的事件分类口径保持一致；此前只走窄判定，content_policy_violation、invalid_prompt、
 		// 非账号级 403 等确定性错误在未输出时仍会跨账号换号重放）
-		payloadType := strings.TrimSpace(gjson.GetBytes(streamFailure.Payload, "type").String())
-		shouldFailover := openAIStreamErrorEventShouldFailover(account, streamFailure.Payload, streamFailure.Message)
-		if payloadType == "response.failed" || strings.TrimSpace(streamFailureEventType) == "response.failed" {
-			shouldFailover = openAIStreamFailedEventShouldFailover(account, streamFailure.Payload, streamFailure.Message)
-		}
 		// 只有可换号的错误才在「还没给客户端任何内容」时换号；invalid_request、
 		// 上下文超限这类确定性错误换号只会把请求在整池账号上重放一遍。
-		if !clientOutputStarted && !clientDisconnected && shouldFailover && !ccStreamErrorIsDeterministic(streamFailure.Payload, streamFailure.Message) {
+		if !clientOutputStarted && !clientDisconnected && !ccStreamErrorIsDeterministic(streamFailure.Payload, streamFailure.Message) {
 			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, streamFailure.Payload, streamFailure.Message, upstreamModel, resp.Header)
 		}
 		if !streamErrorRecorded {

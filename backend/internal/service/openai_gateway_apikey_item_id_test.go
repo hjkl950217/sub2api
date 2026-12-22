@@ -182,8 +182,8 @@ func TestOpenAIGatewayService_APIKeyPassthrough_StripsInvalidReasoningItemIDs(t 
 		"model":"gpt-5.6-sol",
 		"stream":false,
 		"input":[
-			{"type":"reasoning","id":"item_bad_reasoning","summary":[]},
-			{"type":"reasoning","id":"rs_valid","summary":[]},
+			{"type":"reasoning","id":"item_bad_reasoning","encrypted_content":"enc_bad","summary":[]},
+			{"type":"reasoning","id":"rs_valid","encrypted_content":"enc_valid","summary":[]},
 			{"type":"message","id":"msg_valid","role":"user","content":[{"type":"input_text","text":"continue"}]}
 		]
 	}`)

@@ -174,7 +174,13 @@ func TestAnthropicCacheCreationMissingDetailForwardBillingBoundary(t *testing.T)
 							streamed, err = service.handleStreamingResponse(context.Background(), response, ctx, &Account{ID: 701}, time.Now(), "claude-sonnet-4", "claude-sonnet-4", false)
 						} else {
 							streamed, err = service.handleStreamingResponseAnthropicAPIKeyPassthrough(context.Background(), response, ctx, &Account{ID: 701}, time.Now(), "claude-sonnet-4")
-							require.Equal(t, payload, recorder.Body.String())
+							if terminal == "eof" {
+								// FORK-ANCHOR: anthropic-passthrough-stream-interruption-error-event（二开：已输出后
+								// 缺终止事件 EOF 补写 Anthropic 标准 event: error，正文为原 payload + 错误帧）
+								require.Equal(t, payload+buildAnthropicStreamErrorSSE("api_error", "Upstream stream interrupted"), recorder.Body.String())
+							} else {
+								require.Equal(t, payload, recorder.Body.String())
+							}
 						}
 						require.NotNil(t, streamed)
 						result = &ForwardResult{RequestID: "cache_creation", Model: "claude-sonnet-4", Usage: *streamed.usage, Duration: time.Second}
@@ -183,7 +189,9 @@ func TestAnthropicCacheCreationMissingDetailForwardBillingBoundary(t *testing.T)
 					case "buffered responses":
 						result, err = service.handleResponsesBufferedStreamingResponse(response, ctx, "claude-sonnet-4", "claude-sonnet-4", nil, time.Now(), apicompat.ResponsesClientToolMapping{})
 					case "chat":
-						result, err = service.handleCCStreamingFromAnthropic(response, ctx, "claude-sonnet-4", "claude-sonnet-4", nil, time.Now())
+						// FORK-ANCHOR: cc-platform-include-usage-from-client-cache-test（二开：usage-only 块需客户端显式请求）
+						result, err = service.handleCCStreamingFromAnthropic(response, ctx, "claude-sonnet-4", "claude-sonnet-4", nil, time.Now(),
+							ccNativeStreamOptions{IncludeUsage: true})
 					case "buffered chat":
 						result, err = service.handleCCBufferedFromAnthropic(response, ctx, "claude-sonnet-4", "claude-sonnet-4", nil, time.Now())
 					}

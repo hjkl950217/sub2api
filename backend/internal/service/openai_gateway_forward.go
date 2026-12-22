@@ -324,6 +324,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				}
 				body = updated
 				originalBody = updated
+				// 与下方 stop 分支同样刷新 requestView：后续 sanitize 用 requestView.Input 的
+				// 原始偏移去切 body，不刷新会切到旧偏移导致越界。
+				requestView = newOpenAIRequestView(updated)
+				reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
+				originalModel = reqModel
 			}
 		}
 	}
