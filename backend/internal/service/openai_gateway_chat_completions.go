@@ -1234,7 +1234,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			defaultStatus, defaultErrType := http.StatusBadGateway, "upstream_error"
 			var defaultMsg string
 			if isOpenAIAPIKeyCreditBalanceExhausted(account, http.StatusTooManyRequests, payloadBytes) {
-				defaultMsg = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
+				s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 				defaultMsg = openAIUpstreamAccessUnavailableClientMessage
 			} else {
 				// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），

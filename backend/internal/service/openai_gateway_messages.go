@@ -1369,7 +1369,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				errStatus, errType := http.StatusBadGateway, "api_error"
 				var errMsg string
 				if isOpenAIAPIKeyCreditBalanceExhausted(account, http.StatusTooManyRequests, payloadBytes) {
-					errMsg = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
+					s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 					errMsg = openAIUpstreamAccessUnavailableClientMessage
 				} else {
 					// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），

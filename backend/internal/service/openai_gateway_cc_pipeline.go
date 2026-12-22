@@ -475,20 +475,14 @@ func (s *OpenAIGatewayService) scanCCStream(
 			stop, parsed, _ := handlePayload(strings.Join(pendingData, "\n"))
 			if stop || parsed {
 				pendingData = pendingData[:0]
-				if stop {
-					return true
-				}
-				return false
+				return stop
 			}
 			// FORK-ANCHOR: cc-scan-pending-bad-frame-recovery（二开：拼接仍失败时先尝试把当前行当独立帧解析，坏行后漏发空行也能恢复后续正常 chunk）
 			stop, parsed, _ = handlePayload(payload)
 			if stop || parsed {
 				droppingPendingWarn("dropping unparseable pending chat stream frame")
 				pendingData = pendingData[:0]
-				if stop {
-					return true
-				}
-				return false
+				return stop
 			}
 			// 当前行单独也解析失败：保留累积，但超过上限时丢弃，避免无空行时无限增长。
 			if len(pendingData) > ccPendingDataMaxLines || pendingDataBytes() > ccPendingDataMaxBytes {
