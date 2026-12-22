@@ -77,6 +77,7 @@ func TestMergeConfiguredCodexModelsManifestUsesMappedTargetReasoning(t *testing.
 		nil,
 		false,
 		map[string]string{"team-sol": "gpt-6.1-sol"},
+		nil,
 		false,
 	)
 	require.NoError(t, err)

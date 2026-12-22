@@ -425,9 +425,11 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		Detail:             upstreamDetail,
 	})
 
-	// 处理上游错误，标记账号状态
+	safeguardHit := MarkClaudeSafeguardError(c, claudeAccountPlatform(account), resp.StatusCode, body, nil)
+
+	// 处理上游错误，标记账号状态（请求级 Safeguard 拦截不冷却/禁用账号，避免自定义规则误伤）
 	shouldDisable := false
-	if s.rateLimitService != nil {
+	if !safeguardHit && s.rateLimitService != nil {
 		if len(requestedModel) > 0 {
 			shouldDisable = s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, requestedModel[0])
 		} else {
@@ -1050,6 +1052,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			if bytes.Contains(dataLineBytes, sseModelFieldBytes) {
 				observer.ObserveAnthropic(dataLineBytes)
 			}
+			MarkClaudeRefusalPayload(c, claudeAccountPlatform(account), dataLineBytes, usage)
 			if strings.EqualFold(eventName, "message_stop") || bytes.Contains(dataLineBytes, sseMessageStopValueBytes) {
 				if anthropicStreamEventIsTerminal(eventName, dataLine) {
 					sawTerminalEvent = true
@@ -1080,6 +1083,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			return nil, dataLine, nil, &sseStreamErrorEventError{RawData: dataLine}
 		}
 		visibleOutput.observe(event)
+		MarkClaudeRefusalPayload(c, claudeAccountPlatform(account), dataLineBytes, usage)
 		if eventName == "" {
 			eventName = eventType
 		}
@@ -1797,6 +1801,7 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	mergeRawAnthropicCacheCreationUsage(gjson.GetBytes(body, "usage"), &response.Usage)
 	normalizeAnthropicCompatiblePromptUsage(gjson.GetBytes(body, "usage"), &response.Usage)
 	applyServerToolUsageFromJSON(&response.Usage, gjson.GetBytes(body, "usage"))
+	MarkClaudeRefusalPayload(c, claudeAccountPlatform(account), body, &response.Usage)
 
 	// 兼容 Kimi cached_tokens → cache_read_input_tokens
 	if response.Usage.CacheReadInputTokens == 0 {

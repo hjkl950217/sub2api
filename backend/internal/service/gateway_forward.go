@@ -833,7 +833,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			_ = resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
-			if s.shouldFailoverOn400(respBody) {
+			if hit, _, _ := DetectClaudeSafeguardError(resp.StatusCode, respBody); !hit && s.shouldFailoverOn400(respBody) {
 				upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 				upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 				upstreamDetail := ""
@@ -896,6 +896,28 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		if err != nil {
 			var sseErr *sseStreamErrorEventError
 			if errors.As(err, &sseErr) {
+				var partialUsage *ClaudeUsage
+				if streamResult != nil {
+					partialUsage = streamResult.usage
+				}
+				if MarkClaudeSafeguardError(c, claudeAccountPlatform(account), http.StatusOK, []byte(sseErr.RawData), partialUsage) {
+					mark := GetOpsCyberPolicy(c)
+					msg := ""
+					if mark != nil {
+						msg = mark.Message
+					}
+					if msg == "" {
+						msg = "Request blocked by upstream safeguards"
+					}
+					setOpsUpstreamError(c, http.StatusBadRequest, msg, truncateString(sseErr.RawData, 2048))
+					MarkResponseCommitted(c)
+					writeGatewayErrorResponse(c, http.StatusBadRequest, "invalid_request_error", msg)
+					if partial := partialStreamUsageResult(c, resp, streamResult, originalModel, mappedModel, startTime, err); partial != nil {
+						return partial, fmt.Errorf("claude safeguard: %s", msg)
+					}
+					return nil, fmt.Errorf("claude safeguard: %s", msg)
+				}
+				// FORK-ANCHOR: sse-error-safe-after-comment-write (二开：只写过传输注释时可安全切换账号)
 				outputStarted := c.Writer.Size() != writerSizeBeforeStream && !sseErr.SafeToFailoverAfterWrite
 				return nil, s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr.RawData, reqModel, outputStarted, sseErr.SafeToFailoverAfterWrite)
 			}
@@ -907,6 +929,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			return nil, err
 		}
 		usage = streamResult.usage
+		if usage != nil {
+			UpdateOpsCyberPolicyUsage(c, usage.InputTokens+usage.CacheCreationInputTokens+usage.CacheReadInputTokens, usage.OutputTokens)
+		}
 		firstTokenMs = streamResult.firstTokenMs
 		clientDisconnect = streamResult.clientDisconnect
 	} else {

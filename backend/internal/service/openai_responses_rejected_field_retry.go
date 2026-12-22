@@ -17,6 +17,9 @@ import (
 const maxOpenAIResponsesRejectedFieldRetries = 6
 
 var (
+	// FORK-ANCHOR: openai-responses-prompt-cache-hint-self-heal（二开：prompt-cache 显式提示自愈，
+	// 覆盖 input|messages 两种根、prompt_cache_options、.mode/.ttl 子字段；上游 a9c91bdb4 的
+	// 同类实现是本实现的子集，故保留二开版本。）
 	openAIResponsesRejectedNamespaceParamPattern  = regexp.MustCompile(`(?i)^input\[(\d+)\]\.namespace$`)
 	openAIResponsesRejectedStatusParamPattern     = regexp.MustCompile(`(?i)^input\[(\d+)\]\.status$`)
 	openAIResponsesRejectedContentParamPattern    = regexp.MustCompile(`(?i)^input\[(\d+)\]\.content$`)
@@ -169,6 +172,9 @@ func normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode int, body, respon
 	if isExplicitOpenAIResponsesFieldRejection(code, message) {
 		messageParam := openAIResponsesRejectedParamFromMessage(message)
 		if param != "" && messageParam != "" && param != messageParam {
+			return nil, "", false, nil
+		}
+		if param != "" && cacheMessageParam != "" && param != cacheMessageParam {
 			return nil, "", false, nil
 		}
 		if param == "" {
@@ -379,35 +385,55 @@ func openAIResponsesRejectedInputIndex(pattern *regexp.Regexp, param string) (in
 // request could succeed. Items of other types keep their status: the rejection
 // only proves that this type has no status field.
 func removeOpenAIResponsesRejectedStatusAtIndex(body []byte, index int) ([]byte, string, bool, error) {
+	root := parseRawJSONView(body)
 	itemPath := fmt.Sprintf("input.%d", index)
-	rejected := gjson.GetBytes(body, itemPath)
+	rejected := root.Get(itemPath)
 	if !rejected.IsObject() {
 		return nil, "", false, nil
 	}
-	if !gjson.GetBytes(body, itemPath+".status").Exists() {
+	if !rejected.Get("status").Exists() {
 		return nil, "", false, nil
 	}
 
 	retryBody := body
 	cleared := 0
 	rejectedType := strings.TrimSpace(rejected.Get("type").String())
-	if input := gjson.GetBytes(body, "input"); rejectedType != "" && input.IsArray() {
-		// Deleting a field never shifts array indexes, so positions read from
-		// the original body stay valid against the rewritten one.
-		for itemIndex, item := range input.Array() {
+	if input := root.Get("input"); rejectedType != "" && input.IsArray() {
+		var edits []jsonSpanEdit
+		var editErr error
+		itemIndex := 0
+		input.ForEach(func(_, item gjson.Result) bool {
+			idx := itemIndex
+			itemIndex++
 			if !item.IsObject() || strings.TrimSpace(item.Get("type").String()) != rejectedType {
-				continue
+				return true
 			}
-			statusPath := fmt.Sprintf("input.%d.status", itemIndex)
-			if !gjson.GetBytes(retryBody, statusPath).Exists() {
-				continue
+			if !item.Get("status").Exists() {
+				return true
 			}
-			next, err := sjson.DeleteBytes(retryBody, statusPath)
+			cleaned, err := sjson.Delete(item.Raw, "status")
 			if err != nil {
-				return nil, "", false, fmt.Errorf("delete rejected status at input[%d]: %w", itemIndex, err)
+				editErr = fmt.Errorf("delete rejected status at input[%d]: %w", idx, err)
+				return false
+			}
+			edit, ok := newJSONSpanEdit(item, cleaned)
+			if !ok {
+				editErr = fmt.Errorf("locate rejected status at input[%d]", idx)
+				return false
+			}
+			edits = append(edits, edit)
+			cleared++
+			return true
+		})
+		if editErr != nil {
+			return nil, "", false, editErr
+		}
+		if len(edits) > 0 {
+			next, ok := applyJSONSpanEdits(body, edits)
+			if !ok {
+				return nil, "", false, fmt.Errorf("apply rejected status edits on input")
 			}
 			retryBody = next
-			cleared++
 		}
 	}
 	if cleared == 0 {
@@ -424,13 +450,27 @@ func removeOpenAIResponsesRejectedStatusAtIndex(body []byte, index int) ([]byte,
 
 // removeOpenAIResponsesRejectedPromptCacheHint deletes the explicit prompt-cache
 // control the upstream named, at whichever structural position it occupies.
+// FORK-ANCHOR: openai-responses-prompt-cache-hint-self-heal（二开：prompt-cache 显式提示自愈；
+// 未点名具体位置时把整条请求的显式断点一次清完，吸收上游 a9c91bdb4 的批量清理语义）
 func removeOpenAIResponsesRejectedPromptCacheHint(body []byte, param string) ([]byte, string, bool, error) {
 	param = normalizePromptCacheHintParam(param)
 	switch {
 	case param == "prompt_cache_options" || openAIResponsesRejectedOptionsParamPattern.MatchString(param):
 		return removeOpenAIResponsesPromptCacheOptions(body)
 	case param == "prompt_cache_breakpoint":
-		return removeOpenAIResponsesTopLevelCacheBreakpoint(body)
+		// 上游只点名参数名、没给索引时，客户端可能在多个 content 块上挂了断点；
+		// 一次清完，避免每轮只删一个把有界重试预算耗光。
+		retryBody, removed, err := removePromptCacheBreakpoints(body)
+		if err != nil {
+			return nil, "", false, err
+		}
+		if removed == 0 {
+			return nil, "", false, nil
+		}
+		// An explicit-only cache mode without breakpoints silently disables caching,
+		// so drop the mode together with the hint it depended on.
+		retryBody, _ = dropExplicitPromptCacheOptions(retryBody)
+		return retryBody, "prompt_cache_breakpoint parameter rejection", true, nil
 	}
 	if root, itemIndex, partIndex, ok := openAIResponsesRejectedCachePartIndex(param); ok {
 		return removeOpenAIResponsesRejectedCachePartAt(body, root, itemIndex, partIndex)
@@ -452,20 +492,6 @@ func removeOpenAIResponsesPromptCacheOptions(body []byte) ([]byte, string, bool,
 	return retryBody, "prompt_cache_options parameter rejection", true, nil
 }
 
-func removeOpenAIResponsesTopLevelCacheBreakpoint(body []byte) ([]byte, string, bool, error) {
-	if !gjson.GetBytes(body, "prompt_cache_breakpoint").Exists() {
-		return nil, "", false, nil
-	}
-	retryBody, err := sjson.DeleteBytes(body, "prompt_cache_breakpoint")
-	if err != nil {
-		return nil, "", false, fmt.Errorf("delete rejected prompt_cache_breakpoint: %w", err)
-	}
-	// An explicit-only cache mode without breakpoints silently disables caching,
-	// so drop the mode together with the hint it depended on.
-	retryBody, _ = dropExplicitPromptCacheOptions(retryBody)
-	return retryBody, "prompt_cache_breakpoint parameter rejection", true, nil
-}
-
 func removeOpenAIResponsesRejectedCacheAt(body []byte, root string, index int) ([]byte, string, bool, error) {
 	itemPath := fmt.Sprintf("%s.%d", root, index)
 	if !gjson.GetBytes(body, itemPath).IsObject() {
@@ -484,10 +510,12 @@ func removeOpenAIResponsesRejectedCacheAt(body []byte, root string, index int) (
 }
 
 // removeOpenAIResponsesRejectedCachePartAt drops the breakpoint the upstream
-// named inside a content part (`input[0].content[1].prompt_cache_breakpoint`).
-// Chat Completions requests converted to Responses carry their breakpoints
-// exactly there, which is the position the top-level and item-level retries
-// used to miss.
+// named inside a content part (`input[0].content[1].prompt_cache_breakpoint`),
+// and clears the remaining content-part breakpoints of the same request in one
+// pass: clients attach breakpoints to multiple content blocks, and clearing one
+// per retry would burn the bounded retry budget. Chat Completions requests
+// converted to Responses carry their breakpoints exactly there, which is the
+// position the top-level and item-level retries used to miss.
 func removeOpenAIResponsesRejectedCachePartAt(body []byte, root string, itemIndex, partIndex int) ([]byte, string, bool, error) {
 	partPath := fmt.Sprintf("%s.%d.content.%d", root, itemIndex, partIndex)
 	if !gjson.GetBytes(body, partPath).IsObject() {
@@ -497,12 +525,39 @@ func removeOpenAIResponsesRejectedCachePartAt(body []byte, root string, itemInde
 	if !gjson.GetBytes(body, cachePath).Exists() {
 		return nil, "", false, nil
 	}
-	retryBody, err := sjson.DeleteBytes(body, cachePath)
-	if err != nil {
-		return nil, "", false, fmt.Errorf("delete rejected prompt_cache_breakpoint at %s[%d].content[%d]: %w", root, itemIndex, partIndex, err)
+	retryBody := body
+	if root == "input" {
+		next, changed, err := stripOpenAIInputFieldsAndContentBreakpoints(retryBody)
+		if err != nil {
+			return nil, "", false, fmt.Errorf("delete rejected content prompt_cache_breakpoint: %w", err)
+		}
+		if changed {
+			retryBody = next
+		}
+	} else {
+		items := gjson.GetBytes(retryBody, root)
+		if items.IsArray() {
+			for i := range items.Array() {
+				content := gjson.GetBytes(retryBody, fmt.Sprintf("%s.%d.content", root, i))
+				if !content.IsArray() {
+					continue
+				}
+				for j := range content.Array() {
+					path := fmt.Sprintf("%s.%d.content.%d.prompt_cache_breakpoint", root, i, j)
+					if !gjson.GetBytes(retryBody, path).Exists() {
+						continue
+					}
+					next, err := sjson.DeleteBytes(retryBody, path)
+					if err != nil {
+						return nil, "", false, fmt.Errorf("delete rejected prompt_cache_breakpoint at %s: %w", path, err)
+					}
+					retryBody = next
+				}
+			}
+		}
 	}
 	retryBody, _ = dropExplicitPromptCacheOptions(retryBody)
-	return retryBody, "content prompt_cache_breakpoint parameter rejection", true, nil
+	return retryBody, "indexed content prompt_cache_breakpoint parameter rejection", true, nil
 }
 
 // dropExplicitPromptCacheOptions removes prompt_cache_options when its mode is

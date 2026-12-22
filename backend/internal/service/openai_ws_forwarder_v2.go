@@ -670,8 +670,12 @@ readLoop:
 		}
 		imageCounter.AddSSEData(message)
 
-		if eventType == "error" || eventType == "response.failed" {
-			markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage)
+		switch eventType {
+		case "error", "response.failed":
+			if !markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage) {
+				MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, message, "")
+			}
+			// FORK-ANCHOR: openai-ws-v2-credit-exhausted-terminal-event（二开：WS v2 流内额度耗尽事件的客户端改写与换号）
 			if clientPayload, creditFailure := sanitizeOpenAICreditExhaustedEventForClient(account, message); creditFailure {
 				lease.MarkBroken()
 				headers := lease.HandshakeHeaders()
@@ -688,6 +692,8 @@ readLoop:
 				emitStreamMessage(clientPayload, true)
 				return resultWithUsage(), fmt.Errorf("upstream response failed: %s", openAIUpstreamAccessUnavailableClientMessage)
 			}
+		case "response.incomplete":
+			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, message, "")
 		}
 
 		if eventType == "error" {

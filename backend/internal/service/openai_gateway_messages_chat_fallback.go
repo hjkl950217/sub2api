@@ -105,7 +105,6 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 			zap.String("model", originalModel),
 		)
 	}
-	serviceTier := extractOpenAIServiceTierFromBody(body)
 
 	chatBody, err := json.Marshal(chatReq)
 	if err != nil {
@@ -146,9 +145,9 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(chatBody, upstreamModel, billingModel, originalModel)
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, chatBody, upstreamModel)
 	// Unlike forwardResponsesViaRawChatCompletions, applyOpenAIFastPolicyToBody
-	// is intentionally skipped: Anthropic Messages bodies carry no service_tier,
-	// so the converted Chat Completions body never contains one and the policy
-	// would always be a no-op on this path.
+	// is intentionally skipped: Anthropic Messages bodies carry no OpenAI
+	// service_tier, so the converted Chat Completions body never contains one
+	// and the policy would always be a no-op on this path.
 
 	// Ollama Cloud → DeepSeek 出站（chatReq.Model 已是模型映射后的 upstreamModel）：
 	// 与 raw 路径同序——先归一化 request（历史 assistant 消息
@@ -156,6 +155,9 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	// 官方 DeepSeek/glm 等未命中时字节级透传。
 	chatBody = applyRawChatCompletionsReasoningCompatRequest(account, upstreamModel, chatBody)
 	chatBody = clampOllamaCloudUpstreamMaxTokens(account, chatBody)
+	// Keep the final outbound tier for usage-time reconciliation, matching
+	// forwardResponsesViaRawChatCompletions.
+	serviceTier := extractOpenAIServiceTierFromBody(chatBody)
 
 	logger.L().Debug("openai messages: forwarding via raw chat completions",
 		zap.Int64("account_id", account.ID),

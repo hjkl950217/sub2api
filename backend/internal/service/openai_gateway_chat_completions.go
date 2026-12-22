@@ -479,31 +479,39 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		return nil, fmt.Errorf("get access token: %w", err)
 	}
 
-	// 6. Build and send the upstream request. If the upstream rejects a field it
-	// does not implement (for example an explicit prompt-cache hint behind an
-	// account whose upstream has no explicit caching), drop that field and
-	// resend instead of failing the client request.
-	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
-	cancelUpstream := func() {}
-	if clientStream {
-		upstreamCtx, cancelUpstream = context.WithCancel(upstreamCtx)
-	}
-	defer cancelUpstream()
+	// 6 & 7. Build and send upstream request, retrying boundedly if the upstream
+	// explicitly rejects a Responses-level field (e.g. max_output_tokens on a
+	// legacy Codex/OpenAI upstream).
+	// FORK-ANCHOR: proxy-url-fail-closed（二开：代理缺失时拒绝出站，不回落到直连）
 	proxyURL := AccountProxyURLFailClosed(account)
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, responsesBody)
-
 	var (
 		resp              *http.Response
+		cancelUpstream    = func() {}
 		respBody          []byte
 		upstreamMsg       string
 		completeErrorBody bool
+		errBodyRead       bool
 	)
+	defer func() {
+		cancelUpstream()
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+	}()
 	for {
+		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+		attemptCancel := func() {}
+		if clientStream {
+			upstreamCtx, attemptCancel = context.WithCancel(upstreamCtx)
+		}
 		upstreamReq, buildErr := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, promptCacheKey, false)
 		releaseUpstreamCtx()
 		if buildErr != nil {
+			attemptCancel()
 			return nil, fmt.Errorf("build upstream request: %w", buildErr)
 		}
+
 		if promptCacheKey != "" {
 			apiKeyID := getAPIKeyIDFromContext(c)
 			sessionKey := promptCacheKey
@@ -512,41 +520,45 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			}
 			upstreamReq.Header.Set("session_id", generateSessionUUID(sessionKey))
 		}
-		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
-		if err != nil {
-			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+
+		attemptResp, doErr := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		if doErr != nil {
+			attemptCancel()
+			if attemptResp != nil && attemptResp.Body != nil {
+				_ = attemptResp.Body.Close()
+			}
+			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, doErr, false)
 		}
-		if resp.StatusCode < 400 {
-			break
+		if attemptResp.StatusCode == http.StatusBadRequest {
+			errBody, errMsg, complete := s.readOpenAIUpstreamErrorWithCompleteness(attemptResp)
+			retryBody, reason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(attemptResp.StatusCode, responsesBody, errBody)
+			if retryErr != nil {
+				attemptCancel()
+				_ = attemptResp.Body.Close()
+				return nil, fmt.Errorf("normalize chat completions rejected Responses field retry body: %w", retryErr)
+			}
+			if changed && rejectedFieldRetryState.Allow(retryBody) {
+				attemptCancel()
+				_ = attemptResp.Body.Close()
+				responsesBody = retryBody
+				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying chat completions Responses request after %s (account: %s)", reason, account.Name)
+				continue
+			}
+			respBody = errBody
+			upstreamMsg = errMsg
+			completeErrorBody = complete
+			errBodyRead = true
 		}
-		respBody, upstreamMsg, completeErrorBody = s.readOpenAIUpstreamErrorWithCompleteness(resp)
-		retryBody, retryReason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, responsesBody, respBody)
-		if retryErr != nil {
-			_ = resp.Body.Close()
-			return nil, fmt.Errorf("normalize rejected field retry body: %w", retryErr)
-		}
-		if !changed || !rejectedFieldRetryState.Allow(retryBody) {
-			break
-		}
-		_ = resp.Body.Close()
-		responsesBody = retryBody
-		logger.L().Info("openai chat_completions: retrying after upstream rejected a field",
-			zap.Int64("account_id", account.ID),
-			zap.String("upstream_model", upstreamModel),
-			zap.String("reason", retryReason),
-			zap.Int("upstream_status", resp.StatusCode),
-		)
+		resp = attemptResp
+		cancelUpstream = attemptCancel
+		break
 	}
-	// 先取消上游上下文再关 body：阻塞中的上游 Read 依赖 ctx.Done 退出，
-	// 反过来会让 Close 等到超时（回归：上游 PR #8401 的重试循环把两者拆成了
-	// 两个 defer，LIFO 顺序变成先 Close 后 Cancel）。
-	defer func() {
-		cancelUpstream()
-		_ = resp.Body.Close()
-	}()
 
 	// 8. Handle error response with failover
 	if resp.StatusCode >= 400 {
+		if !errBodyRead {
+			respBody, upstreamMsg, completeErrorBody = s.readOpenAIUpstreamErrorWithCompleteness(resp)
+		}
 		if !agentIdentityTaskRecoveryWasTried(ctx) && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
 			expectedTaskID := account.GetCredential("task_id")
 			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
@@ -850,7 +862,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
-	finalResponse, usage, acc, priorModels, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai chat_completions buffered", requestID)
+	finalResponse, usage, acc, priorModels, terminalEventType, terminalRawPayload, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai chat_completions buffered", requestID)
 	if err != nil {
 		return nil, s.newOpenAICompatBufferedReadFailoverError(c, account, resp, requestID, err)
 	}
@@ -876,7 +888,10 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	observer.Observe(finalResponse.Model, true)
 	observer.ObserveServiceTier(finalResponse.ServiceTier, true)
 	if strings.TrimSpace(finalResponse.Status) == "failed" {
-		payload, _ := json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
+		payload := terminalRawPayload
+		if len(payload) == 0 {
+			payload, _ = json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
+		}
 		// cyber_policy 致命不可重试：不 failover，以 Chat Completions 错误格式回写（F4），
 		// 标记供 handler 事后写风控/邮件/tokens=0 用量行。
 		if hit, code, msg := detectOpenAICyberPolicy(payload); hit {
@@ -896,15 +911,21 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 			return nil, fmt.Errorf("openai cyber_policy: %s", msg)
 		}
 		message := openAICompatFailedResponseMessage(finalResponse)
-		if openAIStreamFailedEventShouldFailoverForAccount(c, account, payload, message) {
+		// FORK-ANCHOR: stream-failover-account-passthrough（二开：判定前先按账号 passthrough 规则豁免；error 事件按上游新增分支改走 error 判定）
+		shouldFailover := openAIStreamFailedEventShouldFailoverForAccount(c, account, payload, message)
+		if strings.TrimSpace(terminalEventType) == "error" {
+			shouldFailover = openAIStreamErrorEventShouldFailover(account, payload, message)
+		}
+		if shouldFailover {
 			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp.Header)
 		}
-		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
+		MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payload, resp.Header.Get("x-request-id"))
 		// response.failed 到达在 HTTP 200 SSE 流上，无真实 HTTP 错误码；统一走语义
 		// 状态推断 + body 归一化（与 /v1/responses 路径一致），使按错误码配置的规则可命中。
 		if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(
 			c, account.Platform, payload, message,
 		); matched {
+			message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
 			if errMsg == "" {
 				errMsg = message
 			}
@@ -912,6 +933,15 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 			writeChatCompletionsError(c, status, errType, errMsg)
 			return nil, fmt.Errorf("upstream response failed (passthrough): %s", errMsg)
 		}
+		if isOpenAIStreamDeterministicClientError(payload, message) {
+			clientMsg := s.sanitizeOpenAICompatClientErrorMessage(c, account, message)
+			MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
+			setOpsUpstreamError(c, http.StatusBadRequest, clientMsg, "")
+			MarkResponseCommitted(c)
+			writeChatCompletionsError(c, http.StatusBadRequest, openAIUpstreamClientErrorFallbackType, clientMsg)
+			return nil, fmt.Errorf("upstream response failed: %s", clientMsg)
+		}
+		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
 		writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", message)
 		return nil, fmt.Errorf("upstream response failed: %s", message)
 	}
@@ -1153,6 +1183,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
 			}
 		}
+		if strings.TrimSpace(event.Type) == "response.incomplete" {
+			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), resp.Header.Get("x-request-id"))
+		}
 		if strings.TrimSpace(event.Type) == "response.failed" || strings.TrimSpace(event.Type) == "error" {
 			payloadBytes := []byte(payload)
 			message := extractOpenAISSEErrorMessage(payloadBytes)
@@ -1195,19 +1228,34 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payloadBytes, message, upstreamModel, resp.Header)
 				return true
 			}
+			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payloadBytes, requestID)
 			s.handleOpenAIStreamTerminalAccountSideEffects(c, account, payloadBytes, message, resp.Header, upstreamModel)
-			message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
-			defaultStatus, defaultErrType, defaultMsg := http.StatusBadGateway, "upstream_error", message
+			// FORK-ANCHOR: stream-failover-credit-balance-message（二开：额度耗尽时给固定客户端文案，不进透传规则匹配）
+			defaultStatus, defaultErrType := http.StatusBadGateway, "upstream_error"
+			var defaultMsg string
 			if isOpenAIAPIKeyCreditBalanceExhausted(account, http.StatusTooManyRequests, payloadBytes) {
+				defaultMsg = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 				defaultMsg = openAIUpstreamAccessUnavailableClientMessage
-			} else if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(
-				c, account.Platform, payloadBytes, message,
-			); matched {
-				if errMsg == "" {
-					errMsg = defaultMsg
+			} else {
+				// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），
+				// 使按错误码配置的透传规则可命中。
+				if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(
+					c, account.Platform, payloadBytes, message,
+				); matched {
+					defaultMsg = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
+					if errMsg != "" {
+						defaultMsg = errMsg
+					}
+					defaultStatus, defaultErrType = status, errType
+					MarkResponseCommitted(c)
+				} else if isOpenAIStreamDeterministicClientError(payloadBytes, message) {
+					defaultMsg = s.sanitizeOpenAICompatClientErrorMessage(c, account, message)
+					defaultStatus, defaultErrType = http.StatusBadRequest, openAIUpstreamClientErrorFallbackType
+					MarkOpsRequestScopedError(c, defaultErrType)
+					setOpsUpstreamError(c, http.StatusBadRequest, defaultMsg, "")
+				} else {
+					defaultMsg = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 				}
-				defaultStatus, defaultErrType, defaultMsg = status, errType, errMsg
-				MarkResponseCommitted(c)
 			}
 			errorPayload, _ := json.Marshal(gin.H{
 				"error": gin.H{
@@ -1229,7 +1277,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			if !clientDisconnected {
 				c.Writer.Flush()
 			}
-			streamNonFailoverErr = fmt.Errorf("upstream response failed: %s", message)
+			streamNonFailoverErr = fmt.Errorf("upstream response failed: %s", defaultMsg)
 			return true
 		}
 		// FORK-ANCHOR: ctr-stream-terminal-error-frame（二开：response.cancelled/canceled 与

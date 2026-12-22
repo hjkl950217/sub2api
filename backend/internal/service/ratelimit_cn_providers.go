@@ -133,6 +133,8 @@ const cnFrequencyLimitQuotaGuardPercent = 90
 // 智谱实测文案：「您的账户已达到速率限制，请您控制请求频率」。
 // 智谱平台过载（错误码 1305）的实测文案「该模型当前访问量过大，请您稍后再试」
 // 与账号额度无关，同样按秒级冷却处理。
+// Kimi（Moonshot）引擎过载的 429 文案「The engine is currently overloaded,
+// please try again later」（type engine_overloaded_error）同理（#8371）。
 var cnFrequencyLimitMarkers = []string{
 	"速率限制",
 	"请求频率",
@@ -144,6 +146,7 @@ var cnFrequencyLimitMarkers = []string{
 	"rate_limit_exceeded",
 	"ratelimit exceeded",
 	"访问量过大",
+	"overloaded",
 }
 
 // cnQuotaExhaustionMarkers 是额度耗尽类文案；命中任一即认为 429 与额度有关，
@@ -389,6 +392,8 @@ var cnQuotaExhaustion429Markers = []string{
 	"额度已达上限",
 	"用量已达上限",
 	"使用量已达上限",
+	"每周/每月使用上限",
+	"小时的使用上限",
 }
 
 func cnProviderBodyHasQuotaExhaustion429Marker(responseBody []byte) bool {
@@ -440,7 +445,9 @@ func (s *RateLimitService) applyCNProviderReactive429(
 ) bool {
 	// 上游临时过载与配额无关：不进 opencode_go / Coding Plan 的快照选窗冷却
 	//（否则一次过载会被停调到数天后的窗口重置点），落默认 429 短冷却。
-	if cnProviderResponseIndicatesOverloaded(responseBody) {
+	// Kimi 例外：引擎过载文案已进入 cnFrequencyLimitMarkers，交回下面的频率型
+	// 分支按 90% 快照护栏处理（快照接近耗尽时仍按窗口冷却）。
+	if account.Platform != PlatformKimi && cnProviderResponseIndicatesOverloaded(responseBody) {
 		return false
 	}
 	if account.IsOpenCodeGo() {
@@ -471,6 +478,7 @@ func (s *RateLimitService) applyCNProviderReactive429(
 		s.handleCNProviderInsufficientBalance(ctx, account, extractUpstreamErrorMessage(responseBody))
 		return true
 	}
+	// FORK-ANCHOR: cn-provider-payg-quota-exhausted-429（二开：非 Coding Plan 账号额度耗尽 429 按余额不足临时停调，#8399）
 	// 1.5) 非 Coding Plan（payg）账号的额度耗尽 429：没有窗口快照可依，按余额不足
 	// 同口径临时停调。此前这类 429 落到秒级兜底冷却（默认 5 秒），冷却过后账号立刻
 	// 被重新选中、继续拿到同一个 429，表现为「限流不切号」（上游 issue #8399）。
@@ -483,7 +491,12 @@ func (s *RateLimitService) applyCNProviderReactive429(
 		s.setCNProviderTempUnschedulable(ctx, account, until, cnQuotaExhaustedReasonPrefix, reason, "cn_quota_exhausted_429_payg")
 		return true
 	}
-	// 2) 频率型 429（"速率限制"/"请求频率"）：与滚动窗口额度无关，交给默认 429
+	// 2) 智谱 Coding Plan 额度耗尽（1308/1310）文案自带重置时刻：直接冷却到该时刻，
+	// 解析失败或写库失败时回退到下面的快照冷却。
+	if s.cooldownZhipuQuotaToStatedReset(ctx, account, responseBody) {
+		return true
+	}
+	// 3) 频率型 429（"速率限制"/"请求频率"）：与滚动窗口额度无关，交给默认 429
 	// 兜底使用秒级冷却（管理端可配，默认 5s）。否则一次并发突发会把账号冷却到
 	// 5h 窗口结束（实测 1.5~4.8 小时），把「限频」误伤成「额度耗尽」。
 	// 护栏：快照显示窗口用量已接近耗尽时不降级，仍按窗口冷却（见
@@ -498,7 +511,8 @@ func (s *RateLimitService) applyCNProviderReactive429(
 		)
 		return false
 	}
-	// 3) 明确额度耗尽的 429：冷却到 5h/weekly 窗口重置点。
+	// FORK-ANCHOR: cn-provider-429-quota-vs-dynamic-split（二开：CN 429 区分额度耗尽/动态分配，#7416 #8399）
+	// 4) 明确额度耗尽的 429：冷却到 5h/weekly 窗口重置点。
 	// 包括两类文案：显式窗口耗尽文案（isCNProviderQuotaExhausted429），
 	// 以及「速率限制」与额度字样同时出现（如「已达速率限制：本月额度已用尽」）。
 	quotaWordingWithFrequency := cnProviderResponseHasFrequencyMarker(responseBody) &&
@@ -508,14 +522,14 @@ func (s *RateLimitService) applyCNProviderReactive429(
 			return true
 		}
 	}
-	// 4) 没有任何频控文案（动态分配 / 并发限制）：走秒级兜底冷却。
+	// 5) 没有任何频控文案（动态分配 / 并发限制）：走秒级兜底冷却。
 	// 动态分配、并发和短时资源限流也会返回 429，不能因为快照里存在未来 reset
 	// 时间就把账号停调近几小时。
 	if account.IsCodingPlan() && !cnProviderResponseHasFrequencyMarker(responseBody) {
 		s.apply429FallbackRateLimit(ctx, account, "cn_dynamic_429")
 		return true
 	}
-	// 5) 频控文案但快照接近耗尽：按窗口冷却。
+	// 6) 频控文案但快照接近耗尽：按窗口冷却。
 	if account.IsCodingPlan() &&
 		s.cooldownCNProviderToQuotaSnapshotReset(ctx, account, "429", "cn_coding_plan_rate_limited") != nil {
 		return true

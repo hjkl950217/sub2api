@@ -28,21 +28,22 @@ var openaiAPIKeyProtocolProbeOrder = []string{APIProtocolChatCompletions, APIPro
 
 // cloneAccountForProtocolProbe 复制账号并清空派生缓存，供协议探针独立使用。
 // 与 CN 矩阵内联的处理保持一致，避免副本继承原账号的映射与请求头覆写缓存。
+//
+// Account 的三份派生缓存都是 *accountMappingSnapshot，身份校验（凭据与内层 map
+// 的指针、长度、运行时版本、签名）收在快照结构里，所以清 nil 指针即整组失效，
+// 不需要逐个清零标量。
+//
+// preparedMapping 一并清 nil：它标记「缓存取自只读共享母本」，命中时 GetModelMapping
+// 跳过签名比对直接复用。调度缓存（repository/scheduler_cache.go）会把账号当母本
+// PrepareSharedSnapshot 后按值复制下发，探针副本若继承该标记就走免签名的快路，
+// 其正确性依赖「内层 model_mapping 在运行期绝不被原地改写」这条只对母本成立的前提。
+// 探针副本一律回到带签名校验的重建路径，不继承这个前提；代价是每副本多解析一次
+// 映射，相对探测本身的网络往返可忽略。
 func cloneAccountForProtocolProbe(account *Account) *Account {
 	probeAccount := *account
+	probeAccount.preparedMapping = nil
 	probeAccount.modelMappingCache = nil
-	probeAccount.modelMappingCacheReady = false
-	probeAccount.modelMappingCacheCredentialsPtr = 0
-	probeAccount.modelMappingCacheRawPtr = 0
-	probeAccount.modelMappingCacheRawLen = 0
-	probeAccount.modelMappingCacheRawSig = 0
-	probeAccount.modelMappingCacheRuntimeVersion = 0
 	probeAccount.headerOverrideCache = nil
-	probeAccount.headerOverrideCacheReady = false
-	probeAccount.headerOverrideCacheCredentialsPtr = 0
-	probeAccount.headerOverrideCacheRawPtr = 0
-	probeAccount.headerOverrideCacheRawLen = 0
-	probeAccount.headerOverrideCacheRawSig = 0
 	return &probeAccount
 }
 

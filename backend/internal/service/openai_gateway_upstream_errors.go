@@ -417,6 +417,10 @@ func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(account *Acc
 	if hit, _, _ := detectOpenAICyberPolicy(upstreamBody); hit {
 		return false
 	}
+	if isClaudeSafeguardForAccount(account, statusCode, upstreamBody) {
+		return false
+	}
+	// FORK-ANCHOR: openai-apikey-credit-balance-exhausted-failover（二开：OpenAI API Key 额度耗尽视为账号故障换号）
 	if isOpenAIAPIKeyCreditBalanceExhausted(account, statusCode, upstreamBody) {
 		return true
 	}
@@ -823,6 +827,15 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	}
 	if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(resp.StatusCode, body) {
 		clientMsg := grokContentPolicyClientMessage(body)
+		MarkOpsOpenAISafety(c, OpenAISafetyMark{
+			UpstreamStatus:    resp.StatusCode,
+			ErrorType:         "invalid_request_error",
+			Code:              "content_policy_violation",
+			Category:          ContentModerationActionOpenAISafety + ":content_policy",
+			Message:           clientMsg,
+			Body:              truncateString(string(body), 4096),
+			UpstreamRequestID: resp.Header.Get("x-request-id"),
+		})
 		setOpsUpstreamError(c, resp.StatusCode, clientMsg, truncateString(string(body), 2048))
 		writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 		MarkResponseCommitted(c)
@@ -833,6 +846,16 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 			},
 		})
 		return nil, fmt.Errorf("grok content policy rejection: %s", clientMsg)
+	}
+
+	var markModels []string
+	markModels = append(markModels, requestedModel...)
+	if bodyModel, _, _ := extractOpenAIRequestMetaFromBody(requestBody); strings.TrimSpace(bodyModel) != "" {
+		markModels = append(markModels, strings.TrimSpace(bodyModel))
+	}
+	safeguardHit := MarkClaudeSafeguardErrorForAccount(c, account, resp.StatusCode, body, nil, markModels...)
+	if !safeguardHit {
+		MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, body, resp.Header.Get("x-request-id"))
 	}
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
@@ -947,7 +970,11 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		reqModel, _, _ = extractOpenAIRequestMetaFromBody(requestBody)
 		reqModel = canonicalOpenAIAccountSchedulingModel(account, reqModel)
 	}
-	shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, reqModel)
+	shouldDisable := false
+	if !safeguardHit {
+		shouldDisable = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, reqModel)
+	}
+	// FORK-ANCHOR: openai-pool-relay-generic-failure-retry（二开：池模式下通用上游故障按重试处理）
 	relayRetry := account.IsPoolMode() && isOpenAIRelayGenericUpstreamFailure(resp.StatusCode, body)
 	kind := "http_error"
 	if shouldDisable || relayRetry {
@@ -990,6 +1017,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	// 回真实状态码 + invalid_request_error + 真实 message；/v1/images 还额外透传
 	// code/param。原生 Responses 是唯一漏掉的一条。
 	if isOpenAIDeterministicClientError(resp.StatusCode) {
+		MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
 		// xAI reports an oversized prompt as a flat invalid-argument body that the
 		// shared extractor cannot read; keep the explicit reason as the OpenAI code
 		// and the context window Grok Build needs to compact and resend.
@@ -1011,6 +1039,18 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		if isOpenAIInvalidEncryptedContentResponseError(resp.StatusCode, upstreamMsg, body) {
 			return nil, fmt.Errorf("%w: upstream error: %d message=%s", ErrOpenAIInvalidEncryptedContent, resp.StatusCode, upstreamMsg)
 		}
+		if upstreamMsg == "" {
+			return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
+		}
+		return nil, fmt.Errorf("upstream error: %d message=%s", resp.StatusCode, upstreamMsg)
+	}
+	if safeguardHit {
+		MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
+		clientStatus := http.StatusBadRequest
+		if resp.StatusCode == http.StatusForbidden {
+			clientStatus = http.StatusForbidden
+		}
+		writeOpenAIUpstreamClientError(c, clientStatus, body, upstreamMsg)
 		if upstreamMsg == "" {
 			return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
 		}
@@ -1114,10 +1154,24 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	}
 	if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(resp.StatusCode, body) {
 		clientMsg := grokContentPolicyClientMessage(body)
+		MarkOpsOpenAISafety(c, OpenAISafetyMark{
+			UpstreamStatus:    resp.StatusCode,
+			ErrorType:         "invalid_request_error",
+			Code:              "content_policy_violation",
+			Category:          ContentModerationActionOpenAISafety + ":content_policy",
+			Message:           clientMsg,
+			Body:              truncateString(string(body), 4096),
+			UpstreamRequestID: resp.Header.Get("x-request-id"),
+		})
 		setOpsUpstreamError(c, resp.StatusCode, clientMsg, truncateString(string(body), 2048))
 		MarkResponseCommitted(c)
 		writeError(c, http.StatusForbidden, "invalid_request_error", clientMsg)
 		return nil, fmt.Errorf("grok content policy rejection: %s", clientMsg)
+	}
+
+	safeguardHit := MarkClaudeSafeguardErrorForAccount(c, account, resp.StatusCode, body, nil, requestedModel...)
+	if !safeguardHit {
+		MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, body, resp.Header.Get("x-request-id"))
 	}
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
@@ -1180,9 +1234,17 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	if len(requestedModel) > 0 {
 		modelForCooldown = requestedModel[0]
 	}
-	shouldDisable := s.handleOpenAIAccountUpstreamError(
-		c.Request.Context(), account, resp.StatusCode, resp.Header, body, modelForCooldown,
-	)
+	shouldDisable := false
+	if !safeguardHit {
+		reqCtx := context.Background()
+		if c != nil && c.Request != nil {
+			reqCtx = c.Request.Context()
+		}
+		shouldDisable = s.handleOpenAIAccountUpstreamError(
+			reqCtx, account, resp.StatusCode, resp.Header, body, modelForCooldown,
+		)
+	}
+	// FORK-ANCHOR: openai-pool-relay-generic-failure-retry（二开：池模式下通用上游故障按重试处理）
 	relayRetry := account.IsPoolMode() && isOpenAIRelayGenericUpstreamFailure(resp.StatusCode, body)
 	kind := "http_error"
 	if shouldDisable || relayRetry {
@@ -1215,19 +1277,30 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	MarkResponseCommitted(c)
 
 	// Map status code to error type and write response
+	clientStatus := resp.StatusCode
 	errType := "api_error"
-	switch {
-	case resp.StatusCode == 400:
+	if safeguardHit && isBedrockContentFilterError(resp.StatusCode, body) {
+		clientStatus = http.StatusBadRequest
 		errType = "invalid_request_error"
-	case resp.StatusCode == 404:
-		errType = "not_found_error"
-	case resp.StatusCode == 429:
-		errType = "rate_limit_error"
-	case resp.StatusCode >= 500:
-		errType = "api_error"
+		MarkOpsRequestScopedError(c, errType)
+	} else {
+		switch {
+		case clientStatus == 400:
+			errType = "invalid_request_error"
+			MarkOpsRequestScopedError(c, errType)
+		case clientStatus == http.StatusForbidden && safeguardHit:
+			errType = "invalid_request_error"
+			MarkOpsRequestScopedError(c, errType)
+		case clientStatus == 404:
+			errType = "not_found_error"
+		case clientStatus == 429:
+			errType = "rate_limit_error"
+		case clientStatus >= 500:
+			errType = "api_error"
+		}
 	}
 
 	SetUpstreamRateLimitRetryAfter(c, resp.StatusCode, resp.Header, body, s.cfg)
-	writeError(c, resp.StatusCode, errType, upstreamMsg)
+	writeError(c, clientStatus, errType, upstreamMsg)
 	return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 }

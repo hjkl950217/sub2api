@@ -86,25 +86,42 @@ func TestFlattenOpenAIResponsesNamespacesLeavesNonNamespaceBodiesByteExact(t *te
 	require.Equal(t, body, out)
 }
 
+// jsonSpanEdit 现由上游 v0.2.31 的 json_span_edit.go 单点定义（fork 旧版
+// body_span_edits.go 已删除）：data 字段拆成 originalRaw + replacement，
+// applyJSONSpanEdits 除区间检查外还要求 body[start:end] 与 originalRaw 逐字节
+// 一致，空计划（len(edits)==0）表示无需改动，返回 (body, true)。
 func TestApplyJSONSpanEdits(t *testing.T) {
 	body := []byte(`{"a":1,"b":2,"c":3}`)
 
 	out, ok := applyJSONSpanEdits(body, []jsonSpanEdit{
-		{start: 17, end: 18, data: []byte(`9`)}, // "3" -> 9
-		{start: 11, end: 12, data: []byte(`8`)}, // "2" -> 8
+		{start: 17, end: 18, originalRaw: "3", replacement: "9"}, // "3" -> 9
+		{start: 11, end: 12, originalRaw: "2", replacement: "8"}, // "2" -> 8
 	})
 	require.True(t, ok)
 	require.Equal(t, `{"a":1,"b":8,"c":9}`, string(out))
 
+	// 两段区间各自与 body 内容一致，但相互重叠，必须被拒绝。
 	_, ok = applyJSONSpanEdits(body, []jsonSpanEdit{
-		{start: 11, end: 13, data: []byte(`8`)},
-		{start: 12, end: 14, data: []byte(`8`)},
+		{start: 11, end: 13, originalRaw: "2,", replacement: "8"},
+		{start: 12, end: 14, originalRaw: `,"`, replacement: "8"},
 	})
 	require.False(t, ok, "overlapping spans must be rejected")
 
-	_, ok = applyJSONSpanEdits(body, []jsonSpanEdit{{start: 0, end: len(body) + 1, data: nil}})
+	// start=0 且 end 越过 body 末尾：上游实现拒绝 start<=0 与越界区间。
+	_, ok = applyJSONSpanEdits(body, []jsonSpanEdit{
+		{start: 0, end: len(body) + 1, originalRaw: string(body), replacement: ""},
+	})
 	require.False(t, ok, "out-of-range spans must be rejected")
 
-	_, ok = applyJSONSpanEdits(body, nil)
-	require.False(t, ok)
+	// originalRaw 与 body[start:end] 实际内容不一致时同样拒绝，防偏移错位误覆盖。
+	_, ok = applyJSONSpanEdits(body, []jsonSpanEdit{
+		{start: 11, end: 12, originalRaw: "9", replacement: "8"},
+	})
+	require.False(t, ok, "span content mismatch must be rejected")
+
+	// 空计划 = 无需改动：上游语义返回 (body, true)，与 fork 旧版的 false 不同；
+	// 生产调用点（flattenOpenAIResponsesNamespaces 等）都不会以空计划调用。
+	out, ok = applyJSONSpanEdits(body, nil)
+	require.True(t, ok)
+	require.Equal(t, body, out)
 }

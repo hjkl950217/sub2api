@@ -370,21 +370,43 @@ func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw js
 	}
 
 	var messages []AnthropicMessage
+	// System/developer items after the first model output item are kept in
+	// place as user <system-reminder> messages instead of being joined into the
+	// top-level system, so system stays stable across turns and the previous
+	// turn's messages remain a prefix of the next one (prompt caching).
+	seenModelOutput := false
 
 	// FORK-ANCHOR: web-search-call-legacy-id-convention（二开：保留输入项下标，用于空 ID 的确定性回退）
 	// FORK-ANCHOR: responses-anthropic-empty-call-id-fallback（二开：空 call_id 按输入项下标生成确定性唯一 ID，并按顺序配对）
 	var pendingEmptyCallIDs []string
 	for itemIndex, item := range items {
+		if item.Role == "assistant" || item.Type == "function_call" || item.Type == "reasoning" {
+			seenModelOutput = true
+		}
 		switch {
 		case item.Role == "system" || item.Role == "developer":
 			text := extractTextFromContent(item.Content)
-			if text != "" {
-				if inlineSystem && len(messages) > 0 {
-					messages = append(messages, anthropicMessageFromBlocks("system", []AnthropicContentBlock{{Type: "text", Text: text}}))
-				} else {
-					systemParts = append(systemParts, text)
-				}
+			if text == "" {
+				continue
 			}
+			if inlineSystem && len(messages) > 0 {
+				messages = append(messages, anthropicMessageFromBlocks("system", []AnthropicContentBlock{{Type: "text", Text: text}}))
+				continue
+			}
+			if inlineSystem {
+				// 二开：会话中系统启用但尚无可安置消息时，保持原行为并入顶层 system
+				systemParts = append(systemParts, text)
+				continue
+			}
+			if !seenModelOutput {
+				systemParts = append(systemParts, text)
+				continue
+			}
+			content, _ := json.Marshal("<system-reminder>\n" + text + "\n</system-reminder>")
+			messages = append(messages, AnthropicMessage{
+				Role:    "user",
+				Content: content,
+			})
 
 		case item.Type == "function_call":
 			// function_call → assistant message with tool_use block

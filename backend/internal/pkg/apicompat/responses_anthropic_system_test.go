@@ -58,7 +58,12 @@ func TestResponsesInlineSystemRejectsUnrepresentablePlacement(t *testing.T) {
 	req := &ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`[{"role":"user","content":"q"},{"role":"assistant","content":"a"},{"role":"developer","content":"new instruction"}]`)}
 	_, err := ResponsesToAnthropicRequestWithOptions(req, ResponsesAnthropicOptions{MidConversationSystem: true})
 	require.ErrorContains(t, err, "requires user input or tool results")
+	// 无选项的 legacy 入口保持上游语义：首个 model output 之后的 system/developer
+	// 项留在原位包成 <system-reminder> user 消息，不再并入顶层 system。
 	legacy, err := ResponsesToAnthropicRequest(req)
 	require.NoError(t, err)
-	require.JSONEq(t, `"new instruction"`, string(legacy.System))
+	require.Empty(t, legacy.System)
+	last := legacy.Messages[len(legacy.Messages)-1]
+	require.Equal(t, "user", last.Role)
+	require.JSONEq(t, `"<system-reminder>\nnew instruction\n</system-reminder>"`, string(last.Content))
 }

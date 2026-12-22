@@ -89,7 +89,61 @@ func TestForwardResponses_ForceChatCompletionsRoutesNonStreamingToChatCompletion
 	require.False(t, result.Stream)
 }
 
+func TestForwardResponses_ChatFallbackRecordsSerializedReasoningEffort(t *testing.T) {
+	forward := func(t *testing.T, model string, stream bool, body []byte) (gjson.Result, *string) {
+		t.Helper()
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+		upstream := &httpUpstreamRecorder{resp: chatObservationResponse(t, stream, model, false, false, false)}
+		svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+		result, err := svc.Forward(context.Background(), c, forceChatResponsesFallbackAccount(), body)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.Equal(t, "/v1/chat/completions", upstream.lastReq.URL.Path)
+		return gjson.GetBytes(upstream.lastBody, "reasoning_effort"), result.ReasoningEffort
+	}
+
+	for _, model := range []string{"gpt-5.4", "gpt-6.3-astra"} {
+		for _, stream := range []bool{false, true} {
+			for _, tc := range []struct{ pinned, update string }{
+				{"low", "high"},
+				{"high", "low"},
+				{"low", "low"},
+				{"high", ""},
+			} {
+				t.Run(fmt.Sprintf("%s/stream=%t/pinned=%s/update=%s", model, stream, tc.pinned, tc.update), func(t *testing.T) {
+					input := `{"role":"user","content":"hello"}`
+					if tc.update != "" {
+						input += fmt.Sprintf(`,{"type":"configuration_update","reasoning":{"effort":%q}}`, tc.update)
+					}
+					body := []byte(fmt.Sprintf(`{"model":%q,"stream":%t,"reasoning":{"effort":%q},"input":[%s]}`, model, stream, tc.pinned, input))
+					sent, recorded := forward(t, model, stream, body)
+					require.Equal(t, tc.pinned, sent.String())
+					require.NotNil(t, recorded)
+					require.Equal(t, sent.String(), *recorded)
+				})
+			}
+		}
+	}
+
+	t.Run("update without a pinned effort", func(t *testing.T) {
+		body := []byte(`{"model":"gpt-6.3-astra","input":[{"role":"user","content":"hello"},{"type":"configuration_update","reasoning":{"effort":"max"}}]}`)
+		sent, recorded := forward(t, "gpt-6.3-astra", false, body)
+		require.False(t, sent.Exists())
+		require.Nil(t, recorded)
+	})
+
+	t.Run("preserve provider thinking default", func(t *testing.T) {
+		body := []byte(`{"model":"kimi-k2-thinking","input":"hello","thinking":{"type":"enabled"}}`)
+		sent, recorded := forward(t, "kimi-k2-thinking", false, body)
+		require.False(t, sent.Exists())
+		require.NotNil(t, recorded)
+		require.Equal(t, "high", *recorded)
+	})
+}
+
 // Scenario: 显式关闭推理必须传到 CC 上游，否则 Qwen 会恢复默认思考模式。
+// FORK-ANCHOR: preserves-none-reasoning-effort-in-chat-bridge（二开：CC 桥接保留显式 none 档位）
 func TestForwardResponses_ForceChatCompletionsPreservesNoneReasoningEffort(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

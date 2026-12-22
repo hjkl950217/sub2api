@@ -1470,15 +1470,13 @@ func ChatCompletionsResponseToResponses(resp *ChatCompletionsResponse, model str
 		// FORK-ANCHOR: cc-responses-bridge-single-choice（二开：非流式多候选
 		// 与流式一致，只取 index 0 的候选；数组顺序不保证按 index 排列。）
 		choice := pickChoiceZero(resp.Choices)
-		out.Output = chatMessageToResponsesOutput(choice.Message, customTools, functionTools, toolSearch, namespaceTools)
-		switch choice.FinishReason {
-		case "length":
+		out.Output = chatMessageToResponsesOutput(choice.Message, choice.FinishReason, customTools, functionTools, toolSearch, namespaceTools)
+		// FORK-ANCHOR: cc-responses-bridge-content-filter-terminal（二开：finish_reason=content_filter
+		// 映射为 incomplete/content_filter；上游 f80c27712 的 chatResponsesIncompleteReason
+		// 已覆盖 length 与 content_filter 两种收尾，二开 switch 被其取代。）
+		if reason := chatResponsesIncompleteReason(choice.FinishReason); reason != "" {
 			out.Status = "incomplete"
-			out.IncompleteDetails = &ResponsesIncompleteDetails{Reason: "max_output_tokens"}
-		case "content_filter":
-			// FORK-ANCHOR: cc-responses-bridge-content-filter-terminal（二开：finish_reason=content_filter 映射为 incomplete/content_filter，不再当正常 completed）
-			out.Status = "incomplete"
-			out.IncompleteDetails = &ResponsesIncompleteDetails{Reason: "content_filter"}
+			out.IncompleteDetails = &ResponsesIncompleteDetails{Reason: reason}
 		}
 	}
 	if len(out.Output) == 0 {
@@ -1508,7 +1506,17 @@ func pickChoiceZero(choices []ChatChoice) ChatChoice {
 	return choices[0]
 }
 
-func chatMessageToResponsesOutput(message ChatMessage, customTools, functionTools map[string]bool, toolSearch bool, namespaceTools map[string]NamespacedToolName) []ResponsesOutput {
+func chatResponsesIncompleteReason(finishReason string) string {
+	switch finishReason {
+	case "length":
+		return "max_output_tokens"
+	case "content_filter":
+		return "content_filter"
+	}
+	return ""
+}
+
+func chatMessageToResponsesOutput(message ChatMessage, finishReason string, customTools, functionTools map[string]bool, toolSearch bool, namespaceTools map[string]NamespacedToolName) []ResponsesOutput {
 	var outputs []ResponsesOutput
 	reasoning := message.reasoningText()
 	if reasoning != "" {
@@ -1548,16 +1556,20 @@ func chatMessageToResponsesOutput(message ChatMessage, customTools, functionTool
 			}},
 		})
 	}
+	// 上游 f80c27712：refusal 作为独立内容部分保留。message 项的产出条件保留二开
+	// 严格版（text 非空才产出）：二开 reasoning 复制守卫下 reasoning-only 回复不得
+	// 合成空 message；上游 `Refusal == "" && len(ToolCalls) == 0` 的补空正文分支
+	// 与之冲突，弃用。refusal 单独存在时仍产出 message 项承载 refusal 部分。
+	var content []ResponsesContentPart
 	if text != "" {
+		content = append(content, ResponsesContentPart{Type: "output_text", Text: text})
+	}
+	if message.Refusal != "" {
+		content = append(content, ResponsesContentPart{Type: "refusal", Refusal: message.Refusal})
+	}
+	if len(content) > 0 {
 		outputs = append(outputs, ResponsesOutput{
-			Type: "message",
-			ID:   generateItemID(),
-			Role: "assistant",
-			Content: []ResponsesContentPart{{
-				Type: "output_text",
-				Text: text,
-			}},
-			Status: "completed",
+			Type: "message", ID: generateItemID(), Role: "assistant", Content: content, Status: "completed",
 		})
 	}
 
@@ -1736,8 +1748,11 @@ type ChatCompletionsToResponsesStreamState struct {
 	MessageIndex  int
 	TextPartOpen  bool
 
-	Text      strings.Builder
-	Reasoning strings.Builder
+	Text          strings.Builder
+	Reasoning     strings.Builder
+	Refusal       strings.Builder
+	RefusalItemID string
+	RefusalIndex  int
 	// FORK-ANCHOR: responses-chat-reasoning-sealed-snapshot（二开：记录 reasoning 项
 	// 封口时的文本快照。封口后上游仍可能补发 reasoning，终止输出必须用快照，
 	// 保证 completed.output 与流内 reasoning_summary_text.done 的摘要一致。
@@ -1971,6 +1986,29 @@ func ChatCompletionsChunkToResponsesEvents(
 			// 重复推理守卫，确认不是 reasoning 复制后再交给思考标签守卫。）
 			events = append(events, state.ccResponsesDupFeed(*choice.Delta.Content)...)
 		}
+		if refusal := choice.Delta.Refusal; refusal != nil && *refusal != "" {
+			events = append(events, closeChatReasoningItem(state)...)
+			if state.RefusalItemID == "" {
+				state.RefusalItemID = generateItemID()
+				state.RefusalIndex = state.allocOutputIndex()
+				item := state.refusalItem("in_progress")
+				item.Content = nil
+				events = append(events,
+					chatToResponsesEvent(state, "response.output_item.added", &ResponsesStreamEvent{
+						OutputIndex: state.RefusalIndex, Item: &item,
+					}),
+					chatToResponsesEvent(state, "response.content_part.added", &ResponsesStreamEvent{
+						OutputIndex: state.RefusalIndex, ItemID: state.RefusalItemID,
+						Part: &ResponsesContentPart{Type: "refusal"},
+					}),
+				)
+			}
+			_, _ = state.Refusal.WriteString(*refusal)
+			events = append(events, chatToResponsesEvent(state, "response.refusal.delta", &ResponsesStreamEvent{
+				OutputIndex: state.RefusalIndex, ItemID: state.RefusalItemID, Delta: *refusal,
+			}))
+		}
+
 		for _, toolCall := range choice.Delta.ToolCalls {
 			// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（工具调用前释放守卫缓冲）
 			events = append(events, state.ccResponsesDupFlush()...)
@@ -2079,6 +2117,21 @@ func FinalizeChatCompletionsResponsesStream(state *ChatCompletionsToResponsesStr
 		}))
 	}
 
+	if state.RefusalItemID != "" {
+		item := state.refusalItem("completed")
+		events = append(events,
+			chatToResponsesEvent(state, "response.refusal.done", &ResponsesStreamEvent{
+				OutputIndex: state.RefusalIndex, ItemID: item.ID, Refusal: state.Refusal.String(),
+			}),
+			chatToResponsesEvent(state, "response.content_part.done", &ResponsesStreamEvent{
+				OutputIndex: state.RefusalIndex, ItemID: item.ID, Part: &item.Content[0],
+			}),
+			chatToResponsesEvent(state, "response.output_item.done", &ResponsesStreamEvent{
+				OutputIndex: state.RefusalIndex, Item: &item,
+			}),
+		)
+	}
+
 	// Close every function_call item opened during the stream. Codex finalizes a
 	// tool call only after function_call_arguments.done + output_item.done for
 	// that item; without them the call never completes and the session wedges.
@@ -2091,16 +2144,13 @@ func FinalizeChatCompletionsResponsesStream(state *ChatCompletionsToResponsesStr
 	eventType := "response.completed"
 	status := "completed"
 	var incompleteDetails *ResponsesIncompleteDetails
-	switch state.FinishReason {
-	case "length":
+	// FORK-ANCHOR: cc-responses-bridge-stream-content-filter-terminal（二开：content_filter
+	// 同样以 response.incomplete + content_filter 收尾；上游 f80c27712 的
+	// chatResponsesIncompleteReason 已覆盖 length 与 content_filter，二开 switch 被其取代。）
+	if reason := chatResponsesIncompleteReason(state.FinishReason); reason != "" {
 		eventType = "response.incomplete"
 		status = "incomplete"
-		incompleteDetails = &ResponsesIncompleteDetails{Reason: "max_output_tokens"}
-	case "content_filter":
-		// FORK-ANCHOR: cc-responses-bridge-stream-content-filter-terminal（二开：content_filter 同样以 response.incomplete + content_filter 收尾）
-		eventType = "response.incomplete"
-		status = "incomplete"
-		incompleteDetails = &ResponsesIncompleteDetails{Reason: "content_filter"}
+		incompleteDetails = &ResponsesIncompleteDetails{Reason: reason}
 	}
 
 	state.CompletedSent = true
@@ -2295,7 +2345,9 @@ func closeChatReasoningItem(state *ChatCompletionsToResponsesStreamState) []Resp
 func synthesizeChatReasoningFallbackMessage(state *ChatCompletionsToResponsesStreamState) []ResponsesStreamEvent {
 	// FORK-ANCHOR: cc-anthropic-bridge-reasoning-copy-guard（二开：不再把
 	// reasoning-only 回复复制成可见正文。思考内容只出现在 reasoning 项里，
-	// 与 Messages→Chat 直桥的非流式行为保持一致。）
+	// 与 Messages→Chat 直桥的非流式行为保持一致。上游 f80c27712 给该函数加的
+	// refusal / content_filter 守卫随函数体一并保留在二开实现之外——二开直接
+	// 返回 nil，任何情况下都不合成可见正文，上游新增条件无需再判。）
 	return nil
 }
 
@@ -2517,6 +2569,16 @@ func closeChatToolItems(state *ChatCompletionsToResponsesStreamState) []Response
 // FORK-ANCHOR: cc-responses-bridge-chat-output-index-order（二开：终止输出的
 // output 数组按已分配的 output_index 排序，保证正文晚于工具调用到达时数组位置
 // 与流事件里的 output_index 一致。）
+func (state *ChatCompletionsToResponsesStreamState) refusalItem(status string) ResponsesOutput {
+	return ResponsesOutput{
+		Type:    "message",
+		ID:      state.RefusalItemID,
+		Role:    "assistant",
+		Status:  status,
+		Content: []ResponsesContentPart{{Type: "refusal", Refusal: state.Refusal.String()}},
+	}
+}
+
 func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutput {
 	type outputEntry struct {
 		outputIndex int
@@ -2545,6 +2607,13 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 			}},
 		}})
 	}
+	// 上游 f80c27712：refusal 项按流内顺序排在正文前后；二开 reasoning-copy-guard
+	// 之下 MessageItemID 只在真正写出过可见文本时才非空，条件取二开严格版。
+	refusalBeforeText := state.RefusalItemID != "" &&
+		(state.MessageItemID == "" || state.RefusalIndex < state.MessageIndex)
+	if refusalBeforeText {
+		entries = append(entries, outputEntry{outputIndex: state.RefusalIndex, output: state.refusalItem("completed")})
+	}
 	// FORK-ANCHOR: cc-anthropic-bridge-reasoning-copy-guard（二开：只有真正写出
 	// 过可见文本时才产出 message 项；reasoning-only 回复不再合成空 message）
 	if state.MessageItemID != "" {
@@ -2559,6 +2628,10 @@ func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutp
 			Status: "completed",
 		}})
 	}
+	if state.RefusalItemID != "" && !refusalBeforeText {
+		entries = append(entries, outputEntry{outputIndex: state.RefusalIndex, output: state.refusalItem("completed")})
+	}
+
 	for i := 0; i < len(state.ToolCalls); i++ {
 		toolCall, ok := state.ToolCalls[i]
 		if !ok || toolCall == nil {

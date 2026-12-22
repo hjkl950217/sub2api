@@ -123,8 +123,14 @@ func (s *FrontendServer) Middleware() gin.HandlerFunc {
 			return
 		}
 
-		// SPA routes (absent from dist) fall back to index.html with injection
+		// SPA routes (absent from dist) fall back to index.html with injection.
+		// Missing embedded files: return 404 + no-store for /assets/* so version
+		// transitions never serve or cache index.html as a JS/CSS bundle.
 		if !s.fileExists(cleanPath) {
+			if isEmbeddedAssetPath(cleanPath) {
+				serveMissingAsset(c)
+				return
+			}
 			s.serveIndexHTML(c)
 			return
 		}
@@ -410,8 +416,18 @@ func ServeEmbeddedFrontend() gin.HandlerFunc {
 			return
 		}
 
+		if cleanPath != "index.html" && isEmbeddedAssetPath(cleanPath) {
+			serveMissingAsset(c)
+			return
+		}
 		serveIndexHTML(c, distFS)
 	}
+}
+
+func serveMissingAsset(c *gin.Context) {
+	c.Header("Cache-Control", missingAssetCacheControl)
+	c.String(http.StatusNotFound, "asset not found")
+	c.Abort()
 }
 
 // tryServeOverrideFile is a standalone version of tryServeOverride for legacy usage.

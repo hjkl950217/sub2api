@@ -273,11 +273,17 @@ func flattenOpenAIResponsesNamespaces(c *gin.Context, body []byte) ([]byte, erro
 	if err != nil {
 		return body, fmt.Errorf("encode OpenAI namespace tools: %w", err)
 	}
+	// jsonSpanEdit 统一定义在上游 v0.2.31 的 json_span_edit.go（原 body_span_edits.go 的
+	// fork 旧版已删除）：字段由 data 改为 originalRaw + replacement，applyJSONSpanEdits
+	// 会逐段校验 body[start:end] 与 originalRaw 逐字节一致后才落盘替换，防止偏移错位
+	// 误改请求体。本函数的区间全部取自同一份 body 的零拷贝 gjson 视图节点，
+	// originalRaw 直接取节点的 Raw 即可恒过该校验，比旧版裸偏移更安全。
 	edits := make([]jsonSpanEdit, 0, 4)
 	edits = append(edits, jsonSpanEdit{
-		start: toolsResult.Index,
-		end:   toolsResult.Index + len(toolsResult.Raw),
-		data:  rebuiltTools,
+		start:       toolsResult.Index,
+		end:         toolsResult.Index + len(toolsResult.Raw),
+		originalRaw: toolsResult.Raw,
+		replacement: string(rebuiltTools),
 	})
 
 	// Responses input items are top-level objects, so one pass over the array
@@ -299,9 +305,10 @@ func flattenOpenAIResponsesNamespaces(c *gin.Context, body []byte) ([]byte, erro
 				return true
 			}
 			edits = append(edits, jsonSpanEdit{
-				start: item.Index,
-				end:   item.Index + len(item.Raw),
-				data:  encoded,
+				start:       item.Index,
+				end:         item.Index + len(item.Raw),
+				originalRaw: item.Raw,
+				replacement: string(encoded),
 			})
 			return true
 		})
@@ -323,9 +330,10 @@ func flattenOpenAIResponsesNamespaces(c *gin.Context, body []byte) ([]byte, erro
 			}
 			if replacement != nil {
 				edits = append(edits, jsonSpanEdit{
-					start: choice.Index,
-					end:   choice.Index + len(choice.Raw),
-					data:  replacement,
+					start:       choice.Index,
+					end:         choice.Index + len(choice.Raw),
+					originalRaw: choice.Raw,
+					replacement: string(replacement),
 				})
 			}
 		}

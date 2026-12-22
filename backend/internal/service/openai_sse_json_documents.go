@@ -52,9 +52,13 @@ func splitOpenAIConcatenatedJSONDocuments(payload []byte) ([][]byte, bool) {
 }
 
 type openAISSEJSONDocumentScanner struct {
-	scanner       *bufio.Scanner
-	pending       []string
-	current       string
+	scanner *bufio.Scanner
+	pending []string
+	current string
+	// FORK-ANCHOR: openai-sse-join-error-data（二开：OpenAI API Key 账号的 error/response.failed
+	// 事件 data 跨多行时拼接回单个 JSON 文档）
+	buffered      []string
+	inEvent       bool
 	joinErrorData bool
 	errorEvent    bool
 }
@@ -63,17 +67,74 @@ func newOpenAISSEJSONDocumentScanner(scanner *bufio.Scanner) *openAISSEJSONDocum
 	return &openAISSEJSONDocumentScanner{scanner: scanner}
 }
 
+// Some relays use an empty data field as a heartbeat. JSON clients try to
+// decode it, even when the event is named "keepalive". Look ahead only for
+// these prefixes because a blank line inside a multiline payload is legitimate.
+// Pass through oversized prefixes and explicitly typed responses/errors.
+func (s *openAISSEJSONDocumentScanner) nextLine() (string, bool) {
+	if len(s.buffered) > 0 {
+		line := s.buffered[0]
+		s.buffered[0] = ""
+		s.buffered = s.buffered[1:]
+		return line, true
+	}
+	const maxPrefixBytes = 8 * 1024
+	const maxPrefixLines = 16
+	var prefix []string
+	size := 0
+	sawEmpty := false
+	for s.scanner.Scan() {
+		line := s.scanner.Text()
+		if !s.inEvent {
+			if line == "" && sawEmpty {
+				prefix = prefix[:0]
+				size, sawEmpty = 0, false
+				continue
+			}
+			if len(prefix) < maxPrefixLines && size+len(line) <= maxPrefixBytes {
+				data, isData := extractOpenAISSEDataLine(line)
+				empty := (isData && data == "") || line == "data"
+				event, _ := extractOpenAISSEEventLine(line)
+				if empty || event == "keepalive" || event == "ping" || event == "message" ||
+					(len(prefix) > 0 && strings.HasPrefix(line, ":")) ||
+					strings.HasPrefix(line, "id:") || strings.HasPrefix(line, "retry:") {
+					sawEmpty = sawEmpty || empty
+					size += len(line)
+					prefix = append(prefix, line)
+					continue
+				}
+			}
+		}
+		s.inEvent = line != "" && (s.inEvent || !strings.HasPrefix(line, ":"))
+		if len(prefix) == 0 {
+			return line, true
+		}
+		s.buffered = append(prefix[1:], line)
+		return prefix[0], true
+	}
+	if len(prefix) > 0 && !sawEmpty {
+		s.buffered = prefix[1:]
+		return prefix[0], true
+	}
+	return "", false
+}
+
 func (s *openAISSEJSONDocumentScanner) Scan() bool {
 	if len(s.pending) > 0 {
 		s.current = s.pending[0]
 		s.pending = s.pending[1:]
 		return true
 	}
-	if s.scanner == nil || !s.scanner.Scan() {
+	if s.scanner == nil {
+		return false
+	}
+	line, ok := s.nextLine()
+	if !ok {
 		return false
 	}
 
-	line := s.scanner.Text()
+	// FORK-ANCHOR: openai-sse-join-error-data（二开：跟踪 error/response.failed 事件，
+	// 供 readContinuedData 拼接跨行 data；行来源改为 nextLine 以兼容心跳前缀缓冲）
 	if s.joinErrorData {
 		if name, ok := extractOpenAISSEEventLine(line); ok {
 			s.errorEvent = name == "error" || name == "response.failed"
@@ -114,6 +175,7 @@ func (s *openAISSEJSONDocumentScanner) Scan() bool {
 	}
 	s.current = expanded[0]
 	s.pending = expanded[1:]
+	s.inEvent = false
 	return true
 }
 

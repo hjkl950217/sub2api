@@ -368,6 +368,142 @@ func applyAccountStatsCost(
 	)
 }
 
+// applyAccountStatsCostWithTurns evaluates account stats cost per turn when a
+// single downstream request executed multiple internal turns (such as server-side
+// video_read), preventing aggregate token counts from crossing long-context tiers
+// while still charging per-request rules and ApplyPricingToAccountStats once.
+//
+// 二开适配：上游原版按单个上游模型匹配规则；fork 的账号统计定价是多候选匹配——
+// billingModels（计费基准候选）在前，再回退上游模型与请求模型。本函数按 fork 签名
+// 适配：新增 billingModels 参数，无轮次回退分支把它透传给 applyAccountStatsCost，
+// 行为与 fork 原路径完全一致。
+func applyAccountStatsCostWithTurns(
+	ctx context.Context,
+	usageLog *UsageLog,
+	cs *ChannelService, bs *BillingService,
+	accountID int64, groupID int64,
+	billingModels []string,
+	upstreamModel, requestedModel string,
+	tokens UsageTokens,
+	turnUsages []OpenAIUsage,
+	totalCost float64,
+	pricingAt time.Time,
+	longContextPricingEnabled bool,
+	upstreamPriceFactor float64,
+) {
+	if len(turnUsages) == 0 {
+		applyAccountStatsCost(
+			ctx, usageLog, cs, bs, accountID, groupID, billingModels, upstreamModel, requestedModel,
+			tokens, totalCost, pricingAt, longContextPricingEnabled, upstreamPriceFactor,
+		)
+		return
+	}
+	model := upstreamModel
+	if model == "" {
+		model = requestedModel
+	}
+	// fork 多候选匹配：计费基准候选在前，再依次回退上游模型与请求模型
+	// （大小写不敏感去重），与 applyAccountStatsCost 经 accountStatsRuleModels 组装的候选一致。
+	ruleModels := accountStatsRuleModels(billingModels, upstreamModel, requestedModel)
+	// 守卫与 resolveAccountStatsCost 一致：无候选且无取价模型才直接返回；
+	// 取价模型为空时规则仍可能按计费候选命中，不能只看 model。
+	if cs == nil || (len(ruleModels) == 0 && model == "") {
+		return
+	}
+	channel, err := cs.GetChannelForGroup(ctx, groupID)
+	if err != nil || channel == nil {
+		return
+	}
+	requestCount := 1
+	if usageLog != nil && usageLog.ImageCount > 0 {
+		requestCount = usageLog.ImageCount
+	}
+	serviceTier := ""
+	reasoningEffort := ""
+	if usageLog != nil && usageLog.ServiceTier != nil {
+		serviceTier = *usageLog.ServiceTier
+	}
+	if usageLog != nil && usageLog.ReasoningEffort != nil {
+		reasoningEffort = *usageLog.ReasoningEffort
+	}
+	// composite 分组在缓存里登记的平台是 "composite"，规则条目的平台却是具体平台。
+	// 不换成实际目标平台，规则就永远匹配不上，账号成本会静默落到优先级 3 的模型定价文件。
+	// 与 resolveAccountStatsCost 的处理一致；其它分组保持分组平台不变。
+	platform := cs.GetGroupPlatform(ctx, groupID)
+	if platform == PlatformComposite {
+		platform = channelLookupPlatform(ctx, platform)
+	}
+
+	modelsLower := make([]string, 0, len(ruleModels))
+	for _, ruleModel := range ruleModels {
+		modelsLower = append(modelsLower, strings.ToLower(ruleModel))
+	}
+	for _, rule := range channel.AccountStatsPricingRules {
+		if !matchAccountStatsRule(&rule, accountID, groupID) {
+			continue
+		}
+		// 上游原版此处是 findPricingForModel（单模型）；改用 fork 的 findPricingForModels
+		// 按候选顺序匹配（先全部精确、再全部通配），保住二开的多候选能力。
+		pricing := findPricingForModels(rule.Pricing, platform, modelsLower)
+		if pricing == nil {
+			continue
+		}
+		effortMult := reasoningEffortBillingMultiplier(reasoningEffort, pricing.ReasoningEffortMultipliers)
+		switch pricing.BillingMode {
+		case BillingModePerRequest, BillingModeImage, BillingModeVideo:
+			cost := calculatePerRequestStatsCost(pricing, requestCount)
+			if cost != nil {
+				*cost *= effortMult
+				usageLog.AccountStatsCost = cost
+				return
+			}
+		default:
+			var sum float64
+			var anyPositive bool
+			for _, turn := range turnUsages {
+				if c := calculateTokenStatsCost(pricing, turn.billingUsageTokens()); c != nil {
+					sum += *c * effortMult
+					anyPositive = true
+				}
+			}
+			if anyPositive && sum > 0 {
+				usageLog.AccountStatsCost = &sum
+				return
+			}
+		}
+		break
+	}
+
+	if channel.ApplyPricingToAccountStats {
+		if totalCost > 0 {
+			cost := totalCost
+			usageLog.AccountStatsCost = &cost
+		}
+		return
+	}
+
+	if bs != nil {
+		var sum float64
+		var anyPositive bool
+		for _, turn := range turnUsages {
+			turnTier := serviceTier
+			if turn.HasBillingServiceTier {
+				turnTier = turn.BillingServiceTier
+			}
+			if c := tryModelFilePricing(bs, model, turn.billingUsageTokens(), turnTier, pricingAt, longContextPricingEnabled, reasoningEffort); c != nil {
+				if upstreamPriceFactor > 0 {
+					*c *= upstreamPriceFactor
+				}
+				sum += *c
+				anyPositive = true
+			}
+		}
+		if anyPositive && sum > 0 {
+			usageLog.AccountStatsCost = &sum
+		}
+	}
+}
+
 // accountStatsLongContextPricingEnabled 判断账号统计成本是否计入长上下文阶梯。
 // 账号统计成本反映上游实际成本：OpenAI 账号由开关声明上游是否收取长上下文费率；
 // 其它平台没有该开关（accountGate 为 nil），按官方阶梯计。分组开关只决定客户售价，

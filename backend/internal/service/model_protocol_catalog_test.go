@@ -326,22 +326,25 @@ func TestProtocolRulesWithProtocolSets(t *testing.T) {
 	}
 }
 
+func clearTestModelProtocolCatalogEntry(key string) {
+	upstreamModelProtocols.mu.Lock()
+	defer upstreamModelProtocols.mu.Unlock()
+	delete(upstreamModelProtocols.entries, key)
+}
+
 // 经真实入口验证：目录声明模型支持入站协议时原样直通，不做协议转换。
 func TestCommandCodeGatewayPassesThroughCatalogProtocols(t *testing.T) {
-	// FORK-ANCHOR: test-commandcode-catalog-unique-base（二开：每次 forward 需要一个新的目录缓存
-	// key，原实现用 time.Now().UnixNano() 做后缀。本机 Windows 上 Go 的墙钟只有约 15.6ms 台阶，
-	// 相邻两次调用拿到完全相同的纳秒值（实测 1000/1000 相同）→ 两次 forward 撞同一个 key，
-	// 第二次「目录不可用」的用例会读到第一次缓存的目录，断言必失败；Linux 纳秒级不会撞。
-	// 改成自增序号，与时钟分辨率无关。）
-	seq := 0
+	// FORK-ANCHOR: test-commandcode-catalog-unique-base（历史：二开曾用 seq 自增后缀避免
+	// Windows 墙钟台阶下两次 forward 撞同一个目录缓存 key；上游 0.2.31 已加
+	// defer clearTestModelProtocolCatalogEntry(key) 显式清缓存，固定 base 即足够，
+	// 二开方案被上游实现取代，此处仅留锚点记录该决策。）
 	type observation struct {
 		url  string
 		body []byte
 	}
 	forward := func(t *testing.T, ingress routingMatrixIngress, model string, catalog map[string][]string) observation {
 		t.Helper()
-		seq++
-		base := fmt.Sprintf("http://cc-%s-%d.example", strings.ReplaceAll(t.Name(), "/", "-"), seq)
+		const base = "http://cc-passthrough.example"
 		account := commandCodeTestAccount(12)
 		account.Credentials["api_base_urls"] = map[string]any{
 			APIProtocolChatCompletions: base + "/provider/v1",
@@ -350,6 +353,9 @@ func TestCommandCodeGatewayPassesThroughCatalogProtocols(t *testing.T) {
 		}
 		url := buildOpenAIModelsURL(base + "/provider/v1")
 		key := modelProtocolCatalogKey(account, url)
+		// A failed refresh preserves stale models. Isolate each forward even if
+		// the clock has not advanced since the previous successful lookup.
+		defer clearTestModelProtocolCatalogEntry(key)
 		if catalog != nil {
 			upstreamModelProtocols.store(key, catalog, nil, time.Now())
 		} else {
@@ -392,9 +398,11 @@ func TestCommandCodeGatewayPassesThroughCatalogProtocols(t *testing.T) {
 // 目录缺失时网关拉取目录，首个请求即按目录分流；自定义上游按账号各自拉取，并带上
 // 账号的请求头覆写。
 func TestCommandCodeGatewayFetchesModelCatalog(t *testing.T) {
-	base := fmt.Sprintf("http://cc-fetch-%d.example/provider/v1", time.Now().UnixNano())
+	const base = "http://cc-fetch.example/provider/v1"
 	newAccount := func(id int64) *Account {
 		account := commandCodeTestAccount(id)
+		key := modelProtocolCatalogKey(account, buildOpenAIModelsURL(base))
+		t.Cleanup(func() { clearTestModelProtocolCatalogEntry(key) })
 		account.Credentials["api_base_urls"] = map[string]any{
 			APIProtocolChatCompletions: base,
 			APIProtocolResponses:       base,

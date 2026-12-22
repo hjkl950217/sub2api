@@ -401,6 +401,7 @@ func TestOllamaProbeCallback_StaleLongDoesNotOverrideNewShort(t *testing.T) {
 	// 台阶，相邻两次 time.Now() 拿到完全相同的值（实测 1000/1000 相同），于是这里算出的时刻与
 	// 即时冷却一字不差，CAS 把"重新武装"误判成"未变化"，用例在 Windows 上必失败、Linux 上正常。
 	// 改成 90 秒，语义不变（仍是远短于 7 天的短冷却），但不可能与即时冷却撞值。）
+	// 上游同位置改用 repo.currentReset+1s 派生不同值，与本修复目标一致，保留二开写法与锚点。
 	newShort := time.Now().Add(90 * time.Second)
 	repo.mutate(acct.ID, func(a *Account) { a.RateLimitResetAt = ollama429TimePtr(newShort) })
 

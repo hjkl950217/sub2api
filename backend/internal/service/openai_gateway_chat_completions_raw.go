@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -376,7 +377,15 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 		flushPending = false
 	}
-	scanner := s.newUpstreamSSEScanner(&flushBeforeUpstreamRead{r: resp.Body, flush: flushToClient})
+	// 读间隔上限：上游返回 200 后挂住 SSE（不发数据也不断连）时结束读取。
+	// 启用时由行泵 goroutine 读上游，flush 改在本 goroutine 的读循环里做，
+	// 不能再挂在上游 Read 上（否则与写客户端并发）。
+	streamInterval := anthropicNativeStreamInterval(s.cfg)
+	var upstreamBody io.Reader = &flushBeforeUpstreamRead{r: resp.Body, flush: flushToClient}
+	if streamInterval > 0 {
+		upstreamBody = resp.Body
+	}
+	scanner := s.newUpstreamSSEScanner(upstreamBody)
 	pendingLines := make([]string, 0, 8)
 	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
 	var terminal openAIRawStreamTerminalState
@@ -466,6 +475,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		terminal.ObserveDataLine(complete)
 		if complete != "[DONE]" {
 			observer.ObserveOpenAI([]byte(complete), strings.TrimSpace(gjson.Get(complete, "type").String()))
+			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(complete), requestID)
 			usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(complete)
 			if u := extractCCStreamUsage(complete); u != nil {
 				usage = *u
@@ -479,8 +489,10 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		return false
 	}
 
-	for scanner.Scan() {
-		line := scanner.Text()
+	// FORK-ANCHOR: cc-raw-stream-multiline-frame（二开：单行 data 解析失败先缓存，等后续 data
+	// 行拼接成完整帧再判定；循环体抽成 handleLine，让帧累积逻辑与上游的读间隔行泵共用。）
+	var rawStreamFailoverErr error
+	handleLine := func(line string) (stop bool) {
 		if name, ok := extractOpenAISSEEventLine(line); ok {
 			eventType = name
 		}
@@ -498,7 +510,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 					shouldFailover = openAIStreamFailedEventShouldFailover(account, payloadBytes, message)
 				}
 				if !clientOutputStarted && !clientDisconnected && shouldFailover {
-					return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payloadBytes, message, upstreamModel, resp.Header)
+					rawStreamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payloadBytes, message, upstreamModel, resp.Header)
+					return true
 				}
 				message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 				streamError = fmt.Errorf("upstream response failed: %s", message)
@@ -556,38 +569,71 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				}
 			}
 			if stop {
-				break
+				return true
 			}
 			flushPending = true
 			if streamError != nil {
 				writeLine("")
-				break
+				return true
 			}
-			continue
+			return false
 		}
 		if blank && len(pendingData) > 0 {
 			joined := strings.Join(pendingData, "\n")
 			pendingData = pendingData[:0]
 			if processCompletePayload(joined, false) {
-				break
+				return true
 			}
 			flushPendingFrameLines()
 		} else if len(pendingFrameLines) > 0 {
 			// 未解析出结果的帧里夹着的非 data 行（event 行、注释行等）：保持顺序随帧处理。
 			pendingFrameLines = append(pendingFrameLines, transformed)
 			flushPending = true
-			continue
+			return false
 		}
 		writeLine(transformed)
 		// 不逐行 flush：scanner 下次向上游读取前统一 flush（见 flushBeforeUpstreamRead）。
 		flushPending = true
 		if streamError != nil {
 			writeLine("")
-			break
+			return true
 		}
 		if blank {
 			eventType = ""
 		}
+		return false
+	}
+
+	var scanErr error
+	if streamInterval <= 0 {
+		for scanner.Scan() {
+			if handleLine(scanner.Text()) {
+				break
+			}
+		}
+		scanErr = scanner.Err()
+	} else {
+		pump := newAnthropicNativeLinePump(scanner, streamInterval, s.cfg)
+		defer pump.stop()
+		for {
+			line, rerr := pump.next()
+			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) {
+					scanErr = rerr
+				}
+				break
+			}
+			if handleLine(line) {
+				break
+			}
+			// 已到达的行处理完、即将等待上游时统一 flush，语义同 flushBeforeUpstreamRead。
+			if len(pump.events) == 0 {
+				flushToClient()
+			}
+		}
+	}
+	if rawStreamFailoverErr != nil {
+		return nil, rawStreamFailoverErr
 	}
 	// 流结束时收尾残留的多行 data 帧：拼接成功按正常 chunk 处理并写出，仍非法按畸形处理。
 	if len(pendingData) > 0 {
@@ -597,6 +643,24 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 	flushToClient()
+
+	if errors.Is(scanErr, errAnthropicNativeStreamIdle) {
+		// 关闭上游连接，解除泵 goroutine 阻塞的读并归还连接池位。
+		_ = resp.Body.Close()
+		if terminal.Terminated() {
+			// 终止信号已到、只是上游未关连接：按正常收流处理。
+			scanErr = nil
+		} else if !clientDisconnected {
+			logger.L().Warn("openai chat_completions raw: data interval timeout",
+				zap.String("request_id", requestID),
+				zap.String("model", originalModel),
+				zap.Duration("interval", streamInterval),
+			)
+			if s.rateLimitService != nil && c.Request != nil {
+				s.rateLimitService.HandleStreamTimeout(c.Request.Context(), account, originalModel)
+			}
+		}
+	}
 
 	resultWithUsage := func() *OpenAIForwardResult {
 		return &OpenAIForwardResult{
@@ -643,8 +707,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		return resultWithUsage(), streamError
 	}
 
-	scanErr := scanner.Err()
-	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {
+	// scanErr 由上面的读循环赋值（行泵路径下是泵返回的错误），此处不再重复取 scanner.Err()。
+	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) &&
+		!errors.Is(scanErr, errAnthropicNativeStreamIdle) {
 		logger.L().Warn("openai chat_completions raw: stream read error",
 			zap.Error(scanErr),
 			zap.String("request_id", requestID),
@@ -955,6 +1020,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		observer = beginUpstreamResponseModelObservation(c)
 	}
 	observer.ObserveOpenAI(respBody, strings.TrimSpace(gjson.GetBytes(respBody, "type").String()))
+	MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, respBody, requestID)
 
 	var usage OpenAIUsage
 	// FORK-ANCHOR: cc-raw-usage-recognizable-fields（二开：C→C 非流式使用严格 usage 提取，空对象/字段未识别按缺失告警）
