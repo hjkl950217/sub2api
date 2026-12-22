@@ -156,9 +156,6 @@ func (g *ccTextGuard) feed(text string) []ccTextSpan {
 // 仍在未闭合标签里的内容归 thinking，普通文本归 text；块本身由调用方随后关闭。
 func (g *ccTextGuard) finish() []ccTextSpan {
 	spans := g.process(true)
-	if g.mode == ccTextGuardDeciding {
-		g.mode = ccTextGuardInactive
-	}
 	if len(g.linePrefix) > 0 {
 		spans = append(spans, ccTextSpan{Kind: ccTextSpanText, Text: string(g.linePrefix)})
 		g.linePrefix = g.linePrefix[:0]
@@ -172,7 +169,10 @@ func (g *ccTextGuard) finish() []ccTextSpan {
 		g.pending = g.pending[:0]
 	}
 	g.inThinking = false
-	// FORK-ANCHOR: cc-text-guard-finish-restores-line-start（二开：finish 收尾后恢复行首态，共享调用方进入新文本块时仍可识别首行标签）
+	g.thinkingTag = ""
+	// FORK-ANCHOR: cc-text-guard-finish-restores-line-start（二开：finish 收尾后重置回 Deciding 态并恢复行首态，
+	// 共享调用方进入新文本块时仍可识别并拦截首行思考标签，不让已判 Inactive 的旧决定放行新块）
+	g.mode = ccTextGuardDeciding
 	g.atLineStart = true
 	g.inFence = false
 	return spans

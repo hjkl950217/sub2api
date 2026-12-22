@@ -185,6 +185,53 @@ func TestRound5TagGuardToolCall(t *testing.T) {
 	require.NotEmpty(t, r.signatures)
 }
 
+// finish() 收尾后必须回到 Deciding 态：首个文本块是普通正文时 mode 会置为
+// Inactive，若不重置，后续新文本块首行的思考标签会被当普通文本放行泄露。
+func TestRound5TagGuardFinishResetsToDeciding(t *testing.T) {
+	var g ccTextGuard
+	first := append(g.feed("hello"), g.finish()...)
+	var firstText strings.Builder
+	for _, span := range first {
+		require.Equal(t, ccTextSpanText, span.Kind)
+		_, _ = firstText.WriteString(span.Text)
+	}
+	require.Equal(t, "hello", firstText.String())
+
+	// 首块普通正文已把 mode 判成 Inactive；finish 后的新文本块首行标签仍须被拦截。
+	spans := append(g.feed("<thinking>secret</thinking>answer"), g.finish()...)
+	var think, text strings.Builder
+	for _, span := range spans {
+		require.NotContains(t, span.Text, "<thinking>")
+		switch span.Kind {
+		case ccTextSpanThinking:
+			_, _ = think.WriteString(span.Text)
+		case ccTextSpanText:
+			_, _ = text.WriteString(span.Text)
+		}
+	}
+	require.Contains(t, think.String(), "secret")
+	require.Contains(t, text.String(), "answer")
+}
+
+// 端到端：工具调用之后新来的以思考标签开头的文本块仍须被守卫拦截，
+// 标签与思考内容不得进入可见正文。
+func TestRound5TagGuardToolCallThenTaggedText(t *testing.T) {
+	chunks := []string{
+		r5ChunkJSON(t, map[string]any{"content": "hello"}, nil),
+		`{"id":"chatcmpl_r5","object":"chat.completion.chunk","model":"deepseek-v4","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"t1","arguments":"{}"}}]}}]}`,
+		r5ChunkJSON(t, map[string]any{}, "tool_calls"),
+		r5ChunkJSON(t, map[string]any{"content": "<thinking>secret</thinking>answer"}, nil),
+		r5ChunkJSON(t, map[string]any{}, "stop"),
+	}
+	events := r5Collect(t, chunks...)
+	assertStrictAnthropicBlockLifecycle(t, events)
+	r := r5Summarize(t, events)
+	require.Equal(t, "helloanswer", r.text)
+	require.NotContains(t, r.text, "<thinking>")
+	require.Equal(t, "secret", r.thinking)
+	require.Equal(t, 1, r.toolUses)
+}
+
 func TestRound5TagGuardNonStream(t *testing.T) {
 	resp := &ChatCompletionsResponse{
 		ID:    "chatcmpl_r5",
