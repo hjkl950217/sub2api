@@ -127,7 +127,13 @@ func TestNativeAnthropicResponseObservationReachesUsage(t *testing.T) {
 			require.Equal(t, wantOutput, result.Usage.OutputTokens)
 			require.Equal(t, tt.disconnect, result.ClientDisconnect)
 			if !tt.disconnect {
-				require.Equal(t, wire, rec.Body.String(), "observation must preserve the upstream response bytes")
+				// FORK-ANCHOR: native-anthropic-stream-interruption-error-event（二开：已输出后流中断
+				// 补写 Anthropic 标准 event: error，正文为原 payload + 错误帧）
+				want := wire
+				if tt.stream && tt.partial {
+					want = wire + buildAnthropicStreamErrorSSE("api_error", "Upstream stream interrupted")
+				}
+				require.Equal(t, want, rec.Body.String(), "observation must preserve the upstream response bytes")
 			}
 			require.Equal(t, tt.wantModel, observedUpstreamResponseModel(c), "the observer already saw the declaration")
 

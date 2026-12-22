@@ -127,7 +127,13 @@ func TestNativeAnthropicCacheCreationRouteBillingBoundary(t *testing.T) {
 						require.Equal(t, test.ttl1h, result.Usage.CacheCreation1hTokens)
 						require.Equal(t, http.StatusOK, recorder.Code)
 						if route == "messages" {
-							require.Equal(t, payload, recorder.Body.String())
+							// FORK-ANCHOR: native-anthropic-stream-interruption-error-event（二开：已输出后
+							// 缺终止事件 EOF 补写 Anthropic 标准 event: error，正文为原 payload + 错误帧）
+							want := payload
+							if stream && terminal == "eof" {
+								want = payload + buildAnthropicStreamErrorSSE("api_error", "Upstream stream interrupted")
+							}
+							require.Equal(t, want, recorder.Body.String())
 						} else {
 							assertNativeCacheCompatibleUsage(t, recorder.Body.String(), route, stream, uncachedInput, test.aggregate)
 						}
