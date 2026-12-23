@@ -618,14 +618,12 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 
 	payload := unwrapCCDataEnvelope(respBody)
 	var ccResp apicompat.ChatCompletionsResponse
-	usageStripped := false
 	if err := json.Unmarshal(payload, &ccResp); err != nil {
-		// FORK-ANCHOR: cc-fallback-malformed-usage-tolerant-nonstream（二开：非流式 usage 畸形不整条失败，剥离后重试并按缺失处理）
+		// FORK-ANCHOR: cc-fallback-malformed-usage-tolerant-nonstream（二开：非流式 usage 畸形不整条失败，剥离后重试，重试成功后 usage 仍由下方严格提取器从原始 body 提取）
 		if stripped, ok := stripCCMalformedUsage(payload); ok {
 			var retried apicompat.ChatCompletionsResponse
 			if retryErr := json.Unmarshal(stripped, &retried); retryErr == nil {
 				ccResp = retried
-				usageStripped = true
 				err = nil
 			}
 		}
@@ -646,12 +644,9 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 	}
 	MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, respBody, resp.Header.Get("x-request-id"))
 
-	usage := OpenAIUsage{}
-	usageOK := false
-	if !usageStripped {
-		// FORK-ANCHOR: cc-fallback-nonstream-usage-strict（二开：回退路径非流式使用严格 usage 提取，空对象/字段未识别按缺失处理）
-		usage, usageOK = extractRawChatCompletionsUsage(respBody)
-	}
+	// FORK-ANCHOR: cc-fallback-nonstream-usage-strict（二开：回退路径非流式使用严格 usage 提取，空对象/字段未识别按缺失处理）
+	// FORK-ANCHOR: cc-fallback-malformed-usage-bill-after-strip（二开：CC-23——剥离重试成功后仍按原始 body 提取，已识别 token 正常计费）
+	usage, usageOK := extractRawChatCompletionsUsage(respBody)
 	// FORK-ANCHOR: cc15-usage-zero-field-backfill（二开：严格提取成功时把值回填进客户端
 	// 可见的 usage 对象，只填零字段，保留已解析出的 reasoning_tokens 等字段）
 	if usageOK {

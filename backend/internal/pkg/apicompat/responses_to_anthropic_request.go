@@ -135,13 +135,20 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 		}
 		// FORK-ANCHOR: opus55-adaptive-sampling-validation（二开：Opus 5.5 与 Fable/Mythos 5.2
 		// 一样拒绝非默认 temperature/top_p；adaptive 分支提前 return 绕过了通用裁剪，这里补齐校验）
-		// 判定依据：仓库内没有 Opus 5.5 专属官方依据，规则按分组推定，仓库内直接依据仅
-		// claude.RejectsTemperature（internal/pkg/claude/sampling.go:11），且它只覆盖
-		// temperature。Anthropic 模型迁移参考：Opus 4.7/4.8/5 世系不再接受采样参数
-		// （带任何 temperature/top_p/top_k 返回 400），Opus 5.5 继承该面；且 sub2api
-		// 默认 anthropic-version 为 2026-10-21（claude.DefaultAPIVersion，
-		// internal/pkg/claude/constants.go:7），该版本起任何模型带采样参数都可能 400。
-		// 待实测：显式默认值 temperature=1/top_p=0.99 与 top_p=1.0 是否被上游 400。
+		// 依据与边界：
+		// 1) 默认路径 Anthropic 官方文档已回答：anthropic-version: 2026-10-21
+		// 对所有模型拒绝 temperature/top_p/top_k（含默认值，返回 400）。sub2api
+		// 默认 anthropic-version 即 2026-10-21（claude.DefaultAPIVersion，
+		// internal/pkg/claude/constants.go）。当前规则放行显式默认值
+		// （temperature=1/top_p=0.99），与上游行为不一致，但上游会拦，
+		// 无交付非法请求风险。
+		// 2) 上游 issue #8625（上游提交 75290a9f2）：opus-4-8 对 temperature: 1
+		// 返回 400（出站 anthropic-version 为 2023-06-01），claude.RejectsTemperature
+		// （internal/pkg/claude/sampling.go）据此归组；opus-5-5 进该组是上游按世系
+		// 归组，未见单独 400 证据。
+		// 3) 上游 5.6 先例（ecd938cde）：Opus/Sonnet 5.6 带任何采样参数即 400（更严）。
+		// 4) 待实测：legacy 路径（2023-06-01）Opus 5.5 的 top_p/top_k 仍无官方依据；
+		// 显式默认值 temperature=1/top_p=0.99 与 top_p=1.0 在 legacy 路径的行为待实测。
 		if isHaiku55 || isFableOrMythos52 || isOpus55 {
 			if req.Temperature != nil && *req.Temperature != 1 {
 				return nil, fmt.Errorf("%s does not support non-default temperature", req.Model)

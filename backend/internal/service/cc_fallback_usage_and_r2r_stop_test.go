@@ -33,6 +33,64 @@ func TestReadCCUpstreamJSONResponse_UnrecognizedUsageClearedFromClientResponse(t
 	require.Zero(t, usage.OutputTokens)
 }
 
+func TestReadCCUpstreamJSONResponse_MalformedNestedUsageBillsRecognizedTokens(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"id":"chatcmpl_u","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":"oops"}}}`)),
+	}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+	ccResp, usage, err := svc.readCCUpstreamJSONResponse(c, resp, rawChatCompletionsTestAccount(), "gpt-5.4", writeOpenAIResponsesFallbackError)
+	require.NoError(t, err)
+	require.Equal(t, 10, usage.InputTokens, "嵌套字段畸形不影响顶层 token 计费")
+	require.Equal(t, 5, usage.OutputTokens)
+	require.NotNil(t, ccResp.Usage, "剥离重试成功后计费值必须回填进客户端可见 usage")
+	require.Equal(t, 10, ccResp.Usage.PromptTokens)
+	require.Equal(t, 5, ccResp.Usage.CompletionTokens)
+}
+
+func TestReadCCUpstreamJSONResponse_MalformedTopLevelUsageStillZero(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"id":"chatcmpl_u","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":"abc","completion_tokens":"def","total_tokens":999}}`)),
+	}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+	ccResp, usage, err := svc.readCCUpstreamJSONResponse(c, resp, rawChatCompletionsTestAccount(), "gpt-5.4", writeOpenAIResponsesFallbackError)
+	require.NoError(t, err)
+	require.Zero(t, usage.InputTokens, "顶层 token 字段全为字符串时按缺失处理，不得计费")
+	require.Zero(t, usage.OutputTokens)
+	require.Nil(t, ccResp.Usage, "客户端可见 usage 必须与计费一致")
+}
+
+func TestReadCCUpstreamJSONResponse_MalformedNestedUsageInEnvelopeBillsRecognizedTokens(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"success":true,"data":{"id":"chatcmpl_u","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":"oops"}}}}}`)),
+	}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig()}
+	ccResp, usage, err := svc.readCCUpstreamJSONResponse(c, resp, rawChatCompletionsTestAccount(), "gpt-5.4", writeOpenAIResponsesFallbackError)
+	require.NoError(t, err)
+	require.Equal(t, 10, usage.InputTokens, "信封形态嵌套畸形同样按原始 body 计费")
+	require.Equal(t, 5, usage.OutputTokens)
+	require.NotNil(t, ccResp.Usage)
+	require.Equal(t, 10, ccResp.Usage.PromptTokens)
+	require.Equal(t, 5, ccResp.Usage.CompletionTokens)
+}
+
 func TestCCFallbackStream_MalformedUsageKeepsClientAndBillingConsistent(t *testing.T) {
 	upstreamBody := strings.Join([]string{
 		`data: {"id":"chatcmpl_stream","object":"chat.completion.chunk","model":"gpt-5.4","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}`,

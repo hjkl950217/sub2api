@@ -864,16 +864,21 @@ func validateClaude55Request(body []byte, model string) error {
 			return fmt.Errorf("%s does not support non-default temperature", modelName)
 		}
 		// Haiku 5.5 只接受显式 top_p=0.99；保留 Sonnet 5.5 既有的区间策略。
-		// Opus 5.5 与 Haiku/Fable/Mythos 同组推定：精确 top_p=0.99、top_k 禁止、
-		// temperature 与 top_p 互斥。仓库内没有 Opus 5.5 专属官方依据，三条规则均按
-		// 分组推定，仓库内直接依据仅 claude.RejectsTemperature
-		// （internal/pkg/claude/sampling.go:11），且它只覆盖 temperature。
-		// Anthropic 模型迁移参考：Opus 4.7/4.8/5 世系不再接受采样参数（带任何
-		// temperature/top_p/top_k 返回 400），Opus 5.5 继承该面；且 sub2api 默认
-		// anthropic-version 为 2026-10-21（claude.DefaultAPIVersion，
-		// internal/pkg/claude/constants.go:7），该版本起任何模型带采样参数都可能 400。
-		// 待实测：显式默认值 temperature=1/top_p=0.99 与 top_p=1.0 是否被上游 400
-		// （当前按 0.99 之外的值拒绝）。
+		// Opus 5.5 与 Haiku/Fable/Mythos 同口径：精确 top_p=0.99、top_k 禁止、
+		// temperature 与 top_p 互斥。依据与边界：
+		// 1) 默认路径 Anthropic 官方文档已回答：anthropic-version: 2026-10-21
+		// 对所有模型拒绝 temperature/top_p/top_k（含默认值，返回 400）。sub2api
+		// 默认 anthropic-version 即 2026-10-21（claude.DefaultAPIVersion，
+		// internal/pkg/claude/constants.go）。当前规则放行显式默认值
+		// （temperature=1/top_p=0.99），与上游行为不一致，但上游会拦，
+		// 无交付非法请求风险。
+		// 2) 上游 issue #8625（上游提交 75290a9f2）：opus-4-8 对 temperature: 1
+		// 返回 400（出站 anthropic-version 为 2023-06-01），claude.RejectsTemperature
+		// （internal/pkg/claude/sampling.go）据此归组；opus-5-5 进该组是上游按世系
+		// 归组，未见单独 400 证据。
+		// 3) 上游 5.6 先例（ecd938cde）：Opus/Sonnet 5.6 带任何采样参数即 400（更严）。
+		// 4) 待实测：legacy 路径（2023-06-01）Opus 5.5 的 top_p/top_k 仍无官方依据；
+		// 显式默认值 temperature=1/top_p=0.99 与 top_p=1.0 在 legacy 路径的行为待实测。
 		if topP := gjson.GetBytes(body, "top_p"); topP.Exists() && (topP.Type != gjson.Number ||
 			((isHaiku55 || isClaude52 || isOpus55) && topP.Float() != 0.99) || (isSonnet55 && (topP.Float() < 0.99 || topP.Float() > 1))) {
 			return fmt.Errorf("%s does not support non-default top_p", modelName)
