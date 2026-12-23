@@ -600,3 +600,249 @@ func TestAnthropicToResponses_StreamWebSearchResultBatchOrder(t *testing.T) {
 	require.Equal(t, "https://two.example", s2[0]["url"])
 	require.Empty(t, state.pendingWebSearchCalls)
 }
+
+// 低危 B 行为锁定：ToolUseID 为空 + 有 pending → 回退取最近一个 pending 并挂 sources
+// （两个 pending 在场，配到的必须是后到的那个；先到的留在 pending 里等冲刷）。
+func TestAnthropicToResponses_StreamWebSearchResultEmptyToolUseIDTakesLatestPending(t *testing.T) {
+	state := NewAnthropicEventToResponsesState()
+	var events []ResponsesStreamEvent
+	feed := func(evt *AnthropicStreamEvent) {
+		events = append(events, AnthropicEventToResponsesEvents(evt, state)...)
+	}
+
+	feed(&AnthropicStreamEvent{
+		Type:    "message_start",
+		Message: &AnthropicResponse{ID: "msg_emptytid", Model: "claude-sonnet-4-5"},
+	})
+	for _, srv := range []struct{ id, query string }{
+		{"srvtoolu_e1", "query-first"},
+		{"srvtoolu_e2", "query-second"},
+	} {
+		feed(&AnthropicStreamEvent{
+			Type: "content_block_start",
+			ContentBlock: &AnthropicContentBlock{
+				Type:  "server_tool_use",
+				ID:    srv.id,
+				Name:  "web_search",
+				Input: json.RawMessage(`{"query":"` + srv.query + `"}`),
+			},
+		})
+		feed(&AnthropicStreamEvent{Type: "content_block_stop"})
+	}
+	// ToolUseID 为空：不走 id 匹配，直接回退最近 pending（query-second）。
+	feed(&AnthropicStreamEvent{
+		Type: "content_block_start",
+		ContentBlock: &AnthropicContentBlock{
+			Type:      "web_search_tool_result",
+			ToolUseID: "",
+			Content:   json.RawMessage(`[{"type":"web_search_result","url":"https://latest.example"}]`),
+		},
+	})
+	feed(&AnthropicStreamEvent{Type: "content_block_stop"})
+	feed(&AnthropicStreamEvent{Type: "message_stop"})
+
+	var doneItems []*ResponsesOutput
+	for _, e := range events {
+		if e.Type == "response.output_item.done" && e.Item != nil && e.Item.Type == "web_search_call" {
+			doneItems = append(doneItems, e.Item)
+		}
+	}
+	require.Len(t, doneItems, 2, "配对项 + 冲刷项共两个 web_search_call")
+	// 第一个发出的是被空 ToolUseID 配走的最近 pending。
+	require.Equal(t, "query-second", doneItems[0].Action.Query)
+	require.NotEmpty(t, doneItems[0].Action.Sources, "取最近 pending 后应挂 sources")
+	var s0 []map[string]any
+	require.NoError(t, json.Unmarshal(doneItems[0].Action.Sources, &s0))
+	require.Len(t, s0, 1)
+	require.Equal(t, "https://latest.example", s0[0]["url"])
+	// 剩下的先到的 pending 由 message_stop 冲刷，无 sources。
+	require.Equal(t, "query-first", doneItems[1].Action.Query)
+	require.Empty(t, doneItems[1].Action.Sources)
+	require.Empty(t, state.pendingWebSearchCalls)
+}
+
+// 低危 B 行为锁定：ToolUseID 非空但未匹配任何 pending（中继改写了 id）+ 有 pending →
+// 回退取最近一个 pending 并挂 sources，调用本身不丢。
+func TestAnthropicToResponses_StreamWebSearchResultUnmatchedToolUseIDTakesLatestPending(t *testing.T) {
+	state := NewAnthropicEventToResponsesState()
+	var events []ResponsesStreamEvent
+	feed := func(evt *AnthropicStreamEvent) {
+		events = append(events, AnthropicEventToResponsesEvents(evt, state)...)
+	}
+
+	feed(&AnthropicStreamEvent{
+		Type:    "message_start",
+		Message: &AnthropicResponse{ID: "msg_unmatched", Model: "claude-sonnet-4-5"},
+	})
+	feed(&AnthropicStreamEvent{
+		Type: "content_block_start",
+		ContentBlock: &AnthropicContentBlock{
+			Type:  "server_tool_use",
+			ID:    "srvtoolu_real",
+			Name:  "web_search",
+			Input: json.RawMessage(`{"query":"real-query"}`),
+		},
+	})
+	feed(&AnthropicStreamEvent{Type: "content_block_stop"})
+	// 非空但匹配不上：回退救回唯一的 pending。
+	feed(&AnthropicStreamEvent{
+		Type: "content_block_start",
+		ContentBlock: &AnthropicContentBlock{
+			Type:      "web_search_tool_result",
+			ToolUseID: "srvtoolu_relay_rewritten",
+			Content:   json.RawMessage(`[{"type":"web_search_result","url":"https://rescued.example"}]`),
+		},
+	})
+	feed(&AnthropicStreamEvent{Type: "content_block_stop"})
+	feed(&AnthropicStreamEvent{Type: "message_stop"})
+
+	var doneItems []*ResponsesOutput
+	for _, e := range events {
+		if e.Type == "response.output_item.done" && e.Item != nil && e.Item.Type == "web_search_call" {
+			doneItems = append(doneItems, e.Item)
+		}
+	}
+	require.Len(t, doneItems, 1, "未匹配回退只救回一个调用")
+	require.Equal(t, "ws_legacy_srvtoolu_real", doneItems[0].ID)
+	require.Equal(t, "real-query", doneItems[0].Action.Query)
+	require.NotEmpty(t, doneItems[0].Action.Sources, "未匹配回退后应挂 sources")
+	var s []map[string]any
+	require.NoError(t, json.Unmarshal(doneItems[0].Action.Sources, &s))
+	require.Len(t, s, 1)
+	require.Equal(t, "https://rescued.example", s[0]["url"])
+	require.Empty(t, state.pendingWebSearchCalls)
+}
+
+// 低危 B 行为锁定：空 ToolUseID + 无 pending → 忽略，不产生任何 web_search_call 事件
+// （非空 id 的孤儿场景见 StreamWebSearchResultOrphanIgnored）。
+func TestAnthropicToResponses_StreamWebSearchResultEmptyToolUseIDOrphanIgnored(t *testing.T) {
+	state := NewAnthropicEventToResponsesState()
+	var events []ResponsesStreamEvent
+	feed := func(evt *AnthropicStreamEvent) {
+		events = append(events, AnthropicEventToResponsesEvents(evt, state)...)
+	}
+
+	feed(&AnthropicStreamEvent{
+		Type:    "message_start",
+		Message: &AnthropicResponse{ID: "msg_emptyorphan", Model: "claude-sonnet-4-5"},
+	})
+	feed(&AnthropicStreamEvent{
+		Type: "content_block_start",
+		ContentBlock: &AnthropicContentBlock{
+			Type:      "web_search_tool_result",
+			ToolUseID: "",
+			Content:   json.RawMessage(`[{"type":"web_search_result","url":"https://ghost.example"}]`),
+		},
+	})
+	feed(&AnthropicStreamEvent{Type: "content_block_stop"})
+	feed(&AnthropicStreamEvent{Type: "message_stop"})
+
+	for _, e := range events {
+		switch e.Type {
+		case "response.web_search_call.in_progress", "response.web_search_call.searching", "response.web_search_call.completed":
+			t.Fatalf("空 ToolUseID 且无 pending 时不得发射 web_search_call 事件: %v", e)
+		case "response.output_item.done":
+			if e.Item != nil {
+				require.NotEqual(t, "web_search_call", e.Item.Type)
+			}
+		}
+	}
+	require.Empty(t, state.Outputs)
+}
+
+// 低危 B 行为锁定：同一调用连发两个 result → 第一个按 id 消耗 pending 并发出带 sources 的
+// 完整生命周期；第二个已无可配对的 pending（回退也无目标），按现状忽略，不产生第二项。
+func TestAnthropicToResponses_StreamWebSearchResultDuplicateForSameCall(t *testing.T) {
+	state := NewAnthropicEventToResponsesState()
+	var events []ResponsesStreamEvent
+	feed := func(evt *AnthropicStreamEvent) {
+		events = append(events, AnthropicEventToResponsesEvents(evt, state)...)
+	}
+
+	feed(&AnthropicStreamEvent{
+		Type:    "message_start",
+		Message: &AnthropicResponse{ID: "msg_dup", Model: "claude-sonnet-4-5"},
+	})
+	feed(&AnthropicStreamEvent{
+		Type: "content_block_start",
+		ContentBlock: &AnthropicContentBlock{
+			Type:  "server_tool_use",
+			ID:    "srvtoolu_dup",
+			Name:  "web_search",
+			Input: json.RawMessage(`{"query":"dup-query"}`),
+		},
+	})
+	feed(&AnthropicStreamEvent{Type: "content_block_stop"})
+	for _, url := range []string{"https://first.example", "https://second.example"} {
+		feed(&AnthropicStreamEvent{
+			Type: "content_block_start",
+			ContentBlock: &AnthropicContentBlock{
+				Type:      "web_search_tool_result",
+				ToolUseID: "srvtoolu_dup",
+				Content:   json.RawMessage(`[{"type":"web_search_result","url":"` + url + `"}]`),
+			},
+		})
+		feed(&AnthropicStreamEvent{Type: "content_block_stop"})
+	}
+	feed(&AnthropicStreamEvent{Type: "message_stop"})
+
+	var doneItems []*ResponsesOutput
+	for _, e := range events {
+		if e.Type == "response.output_item.done" && e.Item != nil && e.Item.Type == "web_search_call" {
+			doneItems = append(doneItems, e.Item)
+		}
+	}
+	require.Len(t, doneItems, 1, "第二个 result 无 pending 可配，应被忽略")
+	require.Equal(t, "ws_legacy_srvtoolu_dup", doneItems[0].ID)
+	require.NotEmpty(t, doneItems[0].Action.Sources)
+	var s []map[string]any
+	require.NoError(t, json.Unmarshal(doneItems[0].Action.Sources, &s))
+	require.Len(t, s, 1)
+	require.Equal(t, "https://first.example", s[0]["url"], "应保留第一个 result 的 sources")
+	require.Empty(t, state.pendingWebSearchCalls)
+}
+
+// 低危 A 回归锁定：连续两个空 ID 的 server_tool_use 块（中间无 result，message_stop 冲刷）
+// → 两个 web_search_call 项的 ID 必须不同。回退 index 取 OutputIndex + 压入前 pending 长度；
+// 若只用 OutputIndex，pending 期间它不递增，两块会拿到同一个 ws_legacy_index_N。
+func TestAnthropicToResponses_StreamServerToolUseEmptyIDFallbackUnique(t *testing.T) {
+	state := NewAnthropicEventToResponsesState()
+	var events []ResponsesStreamEvent
+	feed := func(evt *AnthropicStreamEvent) {
+		events = append(events, AnthropicEventToResponsesEvents(evt, state)...)
+	}
+
+	feed(&AnthropicStreamEvent{
+		Type:    "message_start",
+		Message: &AnthropicResponse{ID: "msg_emptyid", Model: "claude-sonnet-4-5"},
+	})
+	for _, query := range []string{"empty-one", "empty-two"} {
+		feed(&AnthropicStreamEvent{
+			Type: "content_block_start",
+			ContentBlock: &AnthropicContentBlock{
+				Type:  "server_tool_use",
+				ID:    "",
+				Name:  "web_search",
+				Input: json.RawMessage(`{"query":"` + query + `"}`),
+			},
+		})
+		feed(&AnthropicStreamEvent{Type: "content_block_stop"})
+	}
+	feed(&AnthropicStreamEvent{Type: "message_stop"})
+
+	var doneItems []*ResponsesOutput
+	for _, e := range events {
+		if e.Type == "response.output_item.done" && e.Item != nil && e.Item.Type == "web_search_call" {
+			doneItems = append(doneItems, e.Item)
+		}
+	}
+	require.Len(t, doneItems, 2, "两个空 ID 块冲刷后应有两个 web_search_call 项")
+	require.NotEmpty(t, doneItems[0].ID)
+	require.NotEmpty(t, doneItems[1].ID)
+	require.NotEqual(t, doneItems[0].ID, doneItems[1].ID, "连续空 ID 块的回退 ID 不得重复")
+	require.Equal(t, "empty-one", doneItems[0].Action.Query)
+	require.Equal(t, "empty-two", doneItems[1].Action.Query)
+	require.Empty(t, doneItems[0].Action.Sources)
+	require.Empty(t, doneItems[1].Action.Sources)
+	require.Empty(t, state.pendingWebSearchCalls)
+}

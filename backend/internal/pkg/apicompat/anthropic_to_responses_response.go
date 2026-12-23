@@ -836,6 +836,8 @@ func anthToResHandleContentBlockStart(evt *AnthropicStreamEvent, state *Anthropi
 	// FORK-ANCHOR: cm-anthropic-responses-web-search-result-stream-pairing（二开：不再在块起点
 	// 立即发射，先关掉当前项后压入 pendingWebSearchCalls，待 web_search_tool_result 配对后
 	// 一次性发完整生命周期，保证 done 事件带 sources。）
+	// 空 ID 的回退 index 取 OutputIndex + 压入前的 pending 长度：OutputIndex 只在发射时
+	// 递增，pending 期间连续两个空 ID 块会拿到同一个 ws_legacy_index_N，按 pending 计数错开。
 	case "server_tool_use":
 		if !isLegacyWebSearchToolName(evt.ContentBlock.Name) {
 			return nil
@@ -849,7 +851,7 @@ func anthToResHandleContentBlockStart(evt *AnthropicStreamEvent, state *Anthropi
 			BlockID: evt.ContentBlock.ID,
 			Item: ResponsesOutput{
 				Type: "web_search_call",
-				ID:   legacyWebSearchCallID(evt.ContentBlock.ID, state.OutputIndex),
+				ID:   legacyWebSearchCallID(evt.ContentBlock.ID, state.OutputIndex+len(state.pendingWebSearchCalls)),
 				Action: &WebSearchAction{
 					Type:  "search",
 					Query: legacyWebSearchQuery(inputMap),
