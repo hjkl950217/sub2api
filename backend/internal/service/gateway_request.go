@@ -865,9 +865,15 @@ func validateClaude55Request(body []byte, model string) error {
 		}
 		// Haiku 5.5 只接受显式 top_p=0.99；保留 Sonnet 5.5 既有的区间策略。
 		// Opus 5.5 与 Haiku/Fable/Mythos 同组推定：精确 top_p=0.99、top_k 禁止、
-		// temperature 与 top_p 互斥，三条均按分组推定，没有 Opus 5.5 官方专属文档；
-		// 依据仅 claude.RejectsTemperature（internal/pkg/claude/sampling.go:11）。
-		// 待实测：Opus 5.5 显式 top_p=1.0 是否被上游接受（当前按 0.99 之外的值拒绝）。
+		// temperature 与 top_p 互斥。仓库内没有 Opus 5.5 专属官方依据，三条规则均按
+		// 分组推定，仓库内直接依据仅 claude.RejectsTemperature
+		// （internal/pkg/claude/sampling.go:11），且它只覆盖 temperature。
+		// Anthropic 模型迁移参考：Opus 4.7/4.8/5 世系不再接受采样参数（带任何
+		// temperature/top_p/top_k 返回 400），Opus 5.5 继承该面；且 sub2api 默认
+		// anthropic-version 为 2026-10-21（claude.DefaultAPIVersion，
+		// internal/pkg/claude/constants.go:7），该版本起任何模型带采样参数都可能 400。
+		// 待实测：显式默认值 temperature=1/top_p=0.99 与 top_p=1.0 是否被上游 400
+		// （当前按 0.99 之外的值拒绝）。
 		if topP := gjson.GetBytes(body, "top_p"); topP.Exists() && (topP.Type != gjson.Number ||
 			((isHaiku55 || isClaude52 || isOpus55) && topP.Float() != 0.99) || (isSonnet55 && (topP.Float() < 0.99 || topP.Float() > 1))) {
 			return fmt.Errorf("%s does not support non-default top_p", modelName)

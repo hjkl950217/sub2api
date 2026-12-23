@@ -62,6 +62,11 @@ type AnthropicContentBlock struct {
 	// type=text
 	Text string `json:"text,omitempty"`
 
+	// FORK-ANCHOR: cm-anthropic-responses-text-citations-annotations（二开：保留 text 块的
+	// citations（web_search_result_location / char_location 等），转换层据此生成 Responses
+	// url_citation 注解；omitempty 不影响无引用 text 块的既有字节）
+	Citations json.RawMessage `json:"citations,omitempty"`
+
 	// type=thinking
 	Thinking string `json:"thinking,omitempty"`
 	// Signature carries provider encrypted reasoning (e.g. xAI encrypted_content)
@@ -368,6 +373,11 @@ type AnthropicDelta struct {
 	// signature_delta
 	Signature string `json:"signature,omitempty"`
 
+	// FORK-ANCHOR: cm-anthropic-responses-citations-delta-url-citation（二开：citations_delta
+	// 的 citation（web_search_result_location 等）原文保留，转换层据此生成 Responses
+	// url_citation 注解；omitempty 不影响无引用的 delta 的既有字节）
+	Citation json.RawMessage `json:"citation,omitempty"`
+
 	// message_delta fields
 	StopReason   string  `json:"stop_reason,omitempty"`
 	StopSequence *string `json:"stop_sequence,omitempty"`
@@ -380,20 +390,24 @@ type AnthropicDelta struct {
 // 其余情况与旧字段序列化完全一致，不影响其它 Anthropic 输出方向。
 func (d AnthropicDelta) MarshalJSON() ([]byte, error) {
 	if d.StopSequencePresent {
+		// FORK-ANCHOR: cm-anthropic-responses-citations-delta-url-citation（二开：显式分支
+		// 同步带出 citation，与默认分支序列化结果一致）
 		return json.Marshal(struct {
-			Type         string  `json:"type,omitempty"`
-			Text         string  `json:"text,omitempty"`
-			PartialJSON  string  `json:"partial_json,omitempty"`
-			Thinking     string  `json:"thinking,omitempty"`
-			Signature    string  `json:"signature,omitempty"`
-			StopReason   string  `json:"stop_reason,omitempty"`
-			StopSequence *string `json:"stop_sequence"`
+			Type         string          `json:"type,omitempty"`
+			Text         string          `json:"text,omitempty"`
+			PartialJSON  string          `json:"partial_json,omitempty"`
+			Thinking     string          `json:"thinking,omitempty"`
+			Signature    string          `json:"signature,omitempty"`
+			Citation     json.RawMessage `json:"citation,omitempty"`
+			StopReason   string          `json:"stop_reason,omitempty"`
+			StopSequence *string         `json:"stop_sequence"`
 		}{
 			Type:         d.Type,
 			Text:         d.Text,
 			PartialJSON:  d.PartialJSON,
 			Thinking:     d.Thinking,
 			Signature:    d.Signature,
+			Citation:     d.Citation,
 			StopReason:   d.StopReason,
 			StopSequence: d.StopSequence,
 		})

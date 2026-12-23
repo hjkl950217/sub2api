@@ -190,7 +190,10 @@ func TestForwardAsChatCompletions_OpenAICompatibleRawUsageGuard(t *testing.T) {
 		model            string
 		upstreamResponse string
 		modelMapping     map[string]any
-		wantGuarded      bool
+		// enveloped 为 true 时上游响应是 Cline 式信封（正文在 data 里），
+		// 用于锁定信封形态下 Grok 计费校验的响应模型回退（cc19-envelope-grok-billing-model）。
+		enveloped   bool
+		wantGuarded bool
 	}{
 		{
 			name:             "Grok response without usage",
@@ -229,6 +232,29 @@ func TestForwardAsChatCompletions_OpenAICompatibleRawUsageGuard(t *testing.T) {
 			upstreamResponse: `{"id":"resp_openai","object":"chat.completion","model":"gpt-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`,
 			wantGuarded:      false,
 		},
+		// FORK-ANCHOR: cc19-envelope-grok-billing-model（二开：信封形态下计费校验的响应模型
+		// 回退取 data.model；只读顶层 model 时这三条的第一条在修复前不拦截）
+		{
+			name:             "enveloped Grok response without usage guarded via data.model",
+			model:            "gpt-5.4",
+			upstreamResponse: `{"id":"resp_enveloped_grok","object":"chat.completion","model":"x-ai/grok-4.5","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`,
+			enveloped:        true,
+			wantGuarded:      true,
+		},
+		{
+			name:             "enveloped Grok response with data.usage passes",
+			model:            "gpt-5.4",
+			upstreamResponse: `{"id":"resp_enveloped_grok_usage","object":"chat.completion","model":"x-ai/grok-4.5","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":3,"total_tokens":12}}`,
+			enveloped:        true,
+			wantGuarded:      false,
+		},
+		{
+			name:             "enveloped non-Grok response without usage remains unchanged",
+			model:            "gpt-5.4",
+			upstreamResponse: `{"id":"resp_enveloped_openai","object":"chat.completion","model":"gpt-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}`,
+			enveloped:        true,
+			wantGuarded:      false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -239,10 +265,14 @@ func TestForwardAsChatCompletions_OpenAICompatibleRawUsageGuard(t *testing.T) {
 			c, _ := gin.CreateTestContext(recorder)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
 
+			upstreamBody := tt.upstreamResponse
+			if tt.enveloped {
+				upstreamBody = clineEnvelope(t, tt.upstreamResponse)
+			}
 			upstream := &httpUpstreamRecorder{resp: &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"application/json"}, "X-Request-Id": []string{"rid-openai-compatible"}},
-				Body:       io.NopCloser(strings.NewReader(tt.upstreamResponse)),
+				Body:       io.NopCloser(strings.NewReader(upstreamBody)),
 			}}
 			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
 			account := rawChatCompletionsTestAccount()

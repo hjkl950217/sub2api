@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 )
@@ -115,8 +116,12 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 					Summary: []ResponsesSummary{{Type: "summary_text", Text: thinkingText}},
 				})
 			}
+			// FORK-ANCHOR: cm-anthropic-responses-text-citations-annotations（二开：text 块
+			// citations 里带 url 的 web_search_result_location 转成 url_citation 注解挂到
+			// output_text part；无 url 的类型与定位不到 cited_text 的跳过）
+			annotations := anthropicTextCitationAnnotations(block.Citations, visibleText)
 			if (claude.IsOpus55(resp.Model) || claude.IsSonnet55(resp.Model) || claude.IsHaiku55(resp.Model) || claude.IsFable52(resp.Model) || claude.IsMythos52(resp.Model)) && visibleText != "" {
-				outputs = append(outputs, ResponsesOutput{Type: "message", ID: generateItemID(), Role: "assistant", Status: "completed", Content: []ResponsesContentPart{{Type: "output_text", Text: visibleText}}})
+				outputs = append(outputs, ResponsesOutput{Type: "message", ID: generateItemID(), Role: "assistant", Status: "completed", Content: []ResponsesContentPart{{Type: "output_text", Text: visibleText, Annotations: annotations}}})
 				continue
 			}
 			if visibleText != "" {
@@ -132,8 +137,9 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 					msgParts = nil
 				}
 				msgParts = append(msgParts, ResponsesContentPart{
-					Type: "output_text",
-					Text: visibleText,
+					Type:        "output_text",
+					Text:        visibleText,
+					Annotations: annotations,
 				})
 			}
 		// FORK-ANCHOR: cm-anthropic-responses-server-tool-use-item（二开：非流式 server_tool_use
@@ -312,6 +318,57 @@ func anthropicStopReasonToResponsesStatus(stopReason string, blocks []AnthropicC
 	}
 }
 
+// FORK-ANCHOR: cm-anthropic-responses-text-citations-annotations（二开：Anthropic citations
+// 条目（citations_delta 的 citation 与 text 块 citations 数组元素同形））
+type anthropicWebSearchCitation struct {
+	Type      string `json:"type"`
+	URL       string `json:"url"`
+	Title     string `json:"title"`
+	CitedText string `json:"cited_text"`
+}
+
+// FORK-ANCHOR: cm-anthropic-responses-text-citations-annotations（二开：非流式 text 块
+// citations → url_citation 注解数组。仅接受带非空 url 的 web_search_result_location；
+// char_location 等无 url 类型、空 cited_text 与正文定位不到的条目跳过。解析失败返回 nil。）
+func anthropicTextCitationAnnotations(raw json.RawMessage, text string) []ResponsesAnnotation {
+	if len(raw) == 0 {
+		return nil
+	}
+	var citations []anthropicWebSearchCitation
+	if err := json.Unmarshal(raw, &citations); err != nil {
+		return nil
+	}
+	var out []ResponsesAnnotation
+	for _, citation := range citations {
+		if annotation, ok := anthropicWebSearchCitationAnnotation(citation, text); ok {
+			out = append(out, annotation)
+		}
+	}
+	return out
+}
+
+// FORK-ANCHOR: cm-anthropic-responses-citations-delta-url-citation（二开：单条 citation →
+// url_citation 注解。偏移按 cited_text 在正文中的位置换算成 rune 偏移（与 gemini grounding
+// 的字节→rune 换算同语义）；类型不符、url 为空、cited_text 为空或定位不到返回 ok=false。）
+func anthropicWebSearchCitationAnnotation(citation anthropicWebSearchCitation, text string) (ResponsesAnnotation, bool) {
+	url := strings.TrimSpace(citation.URL)
+	if citation.Type != "web_search_result_location" || url == "" || citation.CitedText == "" {
+		return ResponsesAnnotation{}, false
+	}
+	byteIdx := strings.Index(text, citation.CitedText)
+	if byteIdx < 0 {
+		return ResponsesAnnotation{}, false
+	}
+	start := utf8.RuneCountInString(text[:byteIdx])
+	return ResponsesAnnotation{
+		Type:       "url_citation",
+		URL:        url,
+		Title:      citation.Title,
+		StartIndex: start,
+		EndIndex:   start + utf8.RuneCountInString(citation.CitedText),
+	}, true
+}
+
 // ---------------------------------------------------------------------------
 // Streaming: AnthropicStreamEvent → []ResponsesStreamEvent (stateful converter)
 // ---------------------------------------------------------------------------
@@ -339,6 +396,12 @@ type AnthropicEventToResponsesState struct {
 	// TextAccum accumulates the current text part so that output_text.done and
 	// content_part.done can carry the full text (deltas carry increments only).
 	TextAccum string
+
+	// FORK-ANCHOR: cm-anthropic-responses-citations-delta-url-citation（二开：累计可见文本，
+	// 供 citations_delta 按 cited_text 定位并计算注解偏移；text 块 content_block_start 重置，
+	// anthToResEmitTextSpan 追加可见 span，守卫改道 reasoning 的部分不计入）
+	visibleText       string
+	visibleTextBuffer *strings.Builder
 
 	// textGuard 把正文里的 <thinking> 等标签内容搬进 reasoning 通道。
 	// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（Anthropic 上游 → Responses 客户端）
@@ -370,6 +433,11 @@ type AnthropicEventToResponsesState struct {
 	// Anthropic stream keeps its exact event sequence.
 	PendingToolInput string
 
+	// FORK-ANCHOR: cm-anthropic-responses-web-search-result-stream-pairing（二开：尚未配对的
+	// web_search_call 项（按到达顺序）。web_search_tool_result 按 tool_use_id 配对后并入
+	// sources 一次性发射；未配对的在 message_stop/finalize 冲刷。）
+	pendingWebSearchCalls []pendingWebSearchCall
+
 	// Outputs accumulates every closed output item so that response.completed
 	// can carry the full output list. The OpenAI SDK's get_final_response()
 	// parses the terminal event's response directly; without this, clients see
@@ -390,6 +458,14 @@ type AnthropicEventToResponsesState struct {
 	cacheCreationInputTokensFromDetails bool
 
 	StopReason string
+}
+
+// FORK-ANCHOR: cm-anthropic-responses-web-search-result-stream-pairing（二开：等待配对的
+// web_search_call 项。Item 是待发射的完整输出项；BlockID 是 server_tool_use 的原始 id
+// （srvtoolu_...），供 web_search_tool_result 的 tool_use_id 配对。）
+type pendingWebSearchCall struct {
+	Item    ResponsesOutput
+	BlockID string
 }
 
 // NewAnthropicEventToResponsesState returns an initialised stream state.
@@ -611,11 +687,27 @@ func FinalizeAnthropicResponsesStream(state *AnthropicEventToResponsesState) []R
 	// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（二开：流结束先释放守卫缓冲，再关当前项）
 	events = append(events, anthToResEmitTextSpans(state, state.textGuard.finish())...)
 	events = append(events, anthToResFlushOpenTextPart(state)...)
+	// FORK-ANCHOR: cm-anthropic-responses-web-search-result-stream-pairing（二开：关当前项前
+	// 冲刷未配对的 web_search_call（无 sources），截断流也保证完整输出项）
+	events = append(events, anthToResFlushPendingWebSearchCalls(state)...)
 	events = append(events, closeCurrentResponsesItem(state)...)
 
 	status, incompleteDetails := anthropicResponsesStreamTerminalState(state.StopReason)
 	events = append(events, makeResponsesCompletedEvent(state, status, incompleteDetails))
 	state.CompletedSent = true
+	return events
+}
+
+// FORK-ANCHOR: cm-anthropic-responses-web-search-result-stream-pairing（二开：按到达顺序冲刷
+// 全部未配对的 web_search_call（无 sources），经 EmitWebSearchCall 发完整生命周期并进入
+// Outputs。message_stop 与 FinalizeAnthropicResponsesStream 共用。）
+func anthToResFlushPendingWebSearchCalls(state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
+	var events []ResponsesStreamEvent
+	for len(state.pendingWebSearchCalls) > 0 {
+		pending := state.pendingWebSearchCalls[0]
+		state.pendingWebSearchCalls = state.pendingWebSearchCalls[1:]
+		events = append(events, state.EmitWebSearchCall(pending.Item)...)
+	}
 	return events
 }
 
@@ -706,6 +798,10 @@ func anthToResHandleContentBlockStart(evt *AnthropicStreamEvent, state *Anthropi
 		//
 		// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard-multi-block（二开：每个 text 块独立判定，重置守卫状态避免后续块首行标签泄露）
 		state.textGuard = ccTextGuard{}
+		// FORK-ANCHOR: cm-anthropic-responses-citations-delta-url-citation（二开：新 text 块起点重置累计可见文本，
+		// citations_delta 的 cited_text 只在本块可见文本内定位）
+		state.visibleText = ""
+		state.visibleTextBuffer = nil
 
 	case "tool_use":
 		// Close previous item if any
@@ -737,6 +833,9 @@ func anthToResHandleContentBlockStart(evt *AnthropicStreamEvent, state *Anthropi
 	// FORK-ANCHOR: cm-anthropic-responses-server-tool-use-item（二开：server_tool_use 块
 	// 映射为 web_search_call 输出项的生命周期事件；仅 legacy web_search 工具名识别，
 	// 其它 server 工具（如 code_execution）忽略不映射。）
+	// FORK-ANCHOR: cm-anthropic-responses-web-search-result-stream-pairing（二开：不再在块起点
+	// 立即发射，先关掉当前项后压入 pendingWebSearchCalls，待 web_search_tool_result 配对后
+	// 一次性发完整生命周期，保证 done 事件带 sources。）
 	case "server_tool_use":
 		if !isLegacyWebSearchToolName(evt.ContentBlock.Name) {
 			return nil
@@ -745,14 +844,50 @@ func anthToResHandleContentBlockStart(evt *AnthropicStreamEvent, state *Anthropi
 		if len(evt.ContentBlock.Input) > 0 {
 			_ = json.Unmarshal(evt.ContentBlock.Input, &inputMap)
 		}
-		events = append(events, state.EmitWebSearchCall(ResponsesOutput{
-			Type: "web_search_call",
-			ID:   legacyWebSearchCallID(evt.ContentBlock.ID, state.OutputIndex),
-			Action: &WebSearchAction{
-				Type:  "search",
-				Query: legacyWebSearchQuery(inputMap),
+		events = append(events, closeCurrentResponsesItem(state)...)
+		state.pendingWebSearchCalls = append(state.pendingWebSearchCalls, pendingWebSearchCall{
+			BlockID: evt.ContentBlock.ID,
+			Item: ResponsesOutput{
+				Type: "web_search_call",
+				ID:   legacyWebSearchCallID(evt.ContentBlock.ID, state.OutputIndex),
+				Action: &WebSearchAction{
+					Type:  "search",
+					Query: legacyWebSearchQuery(inputMap),
+				},
 			},
-		})...)
+		})
+
+	// FORK-ANCHOR: cm-anthropic-responses-web-search-result-stream-pairing（二开：
+	// web_search_tool_result 与 pending 的 web_search_call 按 tool_use_id 配对，结果列表
+	// 压成 sources 后一次性发完整生命周期；ToolUseID 为空或未匹配到取最近一个 pending；
+	// 孤儿结果（无 pending）忽略；content 是错误对象时 sources 为空、item 照常发出。）
+	case "web_search_tool_result":
+		var contentRaw any
+		if len(evt.ContentBlock.Content) > 0 {
+			_ = json.Unmarshal(evt.ContentBlock.Content, &contentRaw)
+		}
+		sources := legacyWebSearchSources(contentRaw)
+		match := -1
+		if evt.ContentBlock.ToolUseID != "" {
+			for i := range state.pendingWebSearchCalls {
+				if state.pendingWebSearchCalls[i].BlockID == evt.ContentBlock.ToolUseID {
+					match = i
+					break
+				}
+			}
+		}
+		if match < 0 && len(state.pendingWebSearchCalls) > 0 {
+			match = len(state.pendingWebSearchCalls) - 1
+		}
+		if match < 0 {
+			return nil
+		}
+		pending := state.pendingWebSearchCalls[match]
+		state.pendingWebSearchCalls = append(state.pendingWebSearchCalls[:match], state.pendingWebSearchCalls[match+1:]...)
+		if sources != nil && pending.Item.Action != nil {
+			pending.Item.Action.Sources = sources
+		}
+		return state.EmitWebSearchCall(pending.Item)
 	}
 
 	return events
@@ -803,13 +938,25 @@ func anthToResHandleContentBlockDelta(evt *AnthropicStreamEvent, state *Anthropi
 		// FORK-ANCHOR: thinking-signature-envelope-wide-gating（二开：不再按模型丢弃签名，空签名 delta 不会改变当前值）
 		state.CurrentThinking.Signature = appendStreamString(&state.currentSignatureBuffer, state.CurrentThinking.Signature, evt.Delta.Signature)
 		return nil
-	}
 
-	// FORK-ANCHOR: cm-anthropic-responses-citations-delta-not-modeled（二开：citations_delta
-	// 本轮不建模。原因：AnthropicDelta 没有 citations 字段，加字段要同步改该类型的
-	// 自定义 MarshalJSON（StopSequencePresent 的特例逻辑在那里），且 citations_delta
-	// 的 JSON 形态未实测；丢弃该 delta 不影响文本与工具流，引用信息经非流式
-	// annotation 路径（AppendTextAnnotations）另有承载。待实测 JSON 形态后再决定。）
+	// FORK-ANCHOR: cm-anthropic-responses-citations-delta-url-citation（二开：citations_delta
+	// 携带 web_search_result_location 引用，在累计可见文本中定位 cited_text 后转成
+	// url_citation 注解经 AppendTextAnnotations 发射；char_location 等无 url 类型、
+	// 定位不到（含 cited_text 为空）的跳过，不影响文本与工具流。）
+	case "citations_delta":
+		if len(evt.Delta.Citation) == 0 {
+			return nil
+		}
+		var citation anthropicWebSearchCitation
+		if err := json.Unmarshal(evt.Delta.Citation, &citation); err != nil {
+			return nil
+		}
+		annotation, ok := anthropicWebSearchCitationAnnotation(citation, state.visibleText)
+		if !ok {
+			return nil
+		}
+		return state.AppendTextAnnotations([]ResponsesAnnotation{annotation})
+	}
 
 	return nil
 }
@@ -930,6 +1077,9 @@ func anthToResEmitTextSpan(state *AnthropicEventToResponsesState, text string) [
 	}
 
 	state.TextAccum = appendStreamString(&state.textAccumBuffer, state.TextAccum, text)
+	// FORK-ANCHOR: cm-anthropic-responses-citations-delta-url-citation（二开：累计可见文本供
+	// citations_delta 定位 cited_text；守卫改道 reasoning 的 span 不经过本函数，天然不计入）
+	state.visibleText = appendStreamString(&state.visibleTextBuffer, state.visibleText, text)
 	return append(events, makeResponsesEvent(state, "response.output_text.delta", &ResponsesStreamEvent{
 		OutputIndex:  state.OutputIndex,
 		ContentIndex: state.ContentIndex,
@@ -1091,6 +1241,9 @@ func anthToResHandleMessageStop(state *AnthropicEventToResponsesState) []Respons
 	// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（二开：流结束先释放守卫缓冲，再关当前项）
 	events = append(events, anthToResEmitTextSpans(state, state.textGuard.finish())...)
 	events = append(events, anthToResFlushOpenTextPart(state)...)
+	// FORK-ANCHOR: cm-anthropic-responses-web-search-result-stream-pairing（二开：关当前项前
+	// 冲刷未配对的 web_search_call（无 sources），保证截断流也有完整输出项）
+	events = append(events, anthToResFlushPendingWebSearchCalls(state)...)
 	events = append(events, closeCurrentResponsesItem(state)...)
 
 	status, incompleteDetails := anthropicResponsesStreamTerminalState(state.StopReason)

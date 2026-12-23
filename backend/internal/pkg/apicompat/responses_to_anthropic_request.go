@@ -135,6 +135,13 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 		}
 		// FORK-ANCHOR: opus55-adaptive-sampling-validation（二开：Opus 5.5 与 Fable/Mythos 5.2
 		// 一样拒绝非默认 temperature/top_p；adaptive 分支提前 return 绕过了通用裁剪，这里补齐校验）
+		// 判定依据：仓库内没有 Opus 5.5 专属官方依据，规则按分组推定，仓库内直接依据仅
+		// claude.RejectsTemperature（internal/pkg/claude/sampling.go:11），且它只覆盖
+		// temperature。Anthropic 模型迁移参考：Opus 4.7/4.8/5 世系不再接受采样参数
+		// （带任何 temperature/top_p/top_k 返回 400），Opus 5.5 继承该面；且 sub2api
+		// 默认 anthropic-version 为 2026-10-21（claude.DefaultAPIVersion，
+		// internal/pkg/claude/constants.go:7），该版本起任何模型带采样参数都可能 400。
+		// 待实测：显式默认值 temperature=1/top_p=0.99 与 top_p=1.0 是否被上游 400。
 		if isHaiku55 || isFableOrMythos52 || isOpus55 {
 			if req.Temperature != nil && *req.Temperature != 1 {
 				return nil, fmt.Errorf("%s does not support non-default temperature", req.Model)

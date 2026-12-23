@@ -40,9 +40,49 @@ func serverToolUseStreamEvents(t *testing.T, blockInput json.RawMessage, partial
 	return all
 }
 
-// 流式 server_tool_use（web_search）→ 发出 web_search_call 生命周期事件并进入 Outputs。
+// 流式 server_tool_use（web_search）→ 块起点不再立即发生命周期（C-M-13 配对改造：
+// 先压入 pending），web_search_tool_result 到达后才发完整生命周期，done 项带配对到的 sources。
 func TestAnthropicToResponses_StreamServerToolUseEmitsWebSearchCall(t *testing.T) {
-	events := serverToolUseStreamEvents(t, json.RawMessage(`{"query":"weather in paris"}`), nil)
+	state := NewAnthropicEventToResponsesState()
+	var events []ResponsesStreamEvent
+	feed := func(evt *AnthropicStreamEvent) {
+		events = append(events, AnthropicEventToResponsesEvents(evt, state)...)
+	}
+
+	feed(&AnthropicStreamEvent{
+		Type:    "message_start",
+		Message: &AnthropicResponse{ID: "msg_srv", Model: "claude-sonnet-4-5"},
+	})
+	feed(&AnthropicStreamEvent{
+		Type: "content_block_start",
+		ContentBlock: &AnthropicContentBlock{
+			Type:  "server_tool_use",
+			ID:    "srvtoolu_01",
+			Name:  "web_search",
+			Input: json.RawMessage(`{"query":"weather in paris"}`),
+		},
+	})
+	// 块起点到 content_block_stop 之间不得出现 web_search_call 生命周期事件。
+	for _, e := range events {
+		switch e.Type {
+		case "response.web_search_call.in_progress", "response.web_search_call.searching", "response.web_search_call.completed":
+			t.Fatalf("server_tool_use 块起点不得立即发射 web_search_call 生命周期: %v", e)
+		}
+	}
+	feed(&AnthropicStreamEvent{Type: "content_block_stop"})
+	require.NotEmpty(t, events, "前置事件不应为空")
+
+	// web_search_tool_result 到达后才发射完整生命周期。
+	feed(&AnthropicStreamEvent{
+		Type: "content_block_start",
+		ContentBlock: &AnthropicContentBlock{
+			Type:      "web_search_tool_result",
+			ToolUseID: "srvtoolu_01",
+			Content:   json.RawMessage(`[{"type":"web_search_result","url":"https://example.com","title":"Example"}]`),
+		},
+	})
+	feed(&AnthropicStreamEvent{Type: "content_block_stop"})
+	feed(&AnthropicStreamEvent{Type: "message_stop"})
 
 	var sawLifecycle, sawOutputItemDone bool
 	for _, e := range events {
@@ -55,10 +95,15 @@ func TestAnthropicToResponses_StreamServerToolUseEmitsWebSearchCall(t *testing.T
 				require.NotNil(t, e.Item.Action)
 				require.Equal(t, "search", e.Item.Action.Type)
 				require.Equal(t, "weather in paris", e.Item.Action.Query)
+				require.NotEmpty(t, e.Item.Action.Sources, "配对后 done 项应带 sources")
+				var sources []map[string]any
+				require.NoError(t, json.Unmarshal(e.Item.Action.Sources, &sources))
+				require.Len(t, sources, 1)
+				require.Equal(t, "https://example.com", sources[0]["url"])
 			}
 		}
 	}
-	require.True(t, sawLifecycle, "缺少 web_search_call 生命周期事件: %v", events)
+	require.True(t, sawLifecycle, "result 到达后缺少 web_search_call 生命周期事件: %v", events)
 	require.True(t, sawOutputItemDone, "缺少 web_search_call output_item.done")
 }
 

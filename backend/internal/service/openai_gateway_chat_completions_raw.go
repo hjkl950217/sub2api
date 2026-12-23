@@ -1250,9 +1250,13 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 			zap.Int64("account_id", accountID),
 		)
 	}
-	// 已知限制：responseModel 只读顶层 model，Cline 式信封下取空串，Grok 计费校验
-	// 因此拿不到上游回显模型（信封响应本批不修）。留待后续单独处理。
-	responseModel := gjson.GetBytes(respBody, "model").String()
+	// FORK-ANCHOR: cc19-envelope-grok-billing-model（二开：信封形态下 Grok 计费校验的响应模型回退取解包后 payload 的 model）
+	// responseModel 顶层取 model；Cline 式信封回退到解包后 payload（即 data.model）里的 model，
+	// 与观察/usage 提取同源，否则 Grok 计费校验拿不到上游回显模型。
+	responseModel := firstNonEmpty(
+		gjson.GetBytes(respBody, "model").String(),
+		gjson.GetBytes(payload, "model").String(),
+	)
 	if requiresBillableGrokChatUsage(account, billingModel, upstreamModel, responseModel) && !hasBillableGrokChatUsage(usage) {
 		upstreamRequestID := firstNonEmpty(requestID, resp.Header.Get("xai-request-id"))
 		return nil, newGrokMissingUsageFailoverError(c, account, upstreamRequestID)
