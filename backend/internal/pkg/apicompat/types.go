@@ -783,9 +783,16 @@ type ResponsesSummary struct {
 
 // ResponsesUsage holds token counts in Responses API format.
 type ResponsesUsage struct {
-	InputTokens              int `json:"input_tokens"`
-	OutputTokens             int `json:"output_tokens"`
-	TotalTokens              int `json:"total_tokens"`
+	InputTokens  int `json:"input_tokens"`
+	OutputTokens int `json:"output_tokens"`
+	TotalTokens  int `json:"total_tokens"`
+	// FORK-ANCHOR: rm-low-cache-creation-usage-note（二开：非 OpenAI Responses 标准字段，
+	// 为链式网关与 R→C/M→R 内部转换保留）
+	//
+	// 严格校验 unknown 字段的客户端可能拒收，但直接删除会断链式场景的缓存写入量传递：
+	// R→C 写 prompt_tokens_details.cache_creation_tokens（responses_to_chatcompletions.go）、
+	// M→R 参与 input_tokens 回算（responses_to_anthropic.go）、池转发读取（handler/
+	// composite_pool_attempt_policy.go）。移除需先迁移这三处消费方，属独立改动。
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
 
 	// Optional detailed breakdown

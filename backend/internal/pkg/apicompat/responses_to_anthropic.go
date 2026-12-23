@@ -398,7 +398,9 @@ func FinalizeResponsesAnthropicStream(state *ResponsesEventToAnthropicState) []A
 
 	var events []AnthropicStreamEvent
 	// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（流结束释放守卫缓冲）
-	events = append(events, resToAnthEmitSpans(state.textGuard.finish(), responsesTextPart{}, state)...)
+	// FORK-ANCHOR: mtr-low-boundary-release-untracked（二开：N2 — 边界释放改走不记
+	// textByPart 的释放助手，避免把片段记到空 part {0,0} 污染 done 对账）
+	events = append(events, resToAnthReleaseGuardHeld(state)...)
 	events = append(events, closeCurrentBlock(state)...)
 
 	stopReason := "end_turn"
@@ -500,7 +502,9 @@ func resToAnthHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesE
 		var events []AnthropicStreamEvent
 		// FORK-ANCHOR: mtr-tag-guard-finish-on-block-boundary（二开：工具调用/新块边界先收尾标签
 		// 守卫并重置 mode，否则工具调用后的新文本块行首思考标签不会被拦截；对齐 CC 直桥）
-		events = append(events, resToAnthEmitSpans(state.textGuard.finish(), responsesTextPart{}, state)...)
+		// FORK-ANCHOR: mtr-low-boundary-release-untracked（二开：N2 — 边界释放不记 textByPart，
+		// 片段属于哪个 part 无法确定，记入任何 part 都会污染该 part 的 done 对账）
+		events = append(events, resToAnthReleaseGuardHeld(state)...)
 		events = append(events, closeCurrentBlock(state)...)
 
 		idx := state.ContentBlockIndex
@@ -533,7 +537,9 @@ func resToAnthHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesE
 		var events []AnthropicStreamEvent
 		// FORK-ANCHOR: mtr-tag-guard-finish-on-block-boundary（二开：工具调用/新块边界先收尾标签
 		// 守卫并重置 mode，否则工具调用后的新文本块行首思考标签不会被拦截；对齐 CC 直桥）
-		events = append(events, resToAnthEmitSpans(state.textGuard.finish(), responsesTextPart{}, state)...)
+		// FORK-ANCHOR: mtr-low-boundary-release-untracked（二开：N2 — 边界释放不记 textByPart，
+		// 片段属于哪个 part 无法确定，记入任何 part 都会污染该 part 的 done 对账）
+		events = append(events, resToAnthReleaseGuardHeld(state)...)
 		events = append(events, closeCurrentBlock(state)...)
 
 		idx := state.ContentBlockIndex
@@ -557,7 +563,14 @@ func resToAnthHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesE
 		return events
 
 	case "message":
-		return nil
+		// FORK-ANCHOR: mtr-low-message-item-boundary（二开：N3 — 新的 message 项是新的文本边界：
+		// 先释放守卫滞留缓冲（否则首条 message 正文判 Inactive 后，第二条 message 的行首
+		// 思考标签会原样泄露进可见正文），再关闭当前块，使新 message 的正文独立成块、
+		// 由全新守卫状态路由）
+		var events []AnthropicStreamEvent
+		events = append(events, resToAnthReleaseGuardHeld(state)...)
+		events = append(events, closeCurrentBlock(state)...)
+		return events
 	}
 
 	return nil
@@ -645,35 +658,11 @@ func resToAnthEmitPlainText(text string, part responsesTextPart, state *Response
 		return nil
 	}
 
-	var events []AnthropicStreamEvent
-
-	if !state.ContentBlockOpen || state.CurrentBlockType != "text" {
-		events = append(events, closeCurrentBlock(state)...)
-
-		idx := state.ContentBlockIndex
-		state.ContentBlockOpen = true
-		state.CurrentBlockType = "text"
-
-		events = append(events, AnthropicStreamEvent{
-			Type:  "content_block_start",
-			Index: &idx,
-			ContentBlock: &AnthropicContentBlock{
-				Type: "text",
-				Text: "",
-			},
-		})
-	}
-
-	delivered, ok := state.textByPart[part]
-	if !ok {
-		delivered = &strings.Builder{}
-		state.textByPart[part] = delivered
-	}
-	_, _ = delivered.WriteString(text)
-	state.textDelivered = true
+	events := resToAnthEnsureTextBlock(state)
+	resToAnthTrackDeliveredText(part, text, state)
 
 	idx := state.ContentBlockIndex
-	events = append(events, AnthropicStreamEvent{
+	return append(events, AnthropicStreamEvent{
 		Type:  "content_block_delta",
 		Index: &idx,
 		Delta: &AnthropicDelta{
@@ -681,12 +670,114 @@ func resToAnthEmitPlainText(text string, part responsesTextPart, state *Response
 			Text: text,
 		},
 	})
+}
+
+// resToAnthEnsureTextBlock 保证 text 块处于打开状态，否则先关闭当前块再开新块。
+// FORK-ANCHOR: mtr-low-emit-plaintext-refactor（二开：开块逻辑抽出，供记录与不记录
+// textByPart 的两条正文写出路径共用）
+func resToAnthEnsureTextBlock(state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
+	if state.ContentBlockOpen && state.CurrentBlockType == "text" {
+		return nil
+	}
+
+	var events []AnthropicStreamEvent
+	events = append(events, closeCurrentBlock(state)...)
+
+	idx := state.ContentBlockIndex
+	state.ContentBlockOpen = true
+	state.CurrentBlockType = "text"
+
+	return append(events, AnthropicStreamEvent{
+		Type:  "content_block_start",
+		Index: &idx,
+		ContentBlock: &AnthropicContentBlock{
+			Type: "text",
+			Text: "",
+		},
+	})
+}
+
+// resToAnthTrackDeliveredText 按 part 记录已写出的可见正文，供 done/终止载荷对账。
+func resToAnthTrackDeliveredText(part responsesTextPart, text string, state *ResponsesEventToAnthropicState) {
+	delivered, ok := state.textByPart[part]
+	if !ok {
+		delivered = &strings.Builder{}
+		state.textByPart[part] = delivered
+	}
+	_, _ = delivered.WriteString(text)
+	state.textDelivered = true
+}
+
+// resToAnthEmitPlainTextUntracked 写出可见正文但不记 textByPart、不置 textDelivered。
+// FORK-ANCHOR: mtr-low-release-untracked-text（二开：N2 — 边界释放的片段无法归属到任何
+// output_text part，记入任何 part（旧实现记到空 part {0,0}）都会让该 part 的 done 对账
+// 拿到被污染的已发前缀：多 part 交错时 done 恢复会从中段切片、产出无法路由的尾巴，或
+// 吞掉本应恢复的后缀；不记录使各 part 的 done 对账把权威载荷当全文重新路由）
+func resToAnthEmitPlainTextUntracked(text string, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
+	if text == "" {
+		return nil
+	}
+
+	events := resToAnthEnsureTextBlock(state)
+
+	idx := state.ContentBlockIndex
+	return append(events, AnthropicStreamEvent{
+		Type:  "content_block_delta",
+		Index: &idx,
+		Delta: &AnthropicDelta{
+			Type: "text_delta",
+			Text: text,
+		},
+	})
+}
+
+// FORK-ANCHOR: mtr-low-guard-held-helper（二开：MR-02 — 标签守卫扣住未发出的正文
+// （行首空白缓冲 + 未决缓冲），与 finish() 会发出的内容同源但不发出）
+func resToAnthGuardHeld(state *ResponsesEventToAnthropicState) string {
+	return string(state.textGuard.linePrefix) + string(state.textGuard.pending)
+}
+
+// FORK-ANCHOR: mtr-low-guard-silent-reset（二开：MR-02 — 静默清空守卫滞留缓冲并复位回
+// Deciding，不向客户端发出任何片段；仅当滞留片段被权威 done/终止载荷覆盖时使用，
+// 片段内容由载荷重新喂入，不丢不重）
+func resToAnthResetGuard(state *ResponsesEventToAnthropicState) {
+	g := &state.textGuard
+	g.pending = g.pending[:0]
+	g.linePrefix = g.linePrefix[:0]
+	g.mode = ccTextGuardDeciding
+	g.inThinking = false
+	g.thinkingTag = ""
+	g.atLineStart = true
+	g.inFence = false
+}
+
+// FORK-ANCHOR: mtr-low-release-guard-helper（二开：N1/N2 — 在块边界与 done 点释放标签
+// 守卫的滞留缓冲：片段照发客户端（未闭合标签内的内容归 thinking，普通文本归 text），
+// 但可见片段不记 textByPart、不置 textDelivered，避免污染各 part 的 done 对账）
+func resToAnthReleaseGuardHeld(state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
+	spans := state.textGuard.finish()
+	var events []AnthropicStreamEvent
+	for _, span := range spans {
+		if span.Text == "" {
+			continue
+		}
+		if span.Kind == ccTextSpanThinking {
+			events = append(events, resToAnthEmitThinkingText(span.Text, state)...)
+			continue
+		}
+		events = append(events, resToAnthEmitPlainTextUntracked(span.Text, state)...)
+	}
 	return events
 }
 
 // resToAnthRecoverText emits the tail of a finished text payload that never
 // reached the client. Streamed text cannot be recalled, so a payload that does
 // not extend what was already delivered is left alone.
+//
+// FORK-ANCHOR: mtr-low-recover-reconcile-guard（二开：MR-02 — done 载荷重喂前先对账
+// 标签守卫的滞留缓冲：滞留片段是载荷延续的前缀时静默清空守卫，让权威载荷从头重新
+// 路由（片段既不与载荷拼接出标签垃圾，也不被重复发出）；不是前缀时按边界语义释放
+// 片段（不记 textByPart，不污染对账），再按原已发前缀对账）
 func resToAnthRecoverText(text string, part responsesTextPart, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
 	builder, known := state.textByPart[part]
 	if !known && state.textDelivered {
@@ -697,14 +788,24 @@ func resToAnthRecoverText(text string, part responsesTextPart, state *ResponsesE
 		return nil
 	}
 
-	var delivered string
+	held := resToAnthGuardHeld(state)
+	delivered := ""
 	if known {
 		delivered = builder.String()
 	}
-	if text == delivered || !strings.HasPrefix(text, delivered) {
-		return nil
+	var guardEvents []AnthropicStreamEvent
+	if held != "" {
+		if strings.HasPrefix(text, delivered) && strings.HasPrefix(text[len(delivered):], held) {
+			resToAnthResetGuard(state)
+		} else {
+			guardEvents = append(guardEvents, resToAnthReleaseGuardHeld(state)...)
+		}
 	}
-	return resToAnthEmitText(text[len(delivered):], part, state)
+
+	if text == delivered || !strings.HasPrefix(text, delivered) {
+		return guardEvents
+	}
+	return append(guardEvents, resToAnthEmitText(text[len(delivered):], part, state)...)
 }
 
 // resToAnthHandleTextDone recovers text that upstream carried only on the done
@@ -846,10 +947,17 @@ func resToAnthHandleReasoningDelta(evt *ResponsesStreamEvent, state *ResponsesEv
 }
 
 func resToAnthHandleBlockDone(state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	if !state.ContentBlockOpen {
-		return nil
+	// FORK-ANCHOR: mtr-low-block-done-release-guard（二开：N1 — refusal.done 等 done 类
+	// 关块点先释放守卫滞留缓冲再关块，滞留不跨块边界；消息已终止时不释放，避免
+	// message_stop 之后再出内容）
+	var events []AnthropicStreamEvent
+	if !state.MessageStopSent {
+		events = append(events, resToAnthReleaseGuardHeld(state)...)
 	}
-	return closeCurrentBlock(state)
+	if !state.ContentBlockOpen {
+		return events
+	}
+	return append(events, closeCurrentBlock(state)...)
 }
 
 func resToAnthHandleOutputItemDone(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
@@ -858,12 +966,15 @@ func resToAnthHandleOutputItemDone(evt *ResponsesStreamEvent, state *ResponsesEv
 	}
 
 	// Handle web_search_call → synthesize server_tool_use + web_search_tool_result blocks.
+	// FORK-ANCHOR: mtr-low-item-done-release-guard（二开：N1 — done 类关块点先释放守卫
+	// 滞留缓冲再关块，滞留不跨块边界；reasoning 延后关闭分支不释放，避免关掉等待
+	// 终止签名回填的 thinking 块）
 	if evt.Item.Type == "web_search_call" && evt.Item.Status == "completed" {
-		return resToAnthHandleWebSearchDone(evt, state)
+		return append(resToAnthReleaseGuardHeld(state), resToAnthHandleWebSearchDone(evt, state)...)
 	}
 	// The native tool_search_call carries its arguments only on done.
 	if evt.Item.Type == "tool_search_call" {
-		return resToAnthHandleToolSearchDone(evt, state)
+		return append(resToAnthReleaseGuardHeld(state), resToAnthHandleToolSearchDone(evt, state)...)
 	}
 
 	// Capture encrypted_content on reasoning item done (often only present here).
@@ -884,6 +995,9 @@ func resToAnthHandleOutputItemDone(evt *ResponsesStreamEvent, state *ResponsesEv
 	if evt.Item.Type == "function_call" || evt.Item.Type == "custom_tool_call" {
 		events = append(events, resToAnthBackfillToolArgsOnItemDone(evt, state)...)
 	}
+	// FORK-ANCHOR: mtr-low-item-done-release-guard（二开：N1 — 通用关块路径先释放守卫
+	// 滞留缓冲再关块；释放放在参数回填之后，避免释放开关块打断回填）
+	events = append(events, resToAnthReleaseGuardHeld(state)...)
 	if state.ContentBlockOpen {
 		events = append(events, closeCurrentBlock(state)...)
 	}
@@ -1013,7 +1127,9 @@ func resToAnthRecoverTerminalText(evt *ResponsesStreamEvent, state *ResponsesEve
 		return nil
 	}
 
+	held := resToAnthGuardHeld(state)
 	var events []AnthropicStreamEvent
+	reconciled := false
 	for outputIndex, item := range evt.Response.Output {
 		if item.Type != "message" {
 			continue
@@ -1023,6 +1139,17 @@ func resToAnthRecoverTerminalText(evt *ResponsesStreamEvent, state *ResponsesEve
 				continue
 			}
 			part := responsesTextPart{OutputIndex: outputIndex, ContentIndex: contentIndex}
+			// FORK-ANCHOR: mtr-low-recover-reconcile-guard（二开：MR-02 — 终止载荷同样在
+			// 重喂前对账守卫滞留缓冲：片段是首个文本载荷的前缀时静默清空守卫让载荷
+			// 重新路由，否则按边界语义释放片段）
+			if !reconciled && held != "" {
+				reconciled = true
+				if strings.HasPrefix(content.Text, held) {
+					resToAnthResetGuard(state)
+				} else {
+					events = append(events, resToAnthReleaseGuardHeld(state)...)
+				}
+			}
 			events = append(events, resToAnthEmitText(content.Text, part, state)...)
 		}
 	}
@@ -1043,6 +1170,13 @@ func resToAnthHandleCompleted(evt *ResponsesStreamEvent, state *ResponsesEventTo
 	var events []AnthropicStreamEvent
 	events = append(events, closeCurrentBlock(state)...)
 	events = append(events, resToAnthRecoverTerminalText(evt, state)...)
+	// FORK-ANCHOR: mtr-low-completed-release-guard（二开：MR-02/N1 — 终止恢复之后仍滞留的
+	// 守卫缓冲必须在消息结束前释放：Finalize 在 message_stop 之后不再做事，滞留片段
+	// 否则会永远到不了客户端（丢失）；释放可能开块，开出的块随后关闭）
+	if heldEvents := resToAnthReleaseGuardHeld(state); len(heldEvents) > 0 {
+		events = append(events, heldEvents...)
+		events = append(events, closeCurrentBlock(state)...)
+	}
 
 	stopReason := "end_turn"
 	if evt.Usage != nil {

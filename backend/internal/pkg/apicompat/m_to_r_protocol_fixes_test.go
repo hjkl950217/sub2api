@@ -81,6 +81,9 @@ func TestMToR_SynthesizesMessageStartWhenCreatedMissing(t *testing.T) {
 	require.NotNil(t, msg)
 	require.Equal(t, "message", msg.Type)
 	require.Equal(t, "assistant", msg.Role)
+	// FORK-ANCHOR: mtr-low-message-start-id-assert（二开：MR-05 锁定 message_start.message.id 非空）
+	require.NotEmpty(t, strings.TrimSpace(msg.ID), "message_start.message.id 必须非空")
+	require.True(t, strings.HasPrefix(msg.ID, "resp_"), "合成 id 应与 Responses 侧同源: %q", msg.ID)
 	require.Nil(t, msg.StopReason, "message_start 的 stop_reason 必须为 null")
 	require.NotNil(t, msg.Content)
 	require.Empty(t, msg.Content)

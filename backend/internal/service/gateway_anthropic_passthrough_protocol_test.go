@@ -213,3 +213,51 @@ func TestNormalizeAnthropicPassthroughResponseBody_UsesConsistentXMLGrammar(t *t
 	require.Len(t, gjson.GetBytes(normalized, "content").Array(), 1)
 	require.Equal(t, "tool_use", gjson.GetBytes(normalized, "content.0.type").String())
 }
+
+// ---------------------------------------------------------------------------
+// MM-05：raw-only tool_use（stop_reason=tool_use 且无结构化 tool_use 块）直接判协议错误。
+// 规则矩阵锁定现状：守卫上线前这类响应直接透传；现在流式回 event: error 帧、
+// 非流式按 502 UpstreamFailoverError 换号。是否改为「当正文透传」需产品裁决。
+// ---------------------------------------------------------------------------
+
+// 流式：message_delta stop_reason=tool_use 且无结构化 tool_use 块时，
+// 已 defer 的 raw 候选被丢弃，客户端收到协议错误帧，函数返回守卫错误。
+func TestAnthropicPassthroughProtocolGuard_RawOnlyToolUseStopReasonFailsStreaming(t *testing.T) {
+	result, body, err := runAnthropicPassthroughProtocolFixture(
+		t,
+		anthropicPassthroughProtocolFixture("", "tool_use", false),
+	)
+
+	require.Error(t, err)
+	require.ErrorContains(t, err, "malformed tool-call protocol")
+	require.NotNil(t, result)
+	require.Contains(t, body, "event: error")
+	require.Contains(t, body, "protocol_error")
+	require.Contains(t, body, "Upstream returned malformed tool-call content")
+	// raw 候选在协议错误处被 resolveDeferred(true) 丢弃，客户端只看到标记前的正文。
+	require.Equal(t, "Running.\n", anthropicPassthroughTextDeltas(body))
+}
+
+// 非流式：同样的响应体经 normalizeAnthropicPassthroughResponseBody 判协议错误，
+// 转 502 UpstreamFailoverError 交给上层换号。
+func TestGatewayService_AnthropicAPIKeyPassthrough_RawOnlyToolUseNonStreamingFailover(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	parameterClose := "</" + "parameter>"
+	rawInvoke := "<invoke name=\\\"Bash\\\"><parameter name=\\\"command\\\">printf test" + parameterClose + "</invoke>"
+	respBody := `{"id":"msg_raw","type":"message","role":"assistant","content":[{"type":"text","text":"Running. ` + rawInvoke + `"}],"stop_reason":"tool_use","usage":{"input_tokens":5,"output_tokens":3}}`
+	svc := &GatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}}
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(respBody)),
+	}
+	result, err := svc.handleNonStreamingResponseAnthropicAPIKeyPassthrough(context.Background(), resp, c, &Account{ID: 2})
+	require.Nil(t, result)
+	var failover *UpstreamFailoverError
+	require.ErrorAs(t, err, &failover)
+	require.Equal(t, http.StatusBadGateway, failover.StatusCode)
+	require.Contains(t, string(failover.ResponseBody), "protocol_error")
+}

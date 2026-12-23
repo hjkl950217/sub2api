@@ -40,9 +40,18 @@ func normalizeOpenAIResponsesLegacyIngressValidated(cfg *config.Config, body []b
 // FORK-ANCHOR: legacy-messages-handler-precheck-defer（二开：handler 预校验前识别 legacy
 // messages 请求；这类请求的 previous_response_id 会在服务层归一化时删除，原生 input 中的
 // function_call_output 也可能与 messages 历史配对，强校验要等归一化之后再做）
+// FORK-ANCHOR: rr-low-prompt-branch-precheck（二开：prompt 字符串分支的归一化同样删除
+// previous_response_id，识别口径覆盖到该形态，与 messages 分支一致）
 func OpenAIResponsesLegacyMessagesRequest(body []byte) bool {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return false
+	}
+	// FORK-ANCHOR: rr-low-prompt-branch-precheck（二开：prompt 为字符串别名时归一化必定删除
+	// previous_response_id（openai_responses_ingress_compat.go 的 prompt 分支），与 messages
+	// 无原生 input 分支同口径跳过归属强校验；prompt 为对象等其它形状时归一化保留该字段，
+	// 不在此列）
+	if prompt := gjson.GetBytes(body, "prompt"); prompt.Type == gjson.String {
+		return true
 	}
 	messages := gjson.GetBytes(body, "messages")
 	if !messages.IsArray() || len(messages.Array()) == 0 {
@@ -293,9 +302,11 @@ func convertLegacyResponsesMessages(cfg *config.Config, mappedModel string, body
 	}
 	converted.hasWebSearchOptions = legacyWebSearchOptionsPresent(rawRequest["web_search_options"])
 
-	converted.hasChatTools = hasChatStyleTools(rawRequest) || rawRequest["functions"] != nil
-	if converted.hasChatTools && len(responsesRequest.Tools) > 0 {
-		converted.tools = responsesRequest.Tools
+	// FORK-ANCHOR: rr-low-mixed-tools-per-item（二开：混合 tools 按项合并——Chat 形状项原位
+	// 替换为转换结果，原生 custom/namespace/file_search 等项原位保留，不再整段替换）
+	if merged, mergedOK := apicompat.ConvertChatToolsToResponsesMerged(rawRequest["tools"], chatRequest.Functions); mergedOK {
+		converted.tools = merged
+		converted.hasChatTools = true
 	}
 	converted.hasChatToolChoice = hasChatStyleToolChoice(rawRequest) || rawRequest["function_call"] != nil
 	if converted.hasChatToolChoice && len(responsesRequest.ToolChoice) > 0 {
@@ -362,20 +373,6 @@ func mergeLegacyPromptInput(promptText string, nativeInput any) any {
 	default:
 		return nativeInput
 	}
-}
-
-func hasChatStyleTools(request map[string]any) bool {
-	tools, ok := request["tools"].([]any)
-	if !ok {
-		return false
-	}
-	for _, rawTool := range tools {
-		tool, _ := rawTool.(map[string]any)
-		if _, ok := tool["function"].(map[string]any); ok {
-			return true
-		}
-	}
-	return false
 }
 
 func hasChatStyleToolChoice(request map[string]any) bool {
@@ -446,10 +443,12 @@ func applyLegacyResponsesNonMessagesTopLevelFields(cfg *config.Config, model str
 		textObject["format"] = converted.Text.Format
 		request["text"] = textObject
 	}
-	hasChatTools := hasChatStyleTools(request) || request["functions"] != nil
-	if hasChatTools && len(converted.Tools) > 0 {
-		request["tools"] = converted.Tools
-	} else if legacyWebSearchOptionsPresent(request["web_search_options"]) {
+	// FORK-ANCHOR: rr-low-mixed-tools-per-item（二开：非 messages 分支同样按项合并混合 tools，
+	// 原生工具项不再被 Chat 转换结果整段覆盖）
+	if merged, mergedOK := apicompat.ConvertChatToolsToResponsesMerged(request["tools"], chatRequest.Functions); mergedOK {
+		request["tools"] = merged
+	}
+	if legacyWebSearchOptionsPresent(request["web_search_options"]) {
 		request["tools"] = appendLegacyWebSearchTool(request["tools"])
 	}
 	if hasChatStyleToolChoice(request) || request["function_call"] != nil {
@@ -488,8 +487,11 @@ func applyLegacyResponsesTopLevelFields(request map[string]any, legacy converted
 	}
 	if legacy.hasChatTools && legacy.tools != nil {
 		request["tools"] = legacy.tools
-	} else if legacy.hasWebSearchOptions {
-		// FORK-ANCHOR: legacy-messages-websearch-tool-append（二开：web_search_options 生成的 web_search 工具追加到 tools）
+	}
+	// FORK-ANCHOR: legacy-messages-websearch-tool-append（二开：web_search_options 生成的
+	// web_search 工具追加到 tools；按项合并后转换结果不再自带 web_search，这里统一补齐，
+	// appendLegacyWebSearchTool 对已存在的 web_search 类工具不重复追加）
+	if legacy.hasWebSearchOptions {
 		request["tools"] = appendLegacyWebSearchTool(request["tools"])
 	}
 	// FORK-ANCHOR: legacy-messages-reasoning-effort-precedence（二开：messages 与非 messages 分支共用
@@ -560,8 +562,10 @@ func legacyResponsesReasoningEffort(request map[string]any) string {
 
 // FORK-ANCHOR: legacy-messages-reasoning-effort-precedence（二开：顶层 reasoning_effort 强制覆盖
 // 原生 reasoning.effort，无原生 summary 时补 summary="auto"，保留其它原生 reasoning 字段）
+// FORK-ANCHOR: rr-low-effort-lowercase-on-write（二开：effort 写出前统一小写去空白，
+// 与 EqualFold 校验口径一致，避免客户端传 "None"/"HIGH" 时原样进上游 reasoning.effort）
 func applyLegacyResponsesReasoningEffort(request map[string]any, effort string) {
-	trimmed := strings.TrimSpace(effort)
+	trimmed := strings.ToLower(strings.TrimSpace(effort))
 	if trimmed == "" {
 		return
 	}

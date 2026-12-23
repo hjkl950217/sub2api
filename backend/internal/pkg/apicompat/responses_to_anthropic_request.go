@@ -466,6 +466,12 @@ func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw js
 				if (block.Type != "thinking" || block.Signature == "") && (block.Type != "redacted_thinking" || block.Data == "") {
 					return nil, nil, fmt.Errorf("invalid Anthropic signed thinking block")
 				}
+				// FORK-ANCHOR: rm-low-synthetic-signature-envelope-drop（二开：合成 thinking 签名
+				// sub2api-native-thought-v1 不是可回放密文，解信封时丢弃整个 thinking 块，与
+				// Chat→Responses 入口（chatcompletions_to_responses.go 的同名规则）对称）
+				if block.Signature == responsesBridgeSyntheticThinkingSignature {
+					continue
+				}
 				content, err := json.Marshal([]AnthropicContentBlock{block})
 				if err != nil {
 					return nil, nil, err

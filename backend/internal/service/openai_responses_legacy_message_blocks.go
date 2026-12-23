@@ -312,7 +312,9 @@ func legacyResponsesAnthropicToolResultContent(raw any, isError bool) any {
 		}
 		return ""
 	default:
-		rawJSON, err := marshalOpenAIUpstreamJSON(value)
+		// FORK-ANCHOR: rr-low-media-sanitize-string-payload（二开：对象形态的 tool_result
+		// 载荷先走媒体降级再序列化，避免内嵌 image/base64 原样进入 function_call_output）
+		rawJSON, err := marshalOpenAIUpstreamJSON(legacyResponsesSanitizeAnthropicMediaValue(value))
 		if err != nil {
 			if isError {
 				return "Error: (empty)"
@@ -607,9 +609,43 @@ func legacyResponsesSanitizeAnthropicMediaValue(value any) any {
 			out[i] = legacyResponsesSanitizeAnthropicMediaValue(item)
 		}
 		return out
+	case string:
+		return legacyResponsesMediaPayloadPlaceholderText(v)
 	default:
 		return value
 	}
+}
+
+// FORK-ANCHOR: rr-low-media-sanitize-string-payload（二开：字符串载荷的 base64 降级——
+// data URI 与超长 base64 串替换为占位；与 apicompat 侧 legacySanitizeAnthropicMediaValue
+// 同规则，两处必须同步改）
+const (
+	legacyResponsesMediaBase64PayloadMinLen = 512
+	legacyResponsesMediaPayloadPlaceholder  = "[base64 payload omitted]"
+)
+
+// legacyResponsesMediaPayloadPlaceholderText 把媒体载荷字符串换成占位文本，其余原样返回。
+func legacyResponsesMediaPayloadPlaceholderText(value string) string {
+	trimmed := strings.TrimSpace(value)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "data:") {
+		if strings.Contains(lower, ";base64,") {
+			return legacyResponsesMediaPayloadPlaceholder
+		}
+		return value
+	}
+	if len(trimmed) < legacyResponsesMediaBase64PayloadMinLen {
+		return value
+	}
+	for _, r := range trimmed {
+		switch {
+		case r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+		case r == '+', r == '/', r == '=', r == '-', r == '_', r == '\r', r == '\n':
+		default:
+			return value
+		}
+	}
+	return legacyResponsesMediaPayloadPlaceholder
 }
 
 // FORK-ANCHOR: legacy-messages-tool-result-tool-reference（二开：tool_reference 降级为

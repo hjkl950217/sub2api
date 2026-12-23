@@ -729,9 +729,23 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			}
 			if ev.err != nil {
 				flushFrameData()
+				// FORK-ANCHOR: mm-low-inband-error-finalize-before-guard-flush（二开：带内 error 事件
+				// 未遇空行即发生读错误时，先 finalize 再 flush guard，与 EOF 分支顺序一致；
+				// 否则 pendingEventLines 经 writeLineToClient 写入 guard 缓冲后不再被刷出，
+				// 错误事件字节丢失且响应已提交 200 无法换号）
+				hadInBandErrorEvent := currentEventIsError
+				if hadInBandErrorEvent {
+					if failoverErr := finalizeInBandError(false); failoverErr != nil {
+						return nil, failoverErr
+					}
+					resetCurrentEvent()
+					if !clientDisconnected && streamCommitted {
+						flusher.Flush()
+					}
+				}
 				// FORK-ANCHOR: anthropic-passthrough-read-error-guard-flush（二开：读错误分支
 				// 也要刷出协议守卫缓冲；否则末事件 data 行之后、空行之前的读错误会丢掉
-				// guard 内待发的 message_stop/补签/带内 error 帧）
+				// guard 内待发的 message_stop/补签帧）
 				guardedLines, guardErr := protocolGuard.Flush()
 				if guardErr != nil && protocolGuardErr == nil {
 					protocolGuardErr = guardErr
@@ -759,15 +773,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					writeInterruptionError()
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, ev.err
 				}
-				if currentEventIsError {
-					if failoverErr := finalizeInBandError(false); failoverErr != nil {
-						return nil, failoverErr
-					}
-					resetCurrentEvent()
-					if !clientDisconnected && streamCommitted {
-						flusher.Flush()
-					}
-				} else {
+				// FORK-ANCHOR: mm-low-inband-error-finalize-before-guard-flush（二开：带内 error
+				// 已在分支开头 finalize 写出；未带错误事件时才补中断错误帧）
+				if !hadInBandErrorEvent {
 					writeInterruptionError()
 				}
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream read error: %w", ev.err)

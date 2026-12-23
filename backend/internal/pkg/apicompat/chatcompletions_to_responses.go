@@ -1218,9 +1218,54 @@ func legacySanitizeAnthropicMediaValue(value any) any {
 			out[i] = legacySanitizeAnthropicMediaValue(item)
 		}
 		return out
+	case string:
+		return legacyMediaPayloadPlaceholder(v)
 	default:
 		return value
 	}
+}
+
+// FORK-ANCHOR: rr-low-media-sanitize-string-payload（二开：字符串载荷的 base64 降级——
+// data URI 与超长 base64 串替换为占位，避免未知类型块和对象形态 tool_result 把
+// 媒体原文倒进提示词；与 service 侧 legacyResponsesSanitizeAnthropicMediaValue 同规则）
+const (
+	// legacyMediaBase64PayloadMinLen 是「裸 base64 串」判为载荷的最小长度。低于该长度的
+	// 字符串按正常文本处理，避免误伤短文本；data URI 不看长度，前缀本身就是媒体标记。
+	legacyMediaBase64PayloadMinLen    = 512
+	legacyMediaPayloadPlaceholderText = "[base64 payload omitted]"
+)
+
+// legacyMediaPayloadPlaceholder 把媒体载荷字符串换成占位文本，其余字符串原样返回。
+func legacyMediaPayloadPlaceholder(value string) string {
+	trimmed := strings.TrimSpace(value)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "data:") {
+		if strings.Contains(lower, ";base64,") {
+			return legacyMediaPayloadPlaceholderText
+		}
+		return value
+	}
+	if !legacyMediaLooksLikeBase64Payload(trimmed) {
+		return value
+	}
+	return legacyMediaPayloadPlaceholderText
+}
+
+// legacyMediaLooksLikeBase64Payload 判断字符串是否像一段 base64 载荷：长度达标且
+// 字符集只含 base64 字母表与空白。正常句子含空格和标点，不会被判中。
+func legacyMediaLooksLikeBase64Payload(value string) bool {
+	if len(value) < legacyMediaBase64PayloadMinLen {
+		return false
+	}
+	for _, r := range value {
+		switch {
+		case r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+		case r == '+', r == '/', r == '=', r == '-', r == '_', r == '\r', r == '\n':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // FORK-ANCHOR: legacy-websearch-block-input-items（二开：无法映射成 Responses 结构项的服务端
@@ -1463,42 +1508,117 @@ func stringPtr(s string) *string {
 	return &s
 }
 
+// FORK-ANCHOR: rr-low-mixed-tools-per-item（二开：拆出单项转换，供混合 tools 按项合并复用；
+// 原生 Responses 工具项返回 false，由调用方原位保留）
+// convertChatToolToResponses converts one Chat-shaped tool definition. It returns
+// false for entries that are not Chat-shaped, so callers can keep native
+// Responses tools (custom / namespace / file_search ...) untouched.
+func convertChatToolToResponses(t ChatTool) (ResponsesTool, bool) {
+	toolType := strings.ToLower(strings.TrimSpace(t.Type))
+	if toolType == "x_search" {
+		return ResponsesTool{
+			Type:                     "x_search",
+			AllowedXHandles:          t.AllowedXHandles,
+			ExcludedXHandles:         t.ExcludedXHandles,
+			FromDate:                 t.FromDate,
+			ToDate:                   t.ToDate,
+			EnableImageUnderstanding: t.EnableImageUnderstanding,
+			EnableVideoUnderstanding: t.EnableVideoUnderstanding,
+		}, true
+	}
+	if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" || toolType == "code_execution" {
+		if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" {
+			return ResponsesTool{Type: "web_search"}, true
+		}
+		return ResponsesTool{Type: toolType}, true
+	}
+	if t.Type != "function" || t.Function == nil {
+		return ResponsesTool{}, false
+	}
+	return ResponsesTool{
+		Type:        "function",
+		Name:        t.Function.Name,
+		Description: t.Function.Description,
+		Parameters:  t.Function.Parameters,
+		Strict:      defaultStrictFalse(t.Function.Strict),
+	}, true
+}
+
+// FORK-ANCHOR: rr-low-mixed-tools-per-item（二开：混合 tools 按项合并入口）
+// ConvertChatToolsToResponsesMerged merges a raw tools[] array entry by entry:
+// Chat-shaped entries are replaced in place with their Responses equivalents,
+// native Responses tools keep their original position, and legacy functions[]
+// are appended at the end. It reports false when nothing Chat-shaped is present,
+// leaving the caller's original behavior untouched.
+func ConvertChatToolsToResponsesMerged(rawTools any, functions []ChatFunction) ([]any, bool) {
+	rawList, _ := rawTools.([]any)
+	merged := make([]any, 0, len(rawList)+len(functions))
+	changed := false
+	for _, raw := range rawList {
+		payload, err := json.Marshal(raw)
+		if err != nil {
+			merged = append(merged, raw)
+			continue
+		}
+		var tool ChatTool
+		if err := json.Unmarshal(payload, &tool); err != nil {
+			merged = append(merged, raw)
+			continue
+		}
+		converted, ok := convertChatToolToResponses(tool)
+		if !ok {
+			merged = append(merged, raw)
+			continue
+		}
+		value, ok := jsonValueOf(converted)
+		if !ok {
+			merged = append(merged, raw)
+			continue
+		}
+		merged = append(merged, value)
+		changed = true
+	}
+	for _, f := range functions {
+		value, ok := jsonValueOf(ResponsesTool{
+			Type:        "function",
+			Name:        f.Name,
+			Description: f.Description,
+			Parameters:  f.Parameters,
+			Strict:      defaultStrictFalse(f.Strict),
+		})
+		if !ok {
+			continue
+		}
+		merged = append(merged, value)
+		changed = true
+	}
+	if !changed {
+		return nil, false
+	}
+	return merged, true
+}
+
+func jsonValueOf(value any) (any, bool) {
+	payload, err := json.Marshal(value)
+	if err != nil {
+		return nil, false
+	}
+	var decoded any
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		return nil, false
+	}
+	return decoded, true
+}
+
 // convertChatToolsToResponses maps Chat Completions tool definitions and legacy
 // function definitions to Responses API tool definitions.
 func convertChatToolsToResponses(tools []ChatTool, functions []ChatFunction) []ResponsesTool {
 	var out []ResponsesTool
 
 	for _, t := range tools {
-		toolType := strings.ToLower(strings.TrimSpace(t.Type))
-		if toolType == "x_search" {
-			out = append(out, ResponsesTool{
-				Type:                     "x_search",
-				AllowedXHandles:          t.AllowedXHandles,
-				ExcludedXHandles:         t.ExcludedXHandles,
-				FromDate:                 t.FromDate,
-				ToDate:                   t.ToDate,
-				EnableImageUnderstanding: t.EnableImageUnderstanding,
-				EnableVideoUnderstanding: t.EnableVideoUnderstanding,
-			})
+		rt, ok := convertChatToolToResponses(t)
+		if !ok {
 			continue
-		}
-		if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" || toolType == "code_execution" {
-			if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" {
-				out = append(out, ResponsesTool{Type: "web_search"})
-			} else {
-				out = append(out, ResponsesTool{Type: toolType})
-			}
-			continue
-		}
-		if t.Type != "function" || t.Function == nil {
-			continue
-		}
-		rt := ResponsesTool{
-			Type:        "function",
-			Name:        t.Function.Name,
-			Description: t.Function.Description,
-			Parameters:  t.Function.Parameters,
-			Strict:      defaultStrictFalse(t.Function.Strict),
 		}
 		out = append(out, rt)
 	}

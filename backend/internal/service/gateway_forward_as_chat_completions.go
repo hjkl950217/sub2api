@@ -46,13 +46,10 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	originalModel := ccReq.Model
 	clientStream := ccReq.Stream
 
-	// 2. Convert CC → Responses → Anthropic (chained conversion)
-	responsesReq, err := chatCompletionsToResponses(s.cfg, &ccReq)
-	if err != nil {
-		return nil, fmt.Errorf("convert chat completions to responses: %w", err)
-	}
-
-	// Resolve the final upstream model before model-specific conversion.
+	// 2. Resolve the final upstream model before model-specific conversion.
+	// FORK-ANCHOR: cm-low-model-resolve-before-convert-platform（二开：模型映射提前到
+	// chatCompletionsToResponses 之前并写回 ccReq.Model，采样参数门控与 effort 校验
+	// 按映射后的上游模型名判定，与 C→R 路径 openai_gateway_chat_completions.go 口径统一）
 	mappedModel := originalModel
 	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
 		mappedModel = account.GetMappedModel(originalModel)
@@ -71,6 +68,13 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	if err := validateClaude55Request(body, mappedModel); err != nil {
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
+	}
+	ccReq.Model = mappedModel
+
+	// 3. Convert CC → Responses → Anthropic (chained conversion)
+	responsesReq, err := chatCompletionsToResponses(s.cfg, &ccReq)
+	if err != nil {
+		return nil, fmt.Errorf("convert chat completions to responses: %w", err)
 	}
 	responsesReq.Model = mappedModel
 	anthropicReq, err := responsesToAnthropicForAccount(responsesReq, account)
@@ -607,6 +611,10 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	var firstTokenMs *int
 	firstChunk := true
 	writerSizeBeforeStream := c.Writer.Size()
+	// FORK-ANCHOR: cm-low-late-usage-replay-platform（二开：终态事件时刻的计费值快照；
+	// 尾窗口内迟到合并的 usage 与快照不一致时，[DONE] 前补发 usage-only chunk，
+	// 保证客户端可见 usage 与计费一致）
+	var lateUsageTerminalSnapshot *ClaudeUsage
 
 	stream := newAnthropicCompatStream(s.cfg, c, resp, "forward_as_cc", requestID)
 	defer stream.stop()
@@ -682,7 +690,14 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		normalizeAnthropicEventUsageForResponses(event, usage)
 
 		// Chain: Anthropic event → Responses events → CC chunks
+		completedBefore := anthState.CompletedSent
 		responsesEvents := apicompat.AnthropicEventToResponsesEvents(event, anthState)
+		// FORK-ANCHOR: cm-low-late-usage-replay-platform（二开：终态事件首次发出时记下客户端
+		// 可见的计费值；此后尾窗口内合并的迟到 usage 不再下发客户端，收尾时比对补发）
+		if !completedBefore && anthState.CompletedSent && lateUsageTerminalSnapshot == nil {
+			snapshot := usage
+			lateUsageTerminalSnapshot = &snapshot
+		}
 		for _, resEvt := range responsesEvents {
 			ccChunks := apicompat.ResponsesEventToChatChunks(&resEvt, ccState)
 			for _, chunk := range ccChunks {
@@ -781,6 +796,23 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		writeChunk(chunk) //nolint:errcheck
 	}
 
+	// FORK-ANCHOR: cm-low-late-usage-replay-platform（二开：终态后迟到 usage 只进了计费；
+	// 客户端显式请求 include_usage 且计费值与终态已发值不一致时，[DONE] 前补发
+	// usage-only chunk（choices:[]），形态与 finalize 的 usage 块一致）
+	if lateUsageTerminalSnapshot != nil && ccState.IncludeUsage && ccState.Usage != nil &&
+		claudeUsageBillingBucketsChanged(*lateUsageTerminalSnapshot, usage) {
+		writeChunk(apicompat.ChatCompletionsChunk{
+			ID:          ccState.ID,
+			Object:      "chat.completion.chunk",
+			Created:     ccState.Created,
+			Model:       ccState.Model,
+			ServiceTier: ccState.ServiceTier,
+			Choices:     []apicompat.ChatChunkChoice{},
+			Usage:       claudeUsageToLateChatUsage(&usage),
+		})
+		c.Writer.Flush()
+	}
+
 	// Write [DONE] marker
 	fmt.Fprint(c.Writer, "data: [DONE]\n\n") //nolint:errcheck
 	c.Writer.Flush()
@@ -827,4 +859,49 @@ func anthropicChatStreamHasUsage(event *apicompat.AnthropicStreamEvent, payload 
 	default:
 		return false
 	}
+}
+
+// FORK-ANCHOR: cm-low-late-usage-replay-platform（二开：计费桶变化判定与迟到 usage 补发块构造，
+// 平台路径与 native 路径共用）
+// claudeUsageBillingBucketsChanged 比较终态快照与当前计费值是否落在不同的桶上；
+// thinkingTokens 一并比较，迟到 usage 只改思考细分时也要补发。
+func claudeUsageBillingBucketsChanged(terminal, current ClaudeUsage) bool {
+	return terminal.InputTokens != current.InputTokens ||
+		terminal.OutputTokens != current.OutputTokens ||
+		terminal.CacheReadInputTokens != current.CacheReadInputTokens ||
+		terminal.CacheCreationInputTokens != current.CacheCreationInputTokens ||
+		terminal.thinkingTokens != current.thinkingTokens
+}
+
+// claudeUsageToLateChatUsage 把计费用的 ClaudeUsage 转成 Chat Completions 的
+// usage 结构，字段口径与终态事件的 usage 块一致（prompt_tokens 为含缓存的总输入，
+// cached_tokens/cache_creation_tokens 走 prompt_tokens_details，思考 token 按
+// output_tokens 封顶后走 completion_tokens_details.reasoning_tokens）。
+func claudeUsageToLateChatUsage(u *ClaudeUsage) *apicompat.ChatUsage {
+	if u == nil {
+		return nil
+	}
+	totalInput := u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
+	chatUsage := &apicompat.ChatUsage{
+		PromptTokens:     totalInput,
+		CompletionTokens: u.OutputTokens,
+		TotalTokens:      totalInput + u.OutputTokens,
+	}
+	if u.CacheReadInputTokens > 0 || u.CacheCreationInputTokens > 0 {
+		details := &apicompat.ChatTokenDetails{}
+		if u.CacheReadInputTokens > 0 {
+			details.CachedTokens = u.CacheReadInputTokens
+		}
+		if u.CacheCreationInputTokens > 0 {
+			details.CacheCreationTokens = u.CacheCreationInputTokens
+		}
+		chatUsage.PromptTokensDetails = details
+	}
+	if u.thinkingTokens > 0 {
+		reasoning := min(max(u.thinkingTokens, 0), max(u.OutputTokens, 0))
+		if reasoning > 0 {
+			chatUsage.CompletionTokensDetails = &apicompat.ChatTokenDetails{ReasoningTokens: reasoning}
+		}
+	}
+	return chatUsage
 }

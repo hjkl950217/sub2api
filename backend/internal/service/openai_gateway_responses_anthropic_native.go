@@ -418,12 +418,23 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 			)
 		}
 	}
+	// FORK-ANCHOR: rm-low-native-idle-failed-event（二开：原生流式 idle 超时补写
+	// response.failed，与 ForwardAsResponses 路径的 stream_timeout 口径一致）
 	onIdle := func() (*OpenAIForwardResult, error) {
 		_ = resp.Body.Close()
 		logger.L().Warn("openai responses via native anthropic stream: data interval timeout",
 			zap.String("request_id", requestID),
 			zap.Duration("interval", streamInterval),
 		)
+		// 此处 pump 未启用客户端断开排空窗口，客户端是否还在收只能靠写失败探测；
+		// 断开时 writeAnthropicCompatResponsesStreamFailure 写不进数据，行为与改动前一致。
+		if !clientDisconnected {
+			writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, &anthropicCompatStreamFailure{
+				err:     errAnthropicNativeStreamIdle,
+				errType: "stream_timeout",
+				message: fmt.Sprintf("upstream stream idle for %s", streamInterval),
+			})
+		}
 		return resultWithUsage(), fmt.Errorf("stream data interval timeout")
 	}
 
