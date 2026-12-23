@@ -386,6 +386,11 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	writeEvents(finalEvents)
 	if !clientDisconnected {
 		writeStreamHeaders()
+		// FORK-ANCHOR: rc10-chat-done-sentinel-kept
+		// 保留 Chat 协议的 [DONE] 收尾帧：本路径是把 Chat 上游响应翻译成 Responses 事件
+		// 后交给按 Chat 习惯收尾的客户端，Responses 官方以 response.completed 终止，
+		// 但依赖 data: [DONE] 判定流结束的客户端在 Responses 协议下大量存在，去掉会让
+		// 这类客户端一直等下去。行为不变，仅记录取舍。
 		if _, err := fmt.Fprint(c.Writer, "data: [DONE]\n\n"); err != nil {
 			clientDisconnected = true
 		}

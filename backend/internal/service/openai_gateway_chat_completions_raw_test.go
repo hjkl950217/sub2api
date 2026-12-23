@@ -617,6 +617,77 @@ func TestForwardAsRawChatCompletions_StreamErrorDeterministicMultilineDoesNotFai
 	require.NotContains(t, rec.Body.String(), "[DONE]")
 }
 
+// response.failed 事件在收尾分类器里的判定必须与 handleLine 一致：同一事件不能
+// 循环内判成不可换号、收尾又判成可换号。这里用「消息里同时带不可重试与 transient
+// 标记、payload 无顶层 type」的帧，靠 event 行识别为 response.failed。
+func TestForwardAsRawChatCompletions_StreamErrorResponseTypeFailedMatchesHandleLine(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	for _, tc := range []struct {
+		name     string
+		payload  string
+		failover bool
+	}{
+		{
+			name:     "transient marker only",
+			payload:  `{"error":{"message":"upstream busy, please retry later"}}`,
+			failover: true,
+		},
+		{
+			name:     "deterministic message",
+			payload:  `{"error":{"message":"request violates policy"}}`,
+			failover: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"model":"gpt-5.5","messages":[{"role":"user","content":"hello"}],"stream":true}`)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			lines := []string{
+				`data: {"id":"chatcmpl_rf","object":"chat.completion.chunk","model":"gpt-5.5","choices":[{"index":0,"delta":{"role":"assistant"}}]}`,
+				"",
+				"event: response.failed",
+				"data: " + tc.payload,
+				"",
+				"data: [DONE]",
+				"",
+			}
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(strings.Join(lines, "\n"))),
+			}}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+
+			// handleLine 的判定（循环内）
+			loopFailover := openAIStreamErrorEventShouldFailover(
+				rawChatCompletionsTestAccount(), []byte(tc.payload),
+				extractOpenAISSEErrorMessage([]byte(tc.payload)))
+
+			result, err := svc.forwardAsRawChatCompletions(context.Background(), c, rawChatCompletionsTestAccount(), body, "")
+			require.Error(t, err)
+			var failoverErr *UpstreamFailoverError
+			gotFailover := errors.As(err, &failoverErr)
+			require.Equal(t, tc.failover, gotFailover, "收尾结论应与期望一致: %v", err)
+			// 事件名是 response.failed 时，收尾改用 response.failed 专用判定。
+			require.Equal(t, openAIStreamFailedEventShouldFailover(
+				rawChatCompletionsTestAccount(), []byte(tc.payload),
+				extractOpenAISSEErrorMessage([]byte(tc.payload))), gotFailover,
+				"收尾结论必须与 handleLine 的 response.failed 判定一致（循环内判定为 %v）", loopFailover)
+			if gotFailover {
+				require.Nil(t, result)
+				require.False(t, c.Writer.Written(), "未输出时换号前不得提交响应")
+				require.Empty(t, rec.Body.String())
+			} else {
+				require.NotNil(t, result)
+				require.NotContains(t, rec.Body.String(), "[DONE]")
+			}
+		})
+	}
+}
+
 func TestForwardAsRawChatCompletions_SilentRefusalToolCallsExempt(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

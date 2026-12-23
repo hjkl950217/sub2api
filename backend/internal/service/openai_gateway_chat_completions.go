@@ -566,10 +566,15 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			}
 			return s.forwardAsChatCompletions(markAgentIdentityTaskRecoveryTried(ctx), c, account, body, promptCacheKey, defaultMappedModel, compatPromptCacheTenantIsolated)
 		}
+		// FORK-ANCHOR: cc14-responses-shape-skip-raw-fallback
+		// 入站是 Responses 形状（有 input 无 messages）时不进 raw CC 回退：raw CC 直转
+		// 只认 messages，把 Responses 形状 body 原样发过去只会得到上游 400，
+		// 掩盖了「上游根本没有 /v1/responses 端点」这一真实错误。与下方条件 2 对齐。
 		if account.Type == AccountTypeAPIKey &&
 			!account.routesByModel() &&
 			openai_compat.ResolveResponsesSupport(account.Extra) == openai_compat.ResponsesSupportUnknown &&
-			!isResponsesEndpointSupportedByStatus(resp.StatusCode) {
+			!isResponsesEndpointSupportedByStatus(resp.StatusCode) &&
+			!isResponsesShape {
 			logger.L().Info("openai chat_completions: /responses unsupported, falling back to raw chat completions",
 				zap.Int64("account_id", account.ID),
 				zap.Int("upstream_status", resp.StatusCode),

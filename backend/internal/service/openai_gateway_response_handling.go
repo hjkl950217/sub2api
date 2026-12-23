@@ -1307,6 +1307,24 @@ func (s *OpenAIGatewayService) replaceModelInSSELine(line, fromModel, toModel st
 			}
 		}
 	}
+	// FORK-ANCHOR: cc27-envelope-model-rewrite-sse
+	// Cline 式信封的流式分片同样没有顶层 model，模型名在 data.model / data.response.model。
+	// 仅当对应的顶层字段不是字符串时才回写信封内字段，顶层已有值时以顶层为准。
+	for _, pair := range []struct{ top, enveloped string }{
+		{top: "model", enveloped: "data.model"},
+		{top: "response.model", enveloped: "data.response.model"},
+	} {
+		if gjson.Get(updated, pair.top).Type == gjson.String {
+			continue
+		}
+		if m := gjson.Get(updated, pair.enveloped); m.Type == gjson.String {
+			var err error
+			updated, err = sjson.Set(updated, pair.enveloped, toModel)
+			if err != nil {
+				return line
+			}
+		}
+	}
 	if updated == data {
 		return line
 	}

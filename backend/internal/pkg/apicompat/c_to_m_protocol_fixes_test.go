@@ -154,7 +154,10 @@ func TestCMNativeEffortEnumGate(t *testing.T) {
 func TestCMStrictThinkingEnabledStripsSampling(t *testing.T) {
 	temp := 0.7
 	topP := 0.9
-	maxTokens := 1000
+	// FORK-ANCHOR: responses-anthropic-max-tokens-effort-conflict（二开：显式 max_output_tokens
+	// 低于 thinking 预算现在返回冲突错误而非抬高；本用例聚焦采样参数剥离，取高于 medium
+	// 预算（4096）的显式值，避免触发冲突。）
+	maxTokens := 5000
 	req := &ResponsesRequest{
 		Model:           "claude-sonnet-4-6",
 		Input:           json.RawMessage(`"hello"`),
@@ -170,7 +173,7 @@ func TestCMStrictThinkingEnabledStripsSampling(t *testing.T) {
 	require.Nil(t, out.TopP, "thinking.type=enabled 时 top_p 必须丢弃")
 	require.NotNil(t, out.Thinking)
 	require.Equal(t, "enabled", out.Thinking.Type)
-	require.Equal(t, 4096+thinkingBudgetMaxTokensPadding, out.MaxTokens, "thinking 预算仍应上调 max_tokens")
+	require.Equal(t, 5000, out.MaxTokens, "显式 max_tokens 高于预算时原样保留")
 
 	// 默认门控（Gemini/Antigravity）保持复制采样参数。
 	defaultOut, err := ResponsesToAnthropicRequestWithOptions(req, ResponsesAnthropicOptions{})

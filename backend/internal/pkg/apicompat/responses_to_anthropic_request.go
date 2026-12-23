@@ -23,6 +23,10 @@ type ResponsesAnthropicOptions struct {
 	MidConversationSystem bool
 	// FORK-ANCHOR: responses-anthropic-native-target（二开：原生 Anthropic 目标启用严格 effort 枚举与 thinking.enabled 采样参数清理）
 	NativeAnthropicTarget bool
+	// FORK-ANCHOR: responses-anthropic-files-api-capability（二开：反向能力位——零值 = 上游支持
+	// Files API（file_id 还原为 source.type=file，保持现状）；置 true 时 file_id 降级为 text 占位块。
+	// 仅官方 Anthropic（api.anthropic.com）支持 Files API，第三方兼容上游不支持。）
+	DisableFileSource bool
 }
 
 func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts ResponsesAnthropicOptions) (*AnthropicRequest, error) {
@@ -32,13 +36,19 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 	isFableOrMythos52 := claude.IsFable52(req.Model) || claude.IsMythos52(req.Model)
 	isAdaptiveModel := isOpus55 || isSonnet55 || isHaiku55 || isFableOrMythos52
 	// FORK-ANCHOR: thinking-signature-envelope-wide-gating（二开：信封解码不再限定 5 个 adaptive 模型，带 anthropic-thinking-v1: 信封即还原签名 thinking 块）
-	system, messages, err := convertResponsesInputToAnthropicWithSystem(req.Instructions, req.Input, true, opts.MidConversationSystem)
+	// FORK-ANCHOR: responses-anthropic-files-api-capability（二开：能力位透传到输入转换）
+	system, messages, err := convertResponsesInputToAnthropicWithSystem(req.Instructions, req.Input, true, opts.MidConversationSystem, opts.DisableFileSource)
 	if err != nil {
 		return nil, err
 	}
 	// FORK-ANCHOR: responses-anthropic-messages-invariants（二开：补齐 Anthropic「messages 非空且首条为 user」不变量）
 	messages = ensureAnthropicMessagesInvariants(messages, opts.NativeAnthropicTarget)
 
+	// FORK-ANCHOR: responses-anthropic-text-format-known-limitation（二开：已知限制文档化。
+	// Responses 的 text.format 与 Chat 的 response_format（经 chatcompletions_to_responses.go
+	// 写入 ResponsesText.Format）在 R→M / C→M 链路被丢弃：Anthropic Messages 没有
+	// json_schema 结构化输出能力，无法等价承载。裁决：文档化、不返回 400，
+	// 需要结构化输出的客户端应直连 OpenAI 平台。）
 	out := &AnthropicRequest{
 		Model:       req.Model,
 		Messages:    messages,
@@ -58,7 +68,10 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 	}
 
 	// max_output_tokens → max_tokens
-	if req.MaxOutputTokens != nil && *req.MaxOutputTokens > 0 {
+	// FORK-ANCHOR: responses-anthropic-max-tokens-effort-conflict（二开：显式 max_output_tokens
+	// 在 8192 默认注入之前判定是否「客户端显式指定」，默认值不当作显式）
+	explicitMaxTokens := req.MaxOutputTokens != nil && *req.MaxOutputTokens > 0
+	if explicitMaxTokens {
 		out.MaxTokens = *req.MaxOutputTokens
 	}
 	if out.MaxTokens == 0 {
@@ -233,7 +246,11 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 		out.Temperature = clampAnthropicUnitInterval(out.Temperature)
 		out.TopP = clampAnthropicUnitInterval(out.TopP)
 	}
-	ensureMaxTokensAboveThinkingBudget(out)
+	// FORK-ANCHOR: responses-anthropic-max-tokens-effort-conflict（二开：显式值低于 thinking
+	// 预算返回 400 冲突，默认 8192 仍按现状抬高）
+	if err := ensureMaxTokensAboveThinkingBudget(out, explicitMaxTokens); err != nil {
+		return nil, err
+	}
 
 	return out, nil
 }
@@ -256,19 +273,40 @@ func clampAnthropicUnitInterval(v *float64) *float64 {
 // max_tokens has to be raised; same value as antigravity.MaxTokensBudgetPadding.
 const thinkingBudgetMaxTokensPadding = 1000
 
+// AnthropicRequestConflict 表示客户端显式参数与转换目标能力冲突，调用方应回 400
+// 而不是 failover 换号（换号不会改变参数冲突）。
+// FORK-ANCHOR: responses-anthropic-max-tokens-effort-conflict（二开：新增冲突错误类型）
+type AnthropicRequestConflict struct {
+	Message string
+}
+
+func (e *AnthropicRequestConflict) Error() string { return e.Message }
+
 // ensureMaxTokensAboveThinkingBudget keeps an enabled thinking budget valid.
 // Anthropic requires max_tokens > thinking.budget_tokens, but the effort-derived
 // budget (high 10240, max 32768) is larger than the 8192 default used when the
 // Responses request carries no max_output_tokens, and Codex never sends one,
 // so every effort above medium was rejected with a 400. Raise max_tokens the
 // same way the Antigravity transformer does (ensureMaxTokensGreaterThanBudget).
-func ensureMaxTokensAboveThinkingBudget(out *AnthropicRequest) {
+//
+// explicit 区分两种来源：默认 8192（Codex 等客户端从不发送 max_output_tokens）
+// 按现状抬高；客户端显式指定的值低于或等于预算时返回 *AnthropicRequestConflict
+// （等于预算也不满足 Anthropic「max_tokens > budget_tokens」硬约束，同样拒绝），
+// 由调用方回 400 说明冲突，不静默改写客户端意图。
+// FORK-ANCHOR: responses-anthropic-max-tokens-effort-conflict（二开：显式值低于预算返回冲突错误）
+func ensureMaxTokensAboveThinkingBudget(out *AnthropicRequest, explicit bool) error {
 	if out == nil || out.Thinking == nil || out.Thinking.Type != "enabled" {
-		return
+		return nil
 	}
 	if budget := out.Thinking.BudgetTokens; budget > 0 && out.MaxTokens <= budget {
+		if explicit {
+			return &AnthropicRequestConflict{
+				Message: fmt.Sprintf("max_output_tokens (%d) must be greater than thinking budget_tokens (%d); increase max_output_tokens or lower the reasoning effort", out.MaxTokens, budget),
+			}
+		}
 		out.MaxTokens = budget + thinkingBudgetMaxTokensPadding
 	}
+	return nil
 }
 
 // defaultThinkingBudget returns a sensible thinking budget based on effort level.
@@ -346,10 +384,12 @@ func mapResponsesEffortToAnthropic(effort string) string {
 // a Responses API instructions + input array. Returns the system as raw JSON
 // (for Anthropic's polymorphic system field) and a list of Anthropic messages.
 func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMessage, preserveThinking bool) (json.RawMessage, []AnthropicMessage, error) {
-	return convertResponsesInputToAnthropicWithSystem(instructions, inputRaw, preserveThinking, false)
+	return convertResponsesInputToAnthropicWithSystem(instructions, inputRaw, preserveThinking, false, false)
 }
 
-func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw json.RawMessage, preserveThinking, inlineSystem bool) (json.RawMessage, []AnthropicMessage, error) {
+// FORK-ANCHOR: responses-anthropic-files-api-capability（二开：disableFileSource 透传到
+// user 消息分片转换；false = 上游支持 Files API，file_id 仍还原为 source.type=file）
+func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw json.RawMessage, preserveThinking, inlineSystem, disableFileSource bool) (json.RawMessage, []AnthropicMessage, error) {
 	var systemParts []string
 	if strings.TrimSpace(instructions) != "" {
 		systemParts = append(systemParts, strings.TrimSpace(instructions))
@@ -433,7 +473,8 @@ func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw js
 
 		case item.Type == "function_call_output":
 			// function_call_output → user message with tool_result block
-			contentJSON := responsesFunctionOutputToAnthropicContent(item)
+			// FORK-ANCHOR: responses-anthropic-files-api-capability（二开：file_id 能力位透传到工具结果）
+			contentJSON := responsesFunctionOutputToAnthropicContent(item, disableFileSource)
 			// FORK-ANCHOR: responses-anthropic-empty-call-id-fallback（二开：空 call_id 的输出按序领取此前空 call_id 调用生成的 ID）
 			toolUseID := fromResponsesCallIDToAnthropic(item.CallID)
 			if strings.TrimSpace(item.CallID) == "" && len(pendingEmptyCallIDs) > 0 {
@@ -504,7 +545,8 @@ func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw js
 			messages = append(messages, AnthropicMessage{Role: "assistant", Content: content})
 
 		case item.Role == "user":
-			content, err := convertResponsesUserToAnthropicContent(item.Content)
+			// FORK-ANCHOR: responses-anthropic-files-api-capability（二开：file_id 能力位透传）
+			content, err := convertResponsesUserToAnthropicContent(item.Content, disableFileSource)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -542,7 +584,8 @@ func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw js
 			if item.Content == nil {
 				continue
 			}
-			content, err := convertResponsesUserToAnthropicContent(item.Content)
+			// FORK-ANCHOR: responses-anthropic-files-api-capability（二开：file_id 能力位透传）
+			content, err := convertResponsesUserToAnthropicContent(item.Content, disableFileSource)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -624,7 +667,9 @@ func responsesFunctionArgumentsToAnthropicInput(arguments string) json.RawMessag
 	return json.RawMessage(wrapped)
 }
 
-func responsesFunctionOutputToAnthropicContent(item ResponsesInputItem) json.RawMessage {
+// FORK-ANCHOR: responses-anthropic-files-api-capability（二开：disableFileSource=true 时
+// 工具结果里的 file_id 引用同样不下发 source.type=file，降级为 text 占位块）
+func responsesFunctionOutputToAnthropicContent(item ResponsesInputItem, disableFileSource bool) json.RawMessage {
 	if len(item.outputRaw) == 0 {
 		output := item.Output
 		if output == "" {
@@ -648,7 +693,11 @@ func responsesFunctionOutputToAnthropicContent(item ResponsesInputItem) json.Raw
 				if source := dataURIToAnthropicImageSource(part.ImageURL); source != nil {
 					blocks = append(blocks, AnthropicContentBlock{Type: "image", Source: source})
 				} else if source := fileIDAnthropicSource(part.FileID); source != nil {
-					blocks = append(blocks, AnthropicContentBlock{Type: "image", Source: source})
+					if disableFileSource {
+						blocks = append(blocks, AnthropicContentBlock{Type: "text", Text: "[file_id 引用，上游不支持 Files API: " + source.FileID + "]"})
+					} else {
+						blocks = append(blocks, AnthropicContentBlock{Type: "image", Source: source})
+					}
 				}
 			case "input_file":
 				// FORK-ANCHOR: responses-to-anthropic-file-id-source（二开：工具结果里的 input_file 保留 data URI 或 file_id 引用，不再静默丢弃）
@@ -656,7 +705,11 @@ func responsesFunctionOutputToAnthropicContent(item ResponsesInputItem) json.Raw
 					// FORK-ANCHOR: responses-to-anthropic-input-file-datauri-title（二开：data URI 路径同样用 filename 写 document.title）
 					blocks = append(blocks, AnthropicContentBlock{Type: "document", Title: strings.TrimSpace(part.Filename), Source: source})
 				} else if source := fileIDAnthropicSource(part.FileID); source != nil {
-					blocks = append(blocks, AnthropicContentBlock{Type: "document", Title: strings.TrimSpace(part.Filename), Source: source})
+					if disableFileSource {
+						blocks = append(blocks, AnthropicContentBlock{Type: "text", Text: "[file_id 引用，上游不支持 Files API: " + source.FileID + "]"})
+					} else {
+						blocks = append(blocks, AnthropicContentBlock{Type: "document", Title: strings.TrimSpace(part.Filename), Source: source})
+					}
 				}
 			}
 		}
@@ -883,7 +936,9 @@ func anthropicContentIsOnlyBlankText(content json.RawMessage) bool {
 	return true
 }
 
-func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessage, error) {
+// FORK-ANCHOR: responses-anthropic-files-api-capability（二开：disableFileSource=true 时
+// file_id 引用不再下发 source.type=file，降级为 text 占位块）
+func convertResponsesUserToAnthropicContent(raw json.RawMessage, disableFileSource bool) (json.RawMessage, error) {
 	if len(raw) == 0 {
 		return json.Marshal("") // empty string content
 	}
@@ -921,10 +976,19 @@ func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessag
 					Source: src,
 				})
 			} else if src := fileIDAnthropicSource(p.FileID); src != nil {
-				blocks = append(blocks, AnthropicContentBlock{
-					Type:   "image",
-					Source: src,
-				})
+				// FORK-ANCHOR: responses-anthropic-files-api-capability（二开：上游不支持 Files API 时
+				// file_id 不下发 source.type=file，降级为 text 占位块，引用原文对模型可见）
+				if disableFileSource {
+					blocks = append(blocks, AnthropicContentBlock{
+						Type: "text",
+						Text: "[file_id 引用，上游不支持 Files API: " + src.FileID + "]",
+					})
+				} else {
+					blocks = append(blocks, AnthropicContentBlock{
+						Type:   "image",
+						Source: src,
+					})
+				}
 			}
 		case "input_file":
 			// FORK-ANCHOR: responses-to-anthropic-file-id-source（二开：只带 file_id 的 input_file 还原为 Anthropic document file source，filename 保留为 title）
@@ -936,11 +1000,20 @@ func convertResponsesUserToAnthropicContent(raw json.RawMessage) (json.RawMessag
 					Source: src,
 				})
 			} else if src := fileIDAnthropicSource(p.FileID); src != nil {
-				blocks = append(blocks, AnthropicContentBlock{
-					Type:   "document",
-					Title:  strings.TrimSpace(p.Filename),
-					Source: src,
-				})
+				// FORK-ANCHOR: responses-anthropic-files-api-capability（二开：上游不支持 Files API 时
+				// file_id 不下发 source.type=file，降级为 text 占位块，引用原文对模型可见）
+				if disableFileSource {
+					blocks = append(blocks, AnthropicContentBlock{
+						Type: "text",
+						Text: "[file_id 引用，上游不支持 Files API: " + src.FileID + "]",
+					})
+				} else {
+					blocks = append(blocks, AnthropicContentBlock{
+						Type:   "document",
+						Title:  strings.TrimSpace(p.Filename),
+						Source: src,
+					})
+				}
 			}
 		}
 	}

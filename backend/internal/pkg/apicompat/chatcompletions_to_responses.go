@@ -139,6 +139,9 @@ func ConvertChatTopLevelFieldsToResponses(req *ChatCompletionsRequest, minOutput
 		}
 	}
 
+	// FORK-ANCHOR: responses-anthropic-text-format-known-limitation（二开：已知限制交叉引用。
+	// 此处写入的 ResponsesText.Format 在下游 R→M / C→M（responses_to_anthropic_request.go）
+	// 被丢弃——Anthropic 无 json_schema 输出能力。裁决：文档化、不返回 400。）
 	if format := chatResponseFormatToResponsesTextFormat(req.ResponseFormat); len(format) > 0 {
 		out.Text = &ResponsesText{Format: format}
 	}

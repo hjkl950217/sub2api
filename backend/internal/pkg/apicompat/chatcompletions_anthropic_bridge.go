@@ -908,7 +908,16 @@ func (s *ChatCompletionsToAnthropicStreamState) ccGuardEmitSpans(spans []ccTextS
 		if span.Text == "" {
 			continue
 		}
-		if span.Kind == ccTextSpanThinking {
+		kind := span.Kind
+		// FORK-ANCHOR: cc-anthropic-bridge-tag-guard-thinking-after-text（二开：text 块上已开着时
+		// 守卫新产出的 thinking 片段降级并入 text。Anthropic 要求 thinking 位于首个内容块或仅与
+		// tool_use 交错；正文块进行中再新开 thinking 块会破坏块顺序，降级为可见 text。
+		// tool_use 块之后的 thinking 不降级：交错思考是合法形态，
+		// TestRound5TagGuardToolCallThenTaggedText 已锁定该行为。）
+		if kind == ccTextSpanThinking && s.ContentBlockOpen && s.CurrentBlockType == "text" {
+			kind = ccTextSpanText
+		}
+		if kind == ccTextSpanThinking {
 			events = append(events, ensureCCAnthropicThinkingBlock(s)...)
 			if strings.TrimSpace(span.Text) != "" {
 				s.currentThinkingHasText = true

@@ -1456,6 +1456,16 @@ func (s *OpenAIGatewayService) replaceModelInResponseBody(body []byte, fromModel
 		}
 		return newBody
 	}
+	// FORK-ANCHOR: cc27-envelope-model-rewrite-body
+	// Cline 式信封没有顶层 model，模型名在 data.model。顶层缺失时回写 data.model，
+	// 顶层存在时不动（避免给无 model 键的响应凭空加一个）。
+	if m := gjson.GetBytes(body, "data.model"); m.Type == gjson.String {
+		newBody, err := sjson.SetBytes(body, "data.model", toModel)
+		if err != nil {
+			return body
+		}
+		return newBody
+	}
 	return body
 }
 

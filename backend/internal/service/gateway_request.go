@@ -652,6 +652,21 @@ func stripEmptyTextBlocksFromSlice(blocks []any) ([]any, bool) {
 		// Recurse into tool_result nested content
 		if blockType == "tool_result" {
 			if nestedContent, ok := blockMap["content"].([]any); ok {
+				// FORK-ANCHOR: empty-content-placeholder-strip-original-empty-tool-result（二开：原始嵌套 content 为空数组时补占位文本块，不再依赖清空触发）
+				if len(nestedContent) == 0 {
+					if result == nil {
+						result = make([]any, 0, len(blocks))
+						result = append(result, blocks[:i]...)
+					}
+					changed = true
+					blockCopy := make(map[string]any, len(blockMap))
+					for k, v := range blockMap {
+						blockCopy[k] = v
+					}
+					blockCopy["content"] = []any{map[string]any{"type": "text", "text": "(content removed)"}}
+					result = append(result, blockCopy)
+					continue
+				}
 				if cleaned, nestedChanged := stripEmptyTextBlocksFromSlice(nestedContent); nestedChanged {
 					if result == nil {
 						result = make([]any, 0, len(blocks))
@@ -688,11 +703,17 @@ func stripEmptyTextBlocksFromSlice(blocks []any) ([]any, bool) {
 // Returns the original body unchanged if no empty text blocks are found.
 func StripEmptyTextBlocks(body []byte) []byte {
 	// Fast path: check if body contains empty text patterns
+	// FORK-ANCHOR: empty-content-placeholder-strip-original-empty（二开：快路径同时识别原始空 content 数组，
+	// 否则 `"content":[]` 会在进入逐消息循环前被短路返回，拿不到占位文本块）
 	hasEmptyTextBlock := bytes.Contains(body, patternEmptyText) ||
 		bytes.Contains(body, patternEmptyTextSpaced) ||
 		bytes.Contains(body, patternEmptyTextSp1) ||
 		bytes.Contains(body, patternEmptyTextSp2)
-	if !hasEmptyTextBlock {
+	hasEmptyContent := bytes.Contains(body, patternEmptyContent) ||
+		bytes.Contains(body, patternEmptyContentSpaced) ||
+		bytes.Contains(body, patternEmptyContentSp1) ||
+		bytes.Contains(body, patternEmptyContentSp2)
+	if !hasEmptyTextBlock && !hasEmptyContent {
 		return body
 	}
 
@@ -715,6 +736,18 @@ func StripEmptyTextBlocks(body []byte) []byte {
 		}
 		content, ok := msgMap["content"].([]any)
 		if !ok {
+			continue
+		}
+		// FORK-ANCHOR: empty-content-placeholder-strip-original-empty（二开：原始空 content 数组按 role 补占位文本块，
+		// 文案与清空后补占位的既有路径一致，避免上游拒绝空数组）
+		if len(content) == 0 {
+			role, _ := msgMap["role"].(string)
+			placeholder := "(content removed)"
+			if role == "assistant" {
+				placeholder = "(assistant content removed)"
+			}
+			msgMap["content"] = []any{map[string]any{"type": "text", "text": placeholder}}
+			modified = true
 			continue
 		}
 		if cleaned, changed := stripEmptyTextBlocksFromSlice(content); changed {
@@ -824,6 +857,10 @@ func validateClaude55Request(body []byte, model string) error {
 			return fmt.Errorf("%s does not support non-default temperature", modelName)
 		}
 		// Haiku 5.5 只接受显式 top_p=0.99；保留 Sonnet 5.5 既有的区间策略。
+		// Opus 5.5 与 Haiku/Fable/Mythos 同组推定：精确 top_p=0.99、top_k 禁止、
+		// temperature 与 top_p 互斥，三条均按分组推定，没有 Opus 5.5 官方专属文档；
+		// 依据仅 claude.RejectsTemperature（internal/pkg/claude/sampling.go:11）。
+		// 待实测：Opus 5.5 显式 top_p=1.0 是否被上游接受（当前按 0.99 之外的值拒绝）。
 		if topP := gjson.GetBytes(body, "top_p"); topP.Exists() && (topP.Type != gjson.Number ||
 			((isHaiku55 || isClaude52 || isOpus55) && topP.Float() != 0.99) || (isSonnet55 && (topP.Float() < 0.99 || topP.Float() > 1))) {
 			return fmt.Errorf("%s does not support non-default top_p", modelName)
@@ -1399,6 +1436,11 @@ func stripAnthropicMessageOutputConfigUnlessBeta(body []byte, anthropicBetaHeade
 // 返回 false 表示「无正文」：content 缺失 / null / 空 string / 空 array /
 // 仅由空 text 块构成。未知或非 text 内容块（image / tool_use / tool_result 等）
 // 一律视为有正文，避免把未来新增内容块误判为空而连带删除整条 system 消息。
+//
+// FORK-ANCHOR: empty-content-placeholder-strip-original-empty（二开：StripEmptyTextBlocks
+// 预过滤会给原始空 content 补占位文本块，空 system 控制消息在到达这里前已被补成
+// 「单个占位 text 块」；占位块不是客户端正文，判空时必须识别为无正文，
+// 否则 stripAnthropicMessageOutputConfigUnlessBeta 不再整条删除空控制消息。）
 func anthropicMessageContentHasBody(content gjson.Result) bool {
 	switch {
 	case !content.Exists():
@@ -1411,7 +1453,28 @@ func anthropicMessageContentHasBody(content gjson.Result) bool {
 			return true // 无法解析时保守视为有正文
 		}
 		cleaned, _ := stripEmptyTextBlocksFromSlice(blocks)
-		return len(cleaned) > 0
+		if len(cleaned) == 0 {
+			return false
+		}
+		// 全部块都是 StripEmptyTextBlocks 补的占位文本 → 视为无正文。
+		allPlaceholder := true
+		for _, b := range cleaned {
+			blockMap, ok := b.(map[string]any)
+			if !ok {
+				allPlaceholder = false
+				break
+			}
+			if blockMap["type"] != "text" {
+				allPlaceholder = false
+				break
+			}
+			text, _ := blockMap["text"].(string)
+			if text != "(content removed)" && text != "(assistant content removed)" {
+				allPlaceholder = false
+				break
+			}
+		}
+		return !allPlaceholder
 	default:
 		// null 视为无正文；object / number / bool 等非标准形态保守保留。
 		return content.Type != gjson.Null

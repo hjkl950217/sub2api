@@ -274,6 +274,10 @@ func convertLegacyResponsesMessages(cfg *config.Config, mappedModel string, body
 	if err != nil {
 		return converted, fmt.Errorf("normalize legacy Responses messages: %w", err)
 	}
+	// FORK-ANCHOR: legacy-messages-store-include-not-rewritten（二开：responsesRequest.Store 与
+	// responsesRequest.Include 有意不取——C→R 转换固定产出 store=false 与
+	// include:["reasoning.encrypted_content"]，legacy 入口不回写这两个字段，见
+	// applyLegacyResponsesTopLevelFields 上方说明。）
 	// FORK-ANCHOR: legacy-ingress-empty-input-check（二开：Input 是 json.Marshal 产物，nil 切片序列化为
 	// "null" 而非空串，判空需同时识别 "null"）
 	if trimmedInput := bytes.TrimSpace(responsesRequest.Input); len(trimmedInput) == 0 || string(trimmedInput) == "null" {
@@ -463,6 +467,11 @@ func applyLegacyResponsesNonMessagesTopLevelFields(cfg *config.Config, model str
 	return nil
 }
 
+// FORK-ANCHOR: legacy-messages-store-include-not-rewritten（二开：legacy 入口不回写 store/include。
+// C→R 转换（ChatCompletionsToResponses）固定产出 store=false 与 include:["reasoning.encrypted_content"]，
+// 但 convertedLegacyResponsesMessages 有意不携带这两个字段：legacy messages 客户端没有这两个
+// Chat 字段可转换，主动补写会改变请求语义（store 影响服务端历史、include 影响响应体积与
+// 上游能力要求）。裁决：保持现状不回写，差异文档化，留待实测后再定。）
 func applyLegacyResponsesTopLevelFields(request map[string]any, legacy convertedLegacyResponsesMessages) {
 	if legacy.instructions != "" && strings.TrimSpace(firstNonEmptyString(request["instructions"])) == "" {
 		request["instructions"] = legacy.instructions

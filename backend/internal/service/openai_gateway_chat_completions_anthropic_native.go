@@ -76,8 +76,17 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 		return nil, fmt.Errorf("convert chat completions to responses: %w", err)
 	}
 	responsesReq.Model = upstreamModel
+	// FORK-ANCHOR: rm-low-previous-response-id-dropped-warn（二开：转换前记录被丢弃的续接 ID）
+	warnDroppedPreviousResponseID(account, upstreamModel, responsesReq.PreviousResponseID)
 	anthropicReq, err := responsesToAnthropicForAccount(responsesReq, account)
 	if err != nil {
+		// FORK-ANCHOR: responses-anthropic-max-tokens-effort-conflict（二开：显式 max_output_tokens
+		// 低于 thinking 预算是参数冲突，回 400 说明，不走 failover 换号）
+		var conflict *apicompat.AnthropicRequestConflict
+		if errors.As(err, &conflict) {
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", conflict.Error())
+			return nil, err
+		}
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, fmt.Errorf("convert responses to anthropic: %w", err)
 	}

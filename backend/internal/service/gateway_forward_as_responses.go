@@ -105,8 +105,17 @@ func (s *GatewayService) ForwardAsResponses(
 		return nil, err
 	}
 	responsesReq.Model = mappedModel
+	// FORK-ANCHOR: rm-low-previous-response-id-dropped-warn（二开：转换前记录被丢弃的续接 ID）
+	warnDroppedPreviousResponseID(account, mappedModel, responsesReq.PreviousResponseID)
 	anthropicReq, err := responsesToAnthropicForAccount(&responsesReq, account)
 	if err != nil {
+		// FORK-ANCHOR: responses-anthropic-max-tokens-effort-conflict（二开：显式 max_output_tokens
+		// 低于 thinking 预算是参数冲突，回 400 说明，不走 failover 换号）
+		var conflict *apicompat.AnthropicRequestConflict
+		if errors.As(err, &conflict) {
+			writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", conflict.Error())
+			return nil, err
+		}
 		if isClaude55SignedThinkingModel(mappedModel) {
 			writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		}

@@ -63,6 +63,10 @@ func ResponsesToChatCompletionsRequestWithOptions(req *ResponsesRequest, opts *R
 		ServiceTier:         req.ServiceTier,
 		ParallelToolCalls:   req.ParallelToolCalls,
 		Stop:                req.Stop,
+		// FORK-ANCHOR: rc11-prompt-cache-options-copy（二开：复制 prompt_cache_options，与 C→R 对偶一致）
+		PromptCacheOptions: req.PromptCacheOptions,
+		// FORK-ANCHOR: rc11-prompt-cache-key-dropped
+		// prompt_cache_key 显式丢弃：Chat Completions 协议没有对应字段，无处安放。
 	}
 	if req.Reasoning != nil {
 		out.ReasoningEffort = req.Reasoning.Effort
@@ -1158,21 +1162,30 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 				continue
 			}
 			textParts = append(textParts, text)
-			chatParts = append(chatParts, ChatContentPart{Type: "text", Text: text})
+			// FORK-ANCHOR: rc11-prompt-cache-breakpoint-copy（二开：分片级 prompt_cache_breakpoint
+			// 复制到 Chat 分片；text/image/file 三类分片与顶层单分片形态同此规则）
+			chatParts = append(chatParts, ChatContentPart{
+				Type:                  "text",
+				Text:                  text,
+				PromptCacheBreakpoint: part["prompt_cache_breakpoint"],
+			})
 		case "input_image", "image_url":
 			imageURL := rawString(part["image_url"])
 			if imageURL == "" {
 				imageURL = rawNestedString(part["image_url"], "url")
 			}
 			// FORK-ANCHOR: responses-chat-input-image-file-id（二开：仅带 file_id 的 input_image 不再被丢弃，映射为 image_url.file_id）
+			// 已知限制：严格 Chat 上游可能对空 url（仅 file_id）或非标准 file_id 字段回 400，
+			// 由 400 兼容 failover 兜底；此前是直接跳过该分片（不 400 但丢图）。
 			fileID := rawString(part["file_id"])
 			if imageURL == "" && fileID == "" {
 				continue
 			}
 			hasNonText = true
 			chatParts = append(chatParts, ChatContentPart{
-				Type:     "image_url",
-				ImageURL: &ChatImageURL{URL: imageURL, FileID: fileID},
+				Type:                  "image_url",
+				ImageURL:              &ChatImageURL{URL: imageURL, FileID: fileID},
+				PromptCacheBreakpoint: part["prompt_cache_breakpoint"],
 			})
 		case "input_file":
 			// FORK-ANCHOR: responses-chat-input-file-part（二开：input_file 映射为 Chat file 分片，不再被静默丢弃）
@@ -1181,10 +1194,16 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 				continue
 			}
 			hasNonText = true
-			chatParts = append(chatParts, ChatContentPart{Type: "file", File: file})
+			chatParts = append(chatParts, ChatContentPart{
+				Type:                  "file",
+				File:                  file,
+				PromptCacheBreakpoint: part["prompt_cache_breakpoint"],
+			})
 		}
 	}
 
+	// 全 text 分片拼成纯字符串的既有优化保留：该形态下 Chat 请求里只有 content 字符串，
+	// 承载不了分片级 prompt_cache_breakpoint，断点信息在此形态下丢失（已知形态限制）。
 	if !hasNonText {
 		joined, _ := json.Marshal(strings.Join(textParts, "\n\n"))
 		return joined, nil
@@ -1208,13 +1227,16 @@ func chatContentFromSingleResponsesPart(partType string, part map[string]json.Ra
 			imageURL = rawNestedString(part["image_url"], "url")
 		}
 		// FORK-ANCHOR: responses-chat-single-image-file-id（二开：顶层/单分片 input_image 支持 file_id，空图返回空串）
+		// 已知限制：严格 Chat 上游可能对空 url（仅 file_id）或非标准 file_id 字段回 400，
+		// 由 400 兼容 failover 兜底；此前是直接跳过该分片（不 400 但丢图）。
 		fileID := rawString(part["file_id"])
 		if imageURL == "" && fileID == "" {
 			return json.Marshal("")
 		}
 		return json.Marshal([]ChatContentPart{{
-			Type:     "image_url",
-			ImageURL: &ChatImageURL{URL: imageURL, FileID: fileID},
+			Type:                  "image_url",
+			ImageURL:              &ChatImageURL{URL: imageURL, FileID: fileID},
+			PromptCacheBreakpoint: part["prompt_cache_breakpoint"],
 		}})
 	case "input_file":
 		// FORK-ANCHOR: responses-chat-single-input-file（二开：顶层 input_file 映射为 file 分片，空文件返回空串）
@@ -1222,8 +1244,14 @@ func chatContentFromSingleResponsesPart(partType string, part map[string]json.Ra
 		if file == nil {
 			return json.Marshal("")
 		}
-		return json.Marshal([]ChatContentPart{{Type: "file", File: file}})
+		return json.Marshal([]ChatContentPart{{
+			Type:                  "file",
+			File:                  file,
+			PromptCacheBreakpoint: part["prompt_cache_breakpoint"],
+		}})
 	default:
+		// 文本分片返回纯字符串（既有形态），承载不了分片级 prompt_cache_breakpoint，
+		// 断点在此形态下丢失。
 		return json.Marshal(rawString(part["text"]))
 	}
 }

@@ -136,6 +136,36 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 					Text: visibleText,
 				})
 			}
+		// FORK-ANCHOR: cm-anthropic-responses-server-tool-use-item（二开：非流式 server_tool_use
+		// 映射为 web_search_call 输出项；先结算已累积的 text 部分，与 tool_use 分支一致。
+		// 仅 legacy web_search 工具名识别，其它 server 工具忽略。）
+		case "server_tool_use":
+			if isLegacyWebSearchToolName(block.Name) {
+				if len(msgParts) > 0 {
+					outputs = append(outputs, ResponsesOutput{
+						Type:    "message",
+						ID:      generateItemID(),
+						Role:    "assistant",
+						Content: msgParts,
+						Status:  "completed",
+					})
+					msgParts = nil
+				}
+				var inputMap map[string]any
+				if len(block.Input) > 0 {
+					_ = json.Unmarshal(block.Input, &inputMap)
+				}
+				outputs = append(outputs, ResponsesOutput{
+					Type:   "web_search_call",
+					ID:     legacyWebSearchCallID(block.ID, len(outputs)),
+					Status: "completed",
+					Action: &WebSearchAction{
+						Type:  "search",
+						Query: legacyWebSearchQuery(inputMap),
+					},
+				})
+			}
+
 		case "tool_use":
 			// FORK-ANCHOR: responses-anthropic-message-block-order（二开：遇到 tool_use 前先结算已累积的 text 部分）
 			if len(msgParts) > 0 {
@@ -161,6 +191,24 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 				Arguments: args,
 				Status:    "completed",
 			})
+
+		// FORK-ANCHOR: cm-anthropic-responses-web-search-result-sources（二开：非流式
+		// web_search_tool_result 的结果 sources 并入前一个 web_search_call 项的
+		// Action.Sources；未配对的结果忽略。）
+		case "web_search_tool_result":
+			for i := len(outputs) - 1; i >= 0; i-- {
+				if outputs[i].Type != "web_search_call" || outputs[i].Action == nil {
+					continue
+				}
+				var contentRaw any
+				if len(block.Content) > 0 {
+					_ = json.Unmarshal(block.Content, &contentRaw)
+				}
+				if sources := legacyWebSearchSources(contentRaw); len(sources) > 0 {
+					outputs[i].Action.Sources = sources
+				}
+				break
+			}
 		}
 	}
 
@@ -685,6 +733,26 @@ func anthToResHandleContentBlockStart(evt *AnthropicStreamEvent, state *Anthropi
 				Status: "in_progress",
 			},
 		}))
+
+	// FORK-ANCHOR: cm-anthropic-responses-server-tool-use-item（二开：server_tool_use 块
+	// 映射为 web_search_call 输出项的生命周期事件；仅 legacy web_search 工具名识别，
+	// 其它 server 工具（如 code_execution）忽略不映射。）
+	case "server_tool_use":
+		if !isLegacyWebSearchToolName(evt.ContentBlock.Name) {
+			return nil
+		}
+		var inputMap map[string]any
+		if len(evt.ContentBlock.Input) > 0 {
+			_ = json.Unmarshal(evt.ContentBlock.Input, &inputMap)
+		}
+		events = append(events, state.EmitWebSearchCall(ResponsesOutput{
+			Type: "web_search_call",
+			ID:   legacyWebSearchCallID(evt.ContentBlock.ID, state.OutputIndex),
+			Action: &WebSearchAction{
+				Type:  "search",
+				Query: legacyWebSearchQuery(inputMap),
+			},
+		})...)
 	}
 
 	return events
@@ -711,6 +779,13 @@ func anthToResHandleContentBlockDelta(evt *AnthropicStreamEvent, state *Anthropi
 		if evt.Delta.PartialJSON == "" {
 			return nil
 		}
+		// FORK-ANCHOR: cm-anthropic-responses-input-json-delta-guard（二开：没有打开的
+		// function_call 时 input_json_delta 是 stray 帧（如 server_tool_use 块的参数增量），
+		// 清掉 pending 种子直接丢弃，不发 function_call_arguments.delta 污染当前项。）
+		if state.CurrentItemType != "function_call" {
+			state.PendingToolInput = ""
+			return nil
+		}
 		// A real delta supersedes whatever content_block_start carried; keeping
 		// both would splice two complete JSON documents together.
 		state.PendingToolInput = ""
@@ -729,6 +804,12 @@ func anthToResHandleContentBlockDelta(evt *AnthropicStreamEvent, state *Anthropi
 		state.CurrentThinking.Signature = appendStreamString(&state.currentSignatureBuffer, state.CurrentThinking.Signature, evt.Delta.Signature)
 		return nil
 	}
+
+	// FORK-ANCHOR: cm-anthropic-responses-citations-delta-not-modeled（二开：citations_delta
+	// 本轮不建模。原因：AnthropicDelta 没有 citations 字段，加字段要同步改该类型的
+	// 自定义 MarshalJSON（StopSequencePresent 的特例逻辑在那里），且 citations_delta
+	// 的 JSON 形态未实测；丢弃该 delta 不影响文本与工具流，引用信息经非流式
+	// annotation 路径（AppendTextAnnotations）另有承载。待实测 JSON 形态后再决定。）
 
 	return nil
 }

@@ -19,6 +19,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // ---------- CC-12：[DONE] 后停止读取 ----------
@@ -289,4 +290,56 @@ func TestForwardAsRawChatCompletions_ModelRewriteNormalizesSSEDataPrefix(t *test
 			require.NotContains(t, out, prefix+`{"id"`, "不得保留未规范化的原始前缀")
 		})
 	}
+}
+
+// ---------- CC-27：Cline 式信封分片的模型回写 ----------
+
+// 流式信封分片没有顶层 model，模型名在 data.model；顶层缺失时回写信封内字段，
+// SSE 前缀保持规范化的 "data: "。
+func TestReplaceModelInSSELine_EnvelopedModelRewritten(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+
+	t.Run("data.model rewritten when top-level absent", func(t *testing.T) {
+		line := `data: {"success":true,"data":{"model":"zhipu/glm-5.3","choices":[]}}`
+		out := svc.replaceModelInSSELine(line, "zhipu/glm-5.3", "public")
+		require.True(t, strings.HasPrefix(out, "data: "), "前缀必须规范化: %s", out)
+		require.Equal(t, "public", gjson.GetBytes([]byte(strings.TrimPrefix(out, "data: ")), "data.model").String(), out)
+		require.False(t, gjson.Get(strings.TrimPrefix(out, "data: "), "model").Exists(),
+			"顶层原本没有 model 键，不得凭空添加: %s", out)
+	})
+
+	t.Run("data.response.model rewritten when top-level absent", func(t *testing.T) {
+		line := `data: {"success":true,"data":{"response":{"model":"zhipu/glm-5.3"}}}`
+		out := svc.replaceModelInSSELine(line, "zhipu/glm-5.3", "public")
+		require.True(t, strings.HasPrefix(out, "data: "), "前缀必须规范化: %s", out)
+		require.Equal(t, "public", gjson.GetBytes([]byte(strings.TrimPrefix(out, "data: ")), "data.response.model").String(), out)
+	})
+
+	t.Run("top-level model wins", func(t *testing.T) {
+		line := `data: {"model":"zhipu/glm-5.3","data":{"model":"inner-alias"}}`
+		out := svc.replaceModelInSSELine(line, "zhipu/glm-5.3", "public")
+		require.Equal(t, "public", gjson.GetBytes([]byte(strings.TrimPrefix(out, "data: ")), "model").String(), out)
+		require.Equal(t, "inner-alias", gjson.GetBytes([]byte(strings.TrimPrefix(out, "data: ")), "data.model").String(),
+			"顶层已有 model 时 data.model 不动: %s", out)
+	})
+
+	t.Run("fromModel empty leaves line untouched", func(t *testing.T) {
+		line := `data: {"success":true,"data":{"model":"zhipu/glm-5.3"}}`
+		require.Equal(t, line, svc.replaceModelInSSELine(line, "", "public"))
+	})
+}
+
+// replaceModelInResponseBody 在顶层 model 缺失时回写信封内 data.model。
+func TestReplaceModelInResponseBody_EnvelopedModelRewritten(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+
+	body := []byte(`{"success":true,"data":{"model":"zhipu/glm-5.3","choices":[]}}`)
+	out := svc.replaceModelInResponseBody(body, "zhipu/glm-5.3", "public")
+	require.Equal(t, "public", gjson.GetBytes(out, "data.model").String(), string(out))
+	require.False(t, gjson.GetBytes(out, "model").Exists(), "顶层不得凭空添加 model: %s", string(out))
+
+	withTop := []byte(`{"model":"zhipu/glm-5.3","data":{"model":"inner-alias"}}`)
+	outTop := svc.replaceModelInResponseBody(withTop, "zhipu/glm-5.3", "public")
+	require.Equal(t, "public", gjson.GetBytes(outTop, "model").String(), string(outTop))
+	require.Equal(t, "inner-alias", gjson.GetBytes(outTop, "data.model").String(), "顶层已有 model 时 data.model 不动: %s", string(outTop))
 }

@@ -232,6 +232,30 @@ func TestRound5TagGuardToolCallThenTaggedText(t *testing.T) {
 	require.Equal(t, 1, r.toolUses)
 }
 
+// FORK-ANCHOR: cc-anthropic-bridge-tag-guard-thinking-after-text-test（二开：text 块之后
+// 守卫新识别出的 thinking 片段降级并入 text，不再新开 thinking 块）
+func TestRound5TagGuardThinkingAfterTextDowngraded(t *testing.T) {
+	state := NewChatCompletionsToAnthropicStreamState("deepseek-v4")
+	// message_start 必须先于任何 content_block_start（生命周期断言要求）。
+	events := append([]AnthropicStreamEvent{}, ensureCCAnthropicMessageStart(state)...)
+	events = append(events, state.ccGuardEmitSpans([]ccTextSpan{
+		{Kind: ccTextSpanText, Text: "answer"},
+		{Kind: ccTextSpanThinking, Text: "secret"},
+	})...)
+	events = append(events, FinalizeChatCompletionsAnthropicStream(state)...)
+	assertStrictAnthropicBlockLifecycle(t, events)
+	r := r5Summarize(t, events)
+	require.Equal(t, 1, r.textBlocks, "只允许一个 text 块: %v", r)
+	require.Equal(t, "answersecret", r.text)
+	require.Empty(t, r.thinking)
+	require.Equal(t, 0, r.thinkBlock, "不得出现 thinking 块")
+	for _, ev := range events {
+		if ev.Type == "content_block_start" && ev.ContentBlock != nil {
+			require.NotEqual(t, "thinking", ev.ContentBlock.Type)
+		}
+	}
+}
+
 func TestRound5TagGuardNonStream(t *testing.T) {
 	resp := &ChatCompletionsResponse{
 		ID:    "chatcmpl_r5",

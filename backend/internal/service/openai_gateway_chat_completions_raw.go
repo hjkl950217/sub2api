@@ -814,6 +814,14 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		// 上下文超限这类确定性错误换号只会把请求在整池账号上重放一遍。
 		// 403 与事件分类口径对齐：仅账号级/凭据信号才换号，请求级权限拒绝不重放。
 		shouldFailover := !ccStreamErrorIsDeterministic(streamFailure.Payload, streamFailure.Message)
+		// FORK-ANCHOR: cc01-finish-response-failed-event-type
+		// response.failed 事件的收尾判定与 handleLine 对齐：改用 openAIStreamFailedEvent
+		// 专用判定，避免同一个事件在循环内判成"可换号"、收尾又判成"不可换号"（或反之）。
+		// 窄判定（ccStreamErrorIsDeterministic）保留给其余事件。
+		streamFailurePayloadType := strings.TrimSpace(gjson.GetBytes(streamFailure.Payload, "type").String())
+		if streamFailurePayloadType == "response.failed" || strings.TrimSpace(streamFailureEventType) == "response.failed" {
+			shouldFailover = openAIStreamFailedEventShouldFailover(account, streamFailure.Payload, streamFailure.Message)
+		}
 		if shouldFailover &&
 			openAIStreamFailedEventSemanticStatus(account, streamFailure.Payload, streamFailure.Message) == http.StatusForbidden &&
 			!openAIStream403AccountFailure(streamFailure.Payload, streamFailure.Message) {
@@ -1204,12 +1212,21 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
 	}
-	observer.ObserveOpenAI(respBody, strings.TrimSpace(gjson.GetBytes(respBody, "type").String()))
-	MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, respBody, requestID)
+	// FORK-ANCHOR: cc19-envelope-passthrough-observe
+	// Cline 等上游把非流式响应包在 {"success":true,"data":{...}} 里。观察、安全标记、
+	// reasoning 归一化与模型回写全部作用于解包后的 payload，否则这些钩子看不到
+	// data 里的内容（模型观察不到、安全事件留不下证据、reasoning_content 补不出来）。
+	enveloped := ccDataEnvelopePresent(respBody)
+	payload := unwrapCCDataEnvelope(respBody)
+	unwrapped := payload
+	observer.ObserveOpenAI(payload, strings.TrimSpace(gjson.GetBytes(payload, "type").String()))
+	MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, payload, requestID)
 
 	var usage OpenAIUsage
 	// FORK-ANCHOR: cc-raw-usage-recognizable-fields（二开：C→C 非流式使用严格 usage 提取，空对象/字段未识别按缺失告警）
-	if parsedUsage, ok := extractRawChatCompletionsUsage(respBody); ok {
+	// 提取作用于解包后的 payload，与上面的观察/安全标记同源（extractRawChatCompletionsUsage
+	// 本身也兼容 data.usage，两处口径一致）。
+	if parsedUsage, ok := extractRawChatCompletionsUsage(payload); ok {
 		usage = parsedUsage
 	} else {
 		// FORK-ANCHOR: cc-raw-nonstream-missing-usage-warn（二开：usage 缺失或解析失败记 warn 日志，仍按 0 计费）
@@ -1233,13 +1250,26 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 			zap.Int64("account_id", accountID),
 		)
 	}
+	// 已知限制：responseModel 只读顶层 model，Cline 式信封下取空串，Grok 计费校验
+	// 因此拿不到上游回显模型（信封响应本批不修）。留待后续单独处理。
 	responseModel := gjson.GetBytes(respBody, "model").String()
 	if requiresBillableGrokChatUsage(account, billingModel, upstreamModel, responseModel) && !hasBillableGrokChatUsage(usage) {
 		upstreamRequestID := firstNonEmpty(requestID, resp.Header.Get("xai-request-id"))
 		return nil, newGrokMissingUsageFailoverError(c, account, upstreamRequestID)
 	}
-	respBody = applyRawChatCompletionsReasoningCompatResponse(account, upstreamModel, respBody)
-	respBody = s.replaceModelInResponseBody(respBody, upstreamModel, originalModel)
+	payload = applyRawChatCompletionsReasoningCompatResponse(account, upstreamModel, payload)
+	payload = s.replaceModelInResponseBody(payload, upstreamModel, originalModel)
+	// 改写结果写回响应体：信封形态包回 data 字段（客户端仍拿到 Cline 式信封），
+	// 非信封形态直接用改写后的 payload。
+	if enveloped {
+		if !bytes.Equal(payload, unwrapped) {
+			if rewrapped, rerr := sjson.SetRawBytes(respBody, "data", payload); rerr == nil {
+				respBody = rewrapped
+			}
+		}
+	} else {
+		respBody = payload
+	}
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)

@@ -315,11 +315,14 @@ func TestGeminiForwardAsResponses_PreviousResponseID_NonStreamingAndStreaming(t 
 			}
 
 			// Turn 2: previous_response_id + budget 4096 (matches responses_previous_response_id_budget4096)
+			// FORK-ANCHOR: responses-anthropic-max-tokens-effort-conflict（二开：显式 max_output_tokens
+			// 等于/低于 medium thinking 预算 4096 会触发 R→M-05 的 400 冲突；本用例验的是
+			// previous_response_id 续接链路，把显式值调大到高于预算，保持原语义不变。）
 			code2, resp2 := sendTurn(map[string]any{
 				"model":                "gemini-4-hydrogen",
 				"previous_response_id": resp1ID,
 				"input":                "What was the secret code?",
-				"max_output_tokens":    4096,
+				"max_output_tokens":    5000,
 				"reasoning":            map[string]any{"effort": "medium"},
 				"store":                true,
 				"stream":               stream,

@@ -682,6 +682,10 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 	var firstTokenMs *int
 	clientDisconnected := false
 	sawTerminalEvent := false
+	// FORK-ANCHOR: mm-low-native-empty-stream-failover-eof（二开：跟踪是否收到过非 ping 的
+	// data 事件。ping 会让 c.Writer.Written() 恒 true，只看 Written() 无法区分
+	// 「已输出内容」与「只收到 keepalive」，空流判定必须单独排除 ping。）
+	sawNonPingData := false
 	// FORK-ANCHOR: native-anthropic-thinking-signature-backfill（流式：空签名 thinking 块在 stop 前补合成签名）
 	// FORK-ANCHOR: native-anthropic-thinking-signature-multi-slot（按块独立的补签槽位）
 	var sigGuard nativeAnthropicThinkingSigGuard
@@ -848,8 +852,11 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 
 	// FORK-ANCHOR: native-anthropic-stream-interruption-error-event（二开：已输出后流中断补 Anthropic
 	// 标准 event: error，与 M→R 的 writeInterruptionError 对齐；未输出时不写，交给上层 failover）
+	// FORK-ANCHOR: mm-low-native-empty-stream-failover-eof（二开：只收到 ping 时
+	// c.Writer.Written() 已为 true 但客户端没收到任何语义内容，不应写中断 error 帧，
+	// 交给上层 failover 换号；判定改用 sawNonPingData。）
 	writeInterruptionError := func() {
-		if clientDisconnected || !c.Writer.Written() {
+		if clientDisconnected || !sawNonPingData {
 			return
 		}
 		writeAnthropicError(c, http.StatusBadGateway, "api_error", "Upstream stream interrupted")
@@ -867,6 +874,16 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 					flusher.Flush()
 				}
 				if !sawTerminalEvent {
+					// FORK-ANCHOR: mm-low-native-empty-stream-failover-eof（二开：空流/缺终止且
+					// 未输出任何内容（含只收到 ping）时返回 502 UpstreamFailoverError 换号，
+					// 对齐 API 透传（gateway_anthropic_passthrough.go）；已输出则保持普通 error。）
+					if !clientDisconnected && !sawNonPingData && !usage.hasObservedTokens() {
+						return nil, &UpstreamFailoverError{
+							StatusCode:             http.StatusBadGateway,
+							ResponseBody:           []byte(anthropicEmptyStreamErrorJSON),
+							RetryableOnSameAccount: account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(http.StatusBadGateway),
+						}
+					}
 					writeInterruptionError()
 					return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime),
 						fmt.Errorf("stream usage incomplete: missing terminal event")
@@ -914,6 +931,11 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				joined := strings.Join(frameDataLines, "\n")
 				trimmed := strings.TrimSpace(joined)
 				if anthropicSSEDataPayloadComplete(trimmed) {
+					// FORK-ANCHOR: mm-low-native-empty-stream-failover-eof（二开：与 API 透传同口径，
+					// ping 之外的完整 data 事件才算输出过内容）
+					if !strings.EqualFold(strings.TrimSpace(gjson.Get(trimmed, "type").String()), "ping") {
+						sawNonPingData = true
+					}
 					observer.ObserveAnthropic([]byte(trimmed))
 					if anthropicStreamEventIsTerminal("", trimmed) {
 						sawTerminalEvent = true
@@ -977,6 +999,16 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 					fmt.Errorf("stream usage incomplete after timeout")
 			}
 			logger.LegacyPrintf("service.gateway", "[CN Anthropic 直通] Stream data interval timeout: account=%d model=%s interval=%s", account.ID, upstreamModel, streamInterval)
+			// FORK-ANCHOR: mm-low-native-empty-stream-failover-timeout（二开：与 EOF 分支同款——
+			// 未输出任何内容（含只收到 ping）时返回 502 UpstreamFailoverError 换号；
+			// 已输出则保持普通 error。）
+			if !sawNonPingData && !usage.hasObservedTokens() {
+				return nil, &UpstreamFailoverError{
+					StatusCode:             http.StatusBadGateway,
+					ResponseBody:           []byte(anthropicEmptyStreamErrorJSON),
+					RetryableOnSameAccount: account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(http.StatusBadGateway),
+				}
+			}
 			if s.rateLimitService != nil {
 				s.rateLimitService.HandleStreamTimeout(ctx, account, upstreamModel)
 			}

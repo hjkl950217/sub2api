@@ -141,6 +141,27 @@ func TestResponsesToAnthropic_UserMessageWithOnlyFileIDIsKeptAsFileSource(t *tes
 	require.Contains(t, string(messages[0].Content), `"type":"file","file_id":"file_1"`)
 }
 
+// FORK-ANCHOR: responses-anthropic-files-api-capability-test（二开：能力位置 true 时
+// file_id 不再下发 source.type=file，降级为 text 占位块）
+func TestResponsesToAnthropic_DisableFileSourceDowngradesFileIDToText(t *testing.T) {
+	var req ResponsesRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"model":"glm-5.2","input":[{"type":"message","role":"user","content":[{"type":"input_file","file_id":"file_1"}]}]}`), &req))
+	out, err := ResponsesToAnthropicRequestWithOptions(&req, ResponsesAnthropicOptions{DisableFileSource: true})
+	require.NoError(t, err)
+	require.Len(t, out.Messages, 1)
+	require.NotContains(t, string(out.Messages[0].Content), `"type":"file"`)
+	require.Contains(t, string(out.Messages[0].Content), `[file_id 引用，上游不支持 Files API: file_1]`)
+	requireAnthropicMessagesAreSendable(t, out.Messages)
+
+	var imgReq ResponsesRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"model":"glm-5.2","input":[{"type":"message","role":"user","content":[{"type":"input_image","file_id":"file_2"}]}]}`), &imgReq))
+	imgOut, err := ResponsesToAnthropicRequestWithOptions(&imgReq, ResponsesAnthropicOptions{DisableFileSource: true})
+	require.NoError(t, err)
+	require.Len(t, imgOut.Messages, 1)
+	require.NotContains(t, string(imgOut.Messages[0].Content), `"type":"image"`)
+	require.Contains(t, string(imgOut.Messages[0].Content), `[file_id 引用，上游不支持 Files API: file_2]`)
+}
+
 // 未知分片（非 file_id 引用）仍然无法转换，整条消息丢掉。
 func TestResponsesToAnthropic_UserMessageWithOnlyUnknownPartsIsDropped(t *testing.T) {
 	messages := responsesToAnthropicMessages(t, `[

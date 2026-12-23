@@ -723,6 +723,11 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					if !sawInBandError {
 						writeInterruptionError()
 					}
+					// FORK-ANCHOR: mm-low-missing-terminal-not-in-ops-taxonomy（二开：该 error 文案只用于
+					// Go 层返回值与日志；客户端可见错误与 ops 落库由 finalizeInBandError / handler 统一
+					// 兜底决定（落库 message 为 `Upstream request failed`），因此
+					// channel_monitor_v2_error_taxonomy 的 `missing terminal event` needle 对该场景
+					// 从未命中，无需改分类器（Go 与 SQL 两份保持锁步不动）。）
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, fmt.Errorf("stream usage incomplete: missing terminal event")
 				}
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil

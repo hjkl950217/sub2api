@@ -413,6 +413,8 @@ func (s *OpenAIGatewayService) scanCCStream(
 		if validUsage != nil {
 			st.Usage = *validUsage
 			st.UsageSeen = true
+			// FORK-ANCHOR: cc15-usage-zero-field-backfill（二开：客户端可见 usage 只填零字段）
+			fillCCUsageZeroFields(chunk.Usage, *validUsage)
 		}
 		// FORK-ANCHOR: cc-fallback-stream-usage-strict-chunk（二开：剥离 chunk 上的无效 usage，避免下游桥接状态被空用量清零）
 		if chunk.Usage != nil && validUsage == nil {
@@ -650,7 +652,14 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 		// FORK-ANCHOR: cc-fallback-nonstream-usage-strict（二开：回退路径非流式使用严格 usage 提取，空对象/字段未识别按缺失处理）
 		usage, usageOK = extractRawChatCompletionsUsage(respBody)
 	}
-	if !usageOK {
+	// FORK-ANCHOR: cc15-usage-zero-field-backfill（二开：严格提取成功时把值回填进客户端
+	// 可见的 usage 对象，只填零字段，保留已解析出的 reasoning_tokens 等字段）
+	if usageOK {
+		if ccResp.Usage == nil {
+			ccResp.Usage = &apicompat.ChatUsage{}
+		}
+		fillCCUsageZeroFields(ccResp.Usage, usage)
+	} else {
 		// FORK-ANCHOR: cc-fallback-nonstream-missing-usage-warn（二开：usage 缺失或无法识别时记 warn，仍按 0 计费）
 		// FORK-ANCHOR: cc-fallback-nonstream-usage-clear-unrecognized（二开：严格提取失败时清掉结构体里的不可识别
 		// usage，避免客户端看到 total_tokens 而计费为 0）
@@ -658,6 +667,43 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 		logCCFallbackMissingUsage(c, account, resp, "openai chat completions fallback: upstream response missing usage", resp.Header.Get("x-request-id"), upstreamModel)
 	}
 	return &ccResp, usage, nil
+}
+
+// fillCCUsageZeroFields 把严格提取出的 usage 回填到客户端可见的 CC usage 对象，
+// 只填仍为 0 的字段：上游用 Anthropic 风格字段名（input_tokens/output_tokens）时
+// apicompat.ChatUsage 解析不出值，客户端会看到全 0 而计费非 0。
+//
+// 已有值一律不覆盖，已解析出的 prompt_tokens_details（如 reasoning_tokens）保持原样。
+// total_tokens 在任一来源值非 0 时按输入+输出补齐。
+// FORK-ANCHOR: cc15-usage-zero-field-backfill（二开：回退路径客户端可见 usage 零字段回填）
+func fillCCUsageZeroFields(target *apicompat.ChatUsage, usage OpenAIUsage) {
+	if target == nil {
+		return
+	}
+	if target.PromptTokens == 0 && usage.InputTokens > 0 {
+		target.PromptTokens = usage.InputTokens
+	}
+	if target.CompletionTokens == 0 && usage.OutputTokens > 0 {
+		target.CompletionTokens = usage.OutputTokens
+	}
+	if target.TotalTokens == 0 && (target.PromptTokens > 0 || target.CompletionTokens > 0) {
+		target.TotalTokens = target.PromptTokens + target.CompletionTokens
+	}
+	if usage.CacheReadInputTokens <= 0 && usage.CacheCreationInputTokens <= 0 {
+		return
+	}
+	if target.PromptTokensDetails == nil &&
+		(usage.CacheReadInputTokens > 0 || usage.CacheCreationInputTokens > 0) {
+		target.PromptTokensDetails = &apicompat.ChatTokenDetails{}
+	}
+	if target.PromptTokensDetails != nil {
+		if target.PromptTokensDetails.CachedTokens == 0 && usage.CacheReadInputTokens > 0 {
+			target.PromptTokensDetails.CachedTokens = usage.CacheReadInputTokens
+		}
+		if target.PromptTokensDetails.CacheCreationTokens == 0 && usage.CacheCreationInputTokens > 0 {
+			target.PromptTokensDetails.CacheCreationTokens = usage.CacheCreationInputTokens
+		}
+	}
 }
 
 // stripCCMalformedUsage 从 CC 载荷中移除顶层 usage 字段，供 usage 畸形导致结构体
@@ -716,6 +762,18 @@ func unwrapCCDataEnvelope(body []byte) []byte {
 		return body
 	}
 	return []byte(inner.Raw)
+}
+
+// ccDataEnvelopePresent 判定响应体是否为 Cline 式信封（顶层无 choices、data 是对象且
+// data.choices 存在）。与 unwrapCCDataEnvelope 共用同一判定条件：前者回答"要不要解包"，
+// 这里回答"是不是信封形态"，供调用方决定改写后要不要重新包回去。
+// FORK-ANCHOR: cc19-envelope-passthrough-observe（二开：信封形态判定，与解包条件同源）
+func ccDataEnvelopePresent(body []byte) bool {
+	if gjson.GetBytes(body, "choices").Exists() {
+		return false
+	}
+	inner := gjson.GetBytes(body, "data")
+	return inner.IsObject() && inner.Get("choices").Exists()
 }
 
 // writeOpenAIResponsesFallbackError 以 /v1/responses 回退路径的既有错误格式回写

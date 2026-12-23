@@ -96,7 +96,7 @@ func TestResponsesToAnthropic_AssistantContentObjectDegradesToString(t *testing.
 
 func TestResponsesContentFallbackHandlesScalars(t *testing.T) {
 	for _, raw := range []string{`{"text":"hi"}`, `42`, `true`} {
-		user, err := convertResponsesUserToAnthropicContent(json.RawMessage(raw))
+		user, err := convertResponsesUserToAnthropicContent(json.RawMessage(raw), false)
 		require.NoError(t, err)
 		require.True(t, json.Valid(user), "user content 必须是合法 JSON: %s", user)
 		var userStr string

@@ -93,6 +93,15 @@ func TestStreamAccumulationAnthropicCopiedStateBranches(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			original := NewAnthropicEventToResponsesState()
 			original.PreserveThinkingSignatures = true
+			// FORK-ANCHOR: cm-anthropic-responses-input-json-delta-guard-test（二开：arguments
+			// 用例的 stray delta 守卫只接受已打开 function_call 项时的 input_json_delta；
+			// 夹具先开 tool_use 块，与真实流顺序一致。）
+			if tc.blockType == "tool_use" {
+				AnthropicEventToResponsesEvents(&AnthropicStreamEvent{
+					Type:         "content_block_start",
+					ContentBlock: &AnthropicContentBlock{Type: "tool_use", ID: "call_seed", Name: "tool"},
+				}, original)
+			}
 			appendDelta := func(state *AnthropicEventToResponsesState, value string) {
 				AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "content_block_delta", Delta: tc.delta(value)}, state)
 			}

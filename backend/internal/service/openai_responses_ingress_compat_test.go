@@ -452,3 +452,27 @@ func TestNormalizeOpenAIResponsesLegacyIngressPreservesAssistantMediaBlocks(t *t
 	require.Equal(t, "spec.pdf", gjson.GetBytes(normalized, "input.1.content.1.filename").String())
 	require.Equal(t, "data:application/pdf;base64,BBBB", gjson.GetBytes(normalized, "input.1.content.1.file_data").String())
 }
+
+// FORK-ANCHOR: legacy-messages-store-include-not-rewritten-test（二开：legacy 入口不回写
+// store/include 的现状锁定；客户端未传时 normalized body 不得凭空出现这两个字段）
+func TestNormalizeOpenAIResponsesLegacyIngressDoesNotInjectStoreOrInclude(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}]}`)
+
+	normalized, changed, err := normalizeOpenAIResponsesLegacyIngress(body)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.False(t, gjson.GetBytes(normalized, "store").Exists(), "未传 store 时不得补写: %s", normalized)
+	require.False(t, gjson.GetBytes(normalized, "include").Exists(), "未传 include 时不得补写: %s", normalized)
+}
+
+// FORK-ANCHOR: legacy-messages-store-include-not-rewritten-test（二开：客户端显式传入的
+// store/include 属于原生 Responses 字段，归一化原值保留、不改写不删除）
+func TestNormalizeOpenAIResponsesLegacyIngressKeepsExplicitStoreAndInclude(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}],"store":true,"include":["code_interpreter_file"]}`)
+
+	normalized, changed, err := normalizeOpenAIResponsesLegacyIngress(body)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, gjson.True, gjson.GetBytes(normalized, "store").Type, "%s", normalized)
+	require.Equal(t, "code_interpreter_file", gjson.GetBytes(normalized, "include.0").String(), "%s", normalized)
+}

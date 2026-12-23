@@ -54,6 +54,55 @@ func TestStripEmptyTextBlocks_AllEmptyContentGetsPlaceholder(t *testing.T) {
 	require.Equal(t, "(assistant content removed)", assistantBlock["text"])
 }
 
+func TestStripEmptyTextBlocks_OriginalEmptyContentGetsPlaceholder(t *testing.T) {
+	input := []byte(`{"messages":[` +
+		`{"role":"user","content":[]},` +
+		`{"role":"assistant","content":[]}]}`)
+
+	out := StripEmptyTextBlocks(input)
+	requireMessageContentNonEmpty(t, out)
+
+	var req map[string]any
+	require.NoError(t, json.Unmarshal(out, &req))
+	msgs := req["messages"].([]any)
+	require.Len(t, msgs, 2)
+
+	userContent := msgs[0].(map[string]any)["content"].([]any)
+	require.Len(t, userContent, 1)
+	userBlock := userContent[0].(map[string]any)
+	require.Equal(t, "text", userBlock["type"])
+	require.Equal(t, "(content removed)", userBlock["text"])
+
+	assistantContent := msgs[1].(map[string]any)["content"].([]any)
+	require.Len(t, assistantContent, 1)
+	assistantBlock := assistantContent[0].(map[string]any)
+	require.Equal(t, "text", assistantBlock["type"])
+	require.Equal(t, "(assistant content removed)", assistantBlock["text"])
+}
+
+func TestStripEmptyTextBlocks_OriginalEmptyNestedToolResultGetsPlaceholder(t *testing.T) {
+	input := []byte(`{"messages":[{"role":"user","content":[` +
+		`{"type":"tool_result","tool_use_id":"t1","content":[]}]}]}`)
+
+	out := StripEmptyTextBlocks(input)
+	require.False(t, strings.Contains(string(out), `"content":[]`), "嵌套 content 不得为空数组: %s", string(out))
+
+	var req map[string]any
+	require.NoError(t, json.Unmarshal(out, &req))
+	msgs := req["messages"].([]any)
+	require.Len(t, msgs, 1)
+	content := msgs[0].(map[string]any)["content"].([]any)
+	require.Len(t, content, 1)
+	toolResult := content[0].(map[string]any)
+	require.Equal(t, "tool_result", toolResult["type"])
+	require.Equal(t, "t1", toolResult["tool_use_id"])
+	nestedContent := toolResult["content"].([]any)
+	require.Len(t, nestedContent, 1)
+	nestedBlock := nestedContent[0].(map[string]any)
+	require.Equal(t, "text", nestedBlock["type"])
+	require.Equal(t, "(content removed)", nestedBlock["text"])
+}
+
 func TestStripEmptyTextBlocks_NestedToolResultAllEmptyGetsPlaceholder(t *testing.T) {
 	input := []byte(`{"messages":[{"role":"user","content":[` +
 		`{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":""}]}]}]}`)
