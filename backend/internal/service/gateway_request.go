@@ -734,6 +734,13 @@ func StripEmptyTextBlocks(body []byte) []byte {
 		if !ok {
 			continue
 		}
+		// FORK-ANCHOR: empty-content-placeholder-strip-skip-control-message（二开：message-level output_config
+		// 控制消息（per-turn-control 的 {"role":"system","content":[],"output_config":{...}}）的空 content
+		// 是有意的（见 stripAnthropicMessageOutputConfigUnlessBeta 注释），补占位文本块会改语义，还会让
+		// anthropicMessageContentHasBody 把占位当正文、缺 beta 时不再整条删除，这里整条跳过。）
+		if _, hasControl := msgMap["output_config"]; hasControl {
+			continue
+		}
 		content, ok := msgMap["content"].([]any)
 		if !ok {
 			continue

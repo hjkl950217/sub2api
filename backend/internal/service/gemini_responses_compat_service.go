@@ -176,7 +176,18 @@ func geminiResponseToResponses(
 			}
 		}
 		if wsItems := geminiGroundingToResponsesWebSearchItems(groundingInfo); len(wsItems) > 0 {
-			responsesResp.Output = append(wsItems, responsesResp.Output...)
+			// FORK-ANCHOR: gemini-responses-grounding-dedup-web-search-call（二开：Gemini 路径的
+			// web_search_call 统一由 grounding 生成（含 queries/sources）；AnthropicToResponsesResponse
+			// 会把中间 Claude 响应里的 server_tool_use 块映射成信息更少的 web_search_call 项，
+			// 先过滤掉再前置 grounding 项，避免重复。）
+			deduped := make([]apicompat.ResponsesOutput, 0, len(responsesResp.Output))
+			for _, item := range responsesResp.Output {
+				if item.Type == "web_search_call" {
+					continue
+				}
+				deduped = append(deduped, item)
+			}
+			responsesResp.Output = append(wsItems, deduped...)
 		}
 	}
 
