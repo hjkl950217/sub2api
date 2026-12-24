@@ -567,7 +567,10 @@ func TestOpenAICompatibility400DisabledQueuePingBaseline(t *testing.T) {
 			if chat {
 				c.Request = httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5.2","stream":true,"messages":[{"role":"user","content":"hello"}]}`))
 				h.ChatCompletions(c)
-				want = `{"error":{"message":"Unsupported content type","type":"invalid_request_error"}}`
+				// 吸收上游 0.2.32 keepalive 提交（f05fbb5ff/b45056f4e 等）：响应已以 SSE 提交
+				// （queue ping 已 flush）后，chat 错误改写 SSE error 帧（data: 行 + 空行），
+				// 不再回落到裸 JSON。/v1/responses 分支未变，仍写原始 JSON 错误（见下）。
+				want = `data: {"error":{"message":"Unsupported content type","type":"invalid_request_error"}}` + "\n\n"
 			} else {
 				c.Request = httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"gpt-5.2","stream":true,"input":"hello"}`))
 				h.Responses(c)
@@ -575,7 +578,8 @@ func TestOpenAICompatibility400DisabledQueuePingBaseline(t *testing.T) {
 			require.Equal(t, []int64{1}, upstream.calls)
 			require.Equal(t, 200, rec.Code)
 			require.Equal(t, "text/event-stream", rec.Result().Header.Get("Content-Type"))
-			// v0.2.26 flushes queue comments, then writes its original JSON error.
+			// 先 flush queue ping 注释；随后 chat 分支写 SSE error 帧（上游 0.2.32 keepalive 后语义），
+			// responses 分支仍写原始 JSON 错误（v0.2.26 起的既有行为，未变）。
 			require.True(t, strings.HasPrefix(rec.Body.String(), string(SSEPingFormatComment)))
 			require.Equal(t, want, strings.TrimLeft(rec.Body.String(), ":\n"))
 		})
