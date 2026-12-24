@@ -868,12 +868,18 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					if anthropicStreamEventIsTerminal("", complete) {
 						sawTerminalEvent = true
 					}
-					if firstTokenMs == nil && complete != "" && complete != "[DONE]" {
+					// FORK-ANCHOR: anthropic-first-token-exclude-ping（吸收上游 0.2.32 ca0a0e7b8：complete 块内同样排除 ping）
+					if firstTokenMs == nil && !isPingEvent && complete != "" && complete != "[DONE]" {
 						ms := int(time.Since(startTime).Milliseconds())
 						firstTokenMs = &ms
 					}
 					parseSSEUsagePassthrough(joined, usage)
 					frameDataLines = frameDataLines[:0]
+				}
+				// FORK-ANCHOR: anthropic-first-token-exclude-ping（吸收上游 0.2.32 ca0a0e7b8：ping 不计首 token）
+				if firstTokenMs == nil && !isPingEvent && trimmed != "" && trimmed != "[DONE]" {
+					ms := int(time.Since(startTime).Milliseconds())
+					firstTokenMs = &ms
 				}
 				if clientModel != "" && dataType == "message_start" && gjson.Get(data, "message.model").Exists() {
 					if rewritten, err := sjson.Set(data, "message.model", clientModel); err == nil {

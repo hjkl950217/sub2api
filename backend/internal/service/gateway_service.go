@@ -219,7 +219,8 @@ func anthropicStreamEventIsTerminal(eventName, data string) bool {
 	return gjson.Get(trimmed, "type").String() == "message_stop"
 }
 
-// anthropicSSELineIsHeartbeat 判断上游 SSE 行是否为不携带真实数据的心跳流量。
+// FORK-ANCHOR: anthropic-sse-line-is-heartbeat（二开：判断上游 SSE 行是否为不携带真实数据的心跳流量，
+// 调用方不得用它刷新「数据间隔」计时；与上游 anthropicStreamDataIsPing 语义/调用点不同，两函数并存）
 //
 // 背景：Anthropic 长流会周期性发送心跳（`: ping` 注释、`event: ping`、
 // `data: {"type":"ping"}`）。流式泵曾对读到的每一行刷新 lastReadAt，导致
@@ -247,6 +248,12 @@ func anthropicSSELineIsHeartbeat(line string) bool {
 		return false
 	}
 	return gjson.Get(payload, "type").String() == "ping"
+}
+
+// anthropicStreamDataIsPing reports whether an Anthropic SSE data payload is a
+// ping event, which only keeps the connection alive and carries no output.
+func anthropicStreamDataIsPing(data string) bool {
+	return gjson.Get(data, "type").String() == "ping"
 }
 
 // Preserve nil (use defaults) versus a non-nil empty catalog (no models).
@@ -910,6 +917,9 @@ type UpstreamFailoverError struct {
 	// account over a fresh connection; the reset is not an account failure and
 	// must not trigger sticky-session escape or a schedule-result failure.
 	ConnectionResetBeforeOutput bool
+	// streamUsageLimitReached 标记流内 usage_limit_reached：账号未消耗同账号重试窗口
+	// 就直接切换，因此换号只受常规切换上限约束，不受 OAuth 429 的账号数上限约束。
+	streamUsageLimitReached bool
 }
 
 func (e *UpstreamFailoverError) Error() string {

@@ -266,8 +266,11 @@ func normalizeClaudeOAuthRequestBody(body []byte, modelID string, opts claudeOAu
 	// Only legacy requests retain the old CLI temperature top-up. Explicit
 	// client parameters remain untouched so upstream validation is not bypassed.
 	samplingLocked := claude.IsSonnet55(modelID) || claude.IsHaiku55(modelID)
+	// FORK-ANCHOR: claude-oauth-legacy-sampling-topup（二开：仅 legacy 路径补 temperature 默认值；
+	// 吸收上游 0.2.32：并上 claude.Claude56ModelID 排除，5.6 在 legacy 路径同样拒绝采样参数，不补）
 	if opts.apiVersion == claude.LegacyAPIVersion &&
-		!gjson.GetBytes(out, "temperature").Exists() && !claude.IsOpus55(modelID) && !claude.IsFable52(modelID) && !claude.IsMythos52(modelID) &&
+		!gjson.GetBytes(out, "temperature").Exists() && claude.Claude56ModelID(modelID) == "" &&
+		!claude.IsOpus55(modelID) && !claude.IsFable52(modelID) && !claude.IsMythos52(modelID) &&
 		(!samplingLocked || !gjson.GetBytes(out, "top_p").Exists()) {
 		if next, ok := setJSONValueBytes(out, "temperature", 1); ok {
 			out = next

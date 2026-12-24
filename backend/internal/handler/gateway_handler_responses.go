@@ -290,11 +290,13 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				if !cls.ModelNotFound {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 				}
-				message := cls.Message
+				// FORK-ANCHOR: no-account-insufficient-balance-message（二开：余额不足时保留 classify 给出的余额文案，
+				// 不被 "No available accounts" 覆盖；吸收上游 1f2569380：改回写 cls.Message 以接入下方 composite 定制）
 				if !cls.ModelNotFound && !cls.InsufficientBalance {
-					message = "No available accounts: " + err.Error()
+					cls.Message = "No available accounts: " + err.Error()
 				}
-				h.responsesErrorResponse(c, cls.Status, cls.ErrType, message)
+				cls = customizeCompositeNoAccountResponse(c, schedAPIKey, err, cls)
+				h.responsesErrorResponse(c, cls.Status, cls.ErrType, cls.Message)
 				return
 			}
 			action := fs.HandleSelectionExhausted(requestCtx)

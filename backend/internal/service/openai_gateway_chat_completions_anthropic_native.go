@@ -474,6 +474,8 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 	}
 
 	processAnthropicEvent := func(event *apicompat.AnthropicStreamEvent) bool {
+		// FORK-ANCHOR: native-anthropic-ping-forward（二开：把上游 ping 转发为 SSE 注释保活；
+		// 吸收上游 0.2.32 ca0a0e7b8：首 token 判定同样排除 ping，两处口径一致）
 		// Keep the transport heartbeat alive: the upstream ping carries no model
 		// output, so forward it as an SSE comment and flush it right away, before
 		// it can be mistaken for the first token (same contract as the chat
@@ -485,7 +487,7 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 			c.Writer.Flush()
 			return false
 		}
-		if firstChunk {
+		if firstChunk && event.Type != "ping" {
 			firstChunk = false
 			ms := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &ms

@@ -11,9 +11,11 @@ import (
 	"go.uber.org/zap"
 )
 
-// gatewayTransportErrorTempUnschedDuration is how long an account is temporarily
-// unscheduled after a durable transport failure on the Anthropic, Bedrock, or Gemini path.
-// Anthropic/Bedrock accounts can override it.
+// gatewayTransportErrorTempUnschedDuration 是 Account.transportErrorCooldown 在
+// Anthropic 平台账号（含 Bedrock 类型）未显式配置 transport_error_cooldown_minutes 时
+// 返回的兜底时长。传输错误冷却基线已改为按错误类型区分（上游 0.2.32 93f713612：
+// transient 0 / reachability 30s / proxyAuth 10min，Gemini/OpenAI 路径同样适用），
+// 本常量不再是统一基线；账号级配置仅用于禁用（enabled=false）或覆盖时长（minutes）。
 const gatewayTransportErrorTempUnschedDuration = 10 * time.Minute
 
 // gatewayTransportFailoverBody is the Anthropic-format error body attached to
@@ -70,8 +72,9 @@ func (s *GatewayService) handleUpstreamTransportError(ctx context.Context, c *gi
 		return poolModeTransportFailoverError(account, classifyUpstreamTransportError(err) != upstreamTransportTransient, safeErr)
 	}
 
-	if classifyUpstreamTransportError(err) != upstreamTransportTransient {
-		s.tempUnscheduleTransportError(ctx, account, safeErr)
+	// 吸收上游 0.2.32（93f713612）：按错误类型区分的 cooldown；transient 返回 0，只换号不冷却
+	if cooldown := classifyUpstreamTransportError(err).cooldown(); cooldown > 0 {
+		s.tempUnscheduleTransportError(ctx, account, safeErr, cooldown)
 	}
 
 	return &UpstreamFailoverError{
@@ -137,29 +140,37 @@ func poolModeTransportFailoverError(account *Account, persistent bool, safeErr s
 //   - "gateway.account_temp_unscheduled_transport" — DB write succeeded.
 //   - "gateway.account_temp_unschedule_transport_failed" — DB write attempted
 //     but returned an error (the account remains schedulable).
-func (s *GatewayService) tempUnscheduleTransportError(ctx context.Context, account *Account, safeErr string) {
+func (s *GatewayService) tempUnscheduleTransportError(ctx context.Context, account *Account, safeErr string, cooldown time.Duration) {
 	if s == nil {
 		return
 	}
-	tempUnscheduleAccountForTransportError(ctx, s.accountRepo, account, safeErr)
+	tempUnscheduleAccountForTransportError(ctx, s.accountRepo, account, safeErr, cooldown)
 }
 
 // tempUnscheduleAccountForTransportError is the repo-level implementation
 // shared by every forward path whose scheduler reads the persisted
 // temp-unschedulable state (Anthropic/Bedrock and Gemini).
-func tempUnscheduleAccountForTransportError(ctx context.Context, repo AccountRepository, account *Account, safeErr string) {
+func tempUnscheduleAccountForTransportError(ctx context.Context, repo AccountRepository, account *Account, safeErr string, cooldown time.Duration) {
 	if account == nil || repo == nil {
 		return
 	}
-	duration := account.transportErrorCooldown()
-	if duration == 0 {
-		logger.L().With(zap.String("component", "service.gateway")).Warn(
-			"gateway.account_transport_cooldown_disabled",
-			zap.Int64("account_id", account.ID),
-		)
-		return
+	// FORK-ANCHOR: transport-error-cooldown-account-override（二开：Anthropic 账号级覆盖/禁用——
+	// 显式关闭时跳过、显式分钟数时覆盖；冷却时长基线吸收上游 0.2.32 93f713612 按错误类型区分的
+	// cooldown，二开原 transportErrorCooldown 的 10 分钟默认值不再作为基线）
+	cooldownDuration := cooldown
+	if account.Platform == PlatformAnthropic {
+		if account.transportErrorCooldown() == 0 {
+			logger.L().With(zap.String("component", "service.gateway")).Warn(
+				"gateway.account_transport_cooldown_disabled",
+				zap.Int64("account_id", account.ID),
+			)
+			return
+		}
+		if minutes, ok := transportErrorCooldownMinutes(account.Extra[transportErrorCooldownMinutesKey]); ok {
+			cooldownDuration = time.Duration(minutes) * time.Minute
+		}
 	}
-	until := time.Now().Add(duration)
+	until := time.Now().Add(cooldownDuration)
 	reason := "upstream transport error (proxy/network): " + safeErr
 
 	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openAIAccountStateUpdateTimeout)

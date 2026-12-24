@@ -946,7 +946,8 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 					if trimmed != "" && gjson.Get(trimmed, "type").String() == "error" {
 						sawTerminalEvent = true
 					}
-					if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" {
+					// FORK-ANCHOR: native-anthropic-first-token-exclude-ping（吸收上游 0.2.32 ca0a0e7b8：ping 不计首 token）
+					if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" && !anthropicStreamDataIsPing(trimmed) {
 						ms := int(time.Since(startTime).Milliseconds())
 						firstTokenMs = &ms
 					}

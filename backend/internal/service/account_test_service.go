@@ -3340,13 +3340,23 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 	reader := bufio.NewReader(body)
 	seenJSON := false
 	seenFinish := false
+	seenText := false
+	complete := func() error {
+		// 吸收上游 0.2.32（26c547564）：非工具测试要求可见文本，避免「连接成功但无输出」误判通过；
+		// 带工具测试以工具调用为成功标准，无正文不算失败
+		if !accountTestToolsEnabled(c) && !seenText {
+			return s.sendErrorAndEnd(c, "Chat Completions test finished without text output")
+		}
+		// FORK-ANCHOR: account-test-tool-call-finish-helper（二开：带工具测试校验工具调用出现后收尾）
+		return s.finishAccountTest(c, "已通过 /v1/chat/completions 验证")
+	}
 
 	for {
 		line, err := reader.ReadString('\n')
-		if err != nil {
+		if err != nil && (err != io.EOF || len(line) == 0) {
 			if err == io.EOF {
 				if seenFinish {
-					return s.finishAccountTest(c, "已通过 /v1/chat/completions 验证")
+					return complete()
 				}
 				if seenJSON {
 					return s.sendErrorAndEnd(c, "Chat Completions stream from /v1/chat/completions ended before [DONE]")
@@ -3363,7 +3373,7 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 
 		jsonStr := sseDataPrefix.ReplaceAllString(line, "")
 		if jsonStr == "[DONE]" {
-			return s.finishAccountTest(c, "已通过 /v1/chat/completions 验证")
+			return complete()
 		}
 
 		var data map[string]any
@@ -3391,6 +3401,7 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 			}
 			if delta, ok := choice["delta"].(map[string]any); ok {
 				if text, ok := delta["content"].(string); ok && text != "" {
+					seenText = seenText || strings.TrimSpace(text) != ""
 					s.sendEvent(c, TestEvent{Type: "content", Text: text})
 				}
 				// FORK-ANCHOR: account-test-tool-call-chat-stream (二开：Chat Completions 流里的工具调用识别)
@@ -3399,8 +3410,9 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 					s.sendAccountTestToolCallsText(c, toolCalls)
 				}
 			}
-			if message, ok := choice["message"].(map[string]any); ok {
+			if message, ok := choice["message"].(map[string]any); ok && !seenText {
 				if text, ok := message["content"].(string); ok && text != "" {
+					seenText = strings.TrimSpace(text) != ""
 					s.sendEvent(c, TestEvent{Type: "content", Text: text})
 				}
 				if toolCalls, ok := message["tool_calls"].([]any); ok && len(toolCalls) > 0 {
@@ -3421,15 +3433,13 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 // processOpenAIStream processes the SSE stream from OpenAI Responses API
 func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader) error {
 	reader := bufio.NewReader(body)
-	seenCompleted := false
+	seenText := false
+	var doneText, itemText strings.Builder
 
 	for {
 		line, err := reader.ReadString('\n')
-		if err != nil {
+		if err != nil && (err != io.EOF || len(line) == 0) {
 			if err == io.EOF {
-				if seenCompleted {
-					return s.finishAccountTest(c, "")
-				}
 				return s.sendErrorAndEnd(c, "Stream ended before response.completed")
 			}
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Stream read error: %s", err.Error()))
@@ -3442,9 +3452,6 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 
 		jsonStr := sseDataPrefix.ReplaceAllString(line, "")
 		if jsonStr == "[DONE]" {
-			if seenCompleted {
-				return s.finishAccountTest(c, "")
-			}
 			return s.sendErrorAndEnd(c, "Stream ended before response.completed")
 		}
 
@@ -3459,6 +3466,7 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 		case "response.output_text.delta":
 			// OpenAI Responses API uses "delta" field for text content
 			if delta, ok := data["delta"].(string); ok && delta != "" {
+				seenText = seenText || strings.TrimSpace(delta) != ""
 				s.sendEvent(c, TestEvent{Type: "content", Text: delta})
 			}
 		case "response.output_item.added", "response.output_item.done":
@@ -3472,6 +3480,10 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 					s.sendAccountTestToolCallText(c, accountTestToolCallPrefix(name))
 				}
 			}
+			// 吸收上游 0.2.32（26c547564）：未见文本时从 output_item.done 累积全文，完成时补发
+			if eventType == "response.output_item.done" && !seenText && doneText.Len() == 0 {
+				_, _ = itemText.WriteString(extractOpenAIResponsesCompletedText(map[string]any{"output": []any{data["item"]}}))
+			}
 		case "response.function_call_arguments.delta":
 			markAccountTestToolCall(c)
 			if delta, ok := data["delta"].(string); ok {
@@ -3479,7 +3491,38 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 			}
 		case "response.function_call_arguments.done":
 			markAccountTestToolCall(c)
+		case "response.output_text.done":
+			if text, ok := data["text"].(string); ok && !seenText {
+				_, _ = doneText.WriteString(text)
+			}
 		case "response.completed", "response.done":
+			response, _ := data["response"].(map[string]any)
+			switch response["status"] {
+			case "failed", "cancelled", "incomplete":
+				return s.sendErrorAndEnd(c, "Responses test ended without a successful completion")
+			}
+			// Compatible endpoints sometimes send the full answer only at
+			// completion. Never echo a terminal copy of streamed text.
+			if !seenText {
+				text, _ := response["output_text"].(string)
+				if strings.TrimSpace(text) == "" {
+					text = extractOpenAIResponsesCompletedText(response)
+				}
+				if strings.TrimSpace(text) == "" {
+					text = doneText.String()
+				}
+				if strings.TrimSpace(text) == "" {
+					text = itemText.String()
+				}
+				// 二开：带工具测试以工具调用为成功标准，无正文不算失败
+				if strings.TrimSpace(text) == "" && !accountTestToolsEnabled(c) {
+					return s.sendErrorAndEnd(c, "Responses test finished without text output")
+				}
+				if strings.TrimSpace(text) != "" {
+					s.sendEvent(c, TestEvent{Type: "content", Text: text})
+				}
+			}
+			// FORK-ANCHOR: account-test-tool-call-finish-helper（二开：带工具测试校验工具调用出现后收尾）
 			return s.finishAccountTest(c, "")
 		case "response.failed":
 			errorMsg := "OpenAI response failed"

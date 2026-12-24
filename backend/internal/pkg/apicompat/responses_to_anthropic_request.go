@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
@@ -34,7 +35,7 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 	isSonnet55 := claude.IsSonnet55(req.Model)
 	isHaiku55 := claude.IsHaiku55(req.Model)
 	isFableOrMythos52 := claude.IsFable52(req.Model) || claude.IsMythos52(req.Model)
-	isAdaptiveModel := isOpus55 || isSonnet55 || isHaiku55 || isFableOrMythos52
+	isAdaptiveModel := claude.PreservesThinkingSignatures(req.Model)
 	// FORK-ANCHOR: thinking-signature-envelope-wide-gating（二开：信封解码不再限定 5 个 adaptive 模型，带 anthropic-thinking-v1: 信封即还原签名 thinking 块）
 	// FORK-ANCHOR: responses-anthropic-files-api-capability（二开：能力位透传到输入转换）
 	system, messages, err := convertResponsesInputToAnthropicWithSystem(req.Instructions, req.Input, true, opts.MidConversationSystem, opts.DisableFileSource)
@@ -102,8 +103,8 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 		out.ToolChoice = merged
 	}
 
-	// The 5.5 models and Fable/Mythos 5.2 reject manual thinking.
-	// Fable/Mythos 5.2 and Opus/Sonnet 5.5 additionally reject
+	// Claude 5.5/5.6 and Fable/Mythos 5.2 reject manual thinking.
+	// Fable/Mythos 5.2 and Opus/Sonnet 5.5/5.6 additionally reject
 	// forced tool use; Haiku 5.5 accepts it (starts with the tool call, no thinking
 	// block). Sonnet 5.5 supports between_tools to disable up-front thinking;
 	// Haiku 5.5 uses disabled (at high effort or below) instead.
@@ -134,7 +135,8 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 			}
 		}
 		// FORK-ANCHOR: opus55-adaptive-sampling-validation（二开：Opus 5.5 与 Fable/Mythos 5.2
-		// 一样拒绝非默认 temperature/top_p；adaptive 分支提前 return 绕过了通用裁剪，这里补齐校验）
+		// 一样拒绝非默认 temperature/top_p；adaptive 分支提前 return 绕过了通用裁剪，这里补齐校验。
+		// 吸收上游 0.2.32：并上 claude.Claude56ModelID，Opus/Sonnet 5.6 带任何采样参数即 400，比 Opus 5.5 更严）
 		// 依据与边界：
 		// 1) 默认路径 Anthropic 官方文档已回答：anthropic-version: 2026-10-21
 		// 对所有模型拒绝 temperature/top_p/top_k（含默认值，返回 400）。sub2api
@@ -146,10 +148,11 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 		// 返回 400（出站 anthropic-version 为 2023-06-01），claude.RejectsTemperature
 		// （internal/pkg/claude/sampling.go）据此归组；opus-5-5 进该组是上游按世系
 		// 归组，未见单独 400 证据。
-		// 3) 上游 5.6 先例（ecd938cde）：Opus/Sonnet 5.6 带任何采样参数即 400（更严）。
+		// 3) 上游 5.6 先例（ecd938cde，0.2.32 落地为 claude.Claude56ModelID）：Opus/Sonnet 5.6
+		// 带任何采样参数即 400（更严），已并入本条件。
 		// 4) 待实测：legacy 路径（2023-06-01）Opus 5.5 的 top_p/top_k 仍无官方依据；
 		// 显式默认值 temperature=1/top_p=0.99 与 top_p=1.0 在 legacy 路径的行为待实测。
-		if isHaiku55 || isFableOrMythos52 || isOpus55 {
+		if isHaiku55 || isFableOrMythos52 || isOpus55 || claude.Claude56ModelID(req.Model) != "" {
 			if req.Temperature != nil && *req.Temperature != 1 {
 				return nil, fmt.Errorf("%s does not support non-default temperature", req.Model)
 			}
@@ -703,8 +706,9 @@ func responsesFunctionOutputToAnthropicContent(item ResponsesInputItem, disableF
 					blocks = append(blocks, AnthropicContentBlock{Type: "text", Text: part.Text})
 				}
 			case "input_image":
-				// FORK-ANCHOR: responses-to-anthropic-file-id-source（二开：工具结果里的 input_image 同样保留 file_id 引用）
-				if source := dataURIToAnthropicImageSource(part.ImageURL); source != nil {
+				// FORK-ANCHOR: responses-to-anthropic-file-id-source（二开：工具结果里的 input_image 同样保留 file_id 引用；
+				// 图片源吸收上游 0.2.32 responsesImageSource，http(s) 保留为 url 引用且校验更严）
+				if source := responsesImageSource(part.ImageURL); source != nil {
 					blocks = append(blocks, AnthropicContentBlock{Type: "image", Source: source})
 				} else if source := fileIDAnthropicSource(part.FileID); source != nil {
 					if disableFileSource {
@@ -983,8 +987,10 @@ func convertResponsesUserToAnthropicContent(raw json.RawMessage, disableFileSour
 				})
 			}
 		case "input_image":
-			// FORK-ANCHOR: responses-to-anthropic-file-id-source（二开：只带 file_id 的 input_image 还原为 Anthropic file source，不再整块丢弃）
-			if src := dataURIToAnthropicImageSource(p.ImageURL); src != nil {
+			// FORK-ANCHOR: responses-to-anthropic-file-id-source（二开：只带 file_id 的 input_image 还原为 Anthropic file source，不再整块丢弃；
+			// 图片源吸收上游 0.2.32 responsesImageSource）
+			src := responsesImageSource(p.ImageURL)
+			if src != nil {
 				blocks = append(blocks, AnthropicContentBlock{
 					Type:   "image",
 					Source: src,
@@ -1105,6 +1111,20 @@ func fromResponsesCallIDToAnthropic(id string) string {
 		return "toolu_" + id
 	}
 	return id
+}
+
+// responsesImageSource preserves remote images as references. The gateway
+// never downloads them. Document parts still use the data-only converter.
+func responsesImageSource(raw string) *AnthropicImageSource {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "data:") {
+		return dataURIToAnthropicImageSource(raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
+		return nil
+	}
+	return &AnthropicImageSource{Type: "url", URL: raw}
 }
 
 // dataURIToAnthropicImageSource parses a data URI or http(s) URL into an

@@ -19,14 +19,15 @@ const maxOpenAIResponsesRejectedFieldRetries = 6
 var (
 	// FORK-ANCHOR: openai-responses-prompt-cache-hint-self-heal（二开：prompt-cache 显式提示自愈，
 	// 覆盖 input|messages 两种根、prompt_cache_options、.mode/.ttl 子字段；上游 a9c91bdb4 的
-	// 同类实现是本实现的子集，故保留二开版本。）
+	// 同类实现是本实现的子集，故保留二开版本。吸收上游 0.2.32：MessageParamPattern 并入 max_tool_calls；
+	// 上游 openAIResponsesRejectedContentCacheParamPattern 是本块 CachePartPattern 的子集且无独立调用点，不引入）
 	openAIResponsesRejectedNamespaceParamPattern  = regexp.MustCompile(`(?i)^input\[(\d+)\]\.namespace$`)
 	openAIResponsesRejectedStatusParamPattern     = regexp.MustCompile(`(?i)^input\[(\d+)\]\.status$`)
 	openAIResponsesRejectedContentParamPattern    = regexp.MustCompile(`(?i)^input\[(\d+)\]\.content$`)
 	openAIResponsesRejectedCacheParamPattern      = regexp.MustCompile(`(?i)^(?:input|messages)\[(\d+)\]\.prompt_cache_breakpoint(?:\.(?:mode|ttl))?$`)
 	openAIResponsesRejectedCachePartPattern       = regexp.MustCompile(`(?i)^(?:input|messages)\[(\d+)\]\.content\[(\d+)\]\.prompt_cache_breakpoint(?:\.(?:mode|ttl))?$`)
 	openAIResponsesRejectedOptionsParamPattern    = regexp.MustCompile(`(?i)^prompt_cache_options(?:\.(?:mode|ttl))?$`)
-	openAIResponsesRejectedMessageParamPattern    = regexp.MustCompile(`(?i)(?:unknown|unsupported)[ _-]+parameter\s*(?::|=|is)?\s*["']?(max_output_tokens|truncation|prompt_cache_options|prompt_cache_breakpoint|(?:input|messages)\[\d+\](?:\.content\[\d+\])?\.(?:prompt_cache_breakpoint|namespace|status))(?:["']|\b)`)
+	openAIResponsesRejectedMessageParamPattern    = regexp.MustCompile(`(?i)(?:unknown|unsupported)[ _-]+parameter\s*(?::|=|is)?\s*["']?(max_output_tokens|truncation|max_tool_calls|prompt_cache_options|prompt_cache_breakpoint|(?:input|messages)\[\d+\](?:\.content\[\d+\])?\.(?:prompt_cache_breakpoint|namespace|status))(?:["']|\b)`)
 	openAIResponsesInvalidTypeMessageParamPattern = regexp.MustCompile(`(?i)invalid[ _-]+type\s+for\s+["']?(input\[\d+\]\.content)(?:["']|\b)[^\n]*\b(?:got|received)\s+null\b`)
 	openAIResponsesMaxZeroContentMessagePattern   = regexp.MustCompile(`(?i)invalid\s+["']?(input\[\d+\]\.content)["']?\s*:\s*array too long\.[^\n]*maximum length 0\b`)
 	openAIResponsesCacheModelRejectionPattern     = regexp.MustCompile(`(?i)["']?(prompt_cache_options|prompt_cache_breakpoint|(?:input|messages)\[\d+\](?:\.content\[\d+\])?\.prompt_cache_breakpoint)["']?\s+is\s+not\s+supported\s+on\s+(?:this|the\s+selected)\s+model\b`)
@@ -186,19 +187,15 @@ func normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode int, body, respon
 		if index, ok := openAIResponsesRejectedStatusIndex(param); ok {
 			return removeOpenAIResponsesRejectedStatusAtIndex(body, index)
 		}
-		if param == "max_output_tokens" && gjson.GetBytes(body, "max_output_tokens").Exists() {
-			retryBody, err := sjson.DeleteBytes(body, "max_output_tokens")
-			if err != nil {
-				return nil, "", false, fmt.Errorf("delete rejected max_output_tokens: %w", err)
+		switch param {
+		case "max_output_tokens", "truncation", "max_tool_calls":
+			if gjson.GetBytes(body, param).Exists() {
+				retryBody, err := sjson.DeleteBytes(body, param)
+				if err != nil {
+					return nil, "", false, fmt.Errorf("delete rejected %s: %w", param, err)
+				}
+				return retryBody, param + " parameter rejection", true, nil
 			}
-			return retryBody, "max_output_tokens parameter rejection", true, nil
-		}
-		if param == "truncation" && gjson.GetBytes(body, "truncation").Exists() {
-			retryBody, err := sjson.DeleteBytes(body, "truncation")
-			if err != nil {
-				return nil, "", false, fmt.Errorf("delete rejected truncation: %w", err)
-			}
-			return retryBody, "truncation parameter rejection", true, nil
 		}
 	}
 

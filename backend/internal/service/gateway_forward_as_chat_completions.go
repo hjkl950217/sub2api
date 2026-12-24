@@ -49,7 +49,8 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	// 2. Resolve the final upstream model before model-specific conversion.
 	// FORK-ANCHOR: cm-low-model-resolve-before-convert-platform（二开：模型映射提前到
 	// chatCompletionsToResponses 之前并写回 ccReq.Model，采样参数门控与 effort 校验
-	// 按映射后的上游模型名判定，与 C→R 路径 openai_gateway_chat_completions.go 口径统一）
+	// 按映射后的上游模型名判定，与 C→R 路径 openai_gateway_chat_completions.go 口径统一；
+	// 上游 4c51d5641 同样把映射提前并新增 dropChatHistoryReasoning，方向一致）
 	mappedModel := originalModel
 	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
 		mappedModel = account.GetMappedModel(originalModel)
@@ -64,6 +65,12 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		if normalized != originalModel {
 			mappedModel = normalized
 		}
+	}
+
+	// Claude refuses (reasoning_extraction) when earlier turns show reasoning as
+	// visible text, so it is dropped here; other upstreams still get it back.
+	if ResolveThinkingProtocol(mappedModel) == ThinkingProtocolAnthropicStrict || isClaudeAnthropicModel(mappedModel) {
+		dropChatHistoryReasoning(ccReq.Messages)
 	}
 	if err := validateClaude55Request(body, mappedModel); err != nil {
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())

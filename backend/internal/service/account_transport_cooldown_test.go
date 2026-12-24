@@ -18,14 +18,16 @@ import (
 func TestTransportErrorCooldownPolicy(t *testing.T) {
 	for _, accountType := range []string{AccountTypeAPIKey, AccountTypeBedrock, AccountTypeOAuth} {
 		for _, tc := range []struct {
-			name    string
-			extra   map[string]any
-			minutes int
+			name         string
+			extra        map[string]any
+			wantCooldown time.Duration
 		}{
-			{"legacy default", nil, 10},
-			{"explicit enabled", map[string]any{"transport_error_cooldown_enabled": true}, 10},
+			// 吸收上游 0.2.32（93f713612）：连接被拒属可达性错误，按错误类型冷却 30 秒，
+			// 二开原 10 分钟默认值不再作为基线；账号级 opt-out / 自定义分钟数覆盖仍然保留。
+			{"legacy default", nil, 30 * time.Second},
+			{"explicit enabled", map[string]any{"transport_error_cooldown_enabled": true}, 30 * time.Second},
 			{"disabled", map[string]any{"transport_error_cooldown_enabled": false}, 0},
-			{"custom duration", map[string]any{"transport_error_cooldown_minutes": float64(2)}, 2},
+			{"custom duration", map[string]any{"transport_error_cooldown_minutes": float64(2)}, 2 * time.Minute},
 			{"disabled with duration", map[string]any{"transport_error_cooldown_enabled": false, "transport_error_cooldown_minutes": float64(2)}, 0},
 		} {
 			t.Run(accountType+"/"+tc.name, func(t *testing.T) {
@@ -47,13 +49,12 @@ func TestTransportErrorCooldownPolicy(t *testing.T) {
 				events, exists := c.Get(OpsUpstreamErrorsKey)
 				require.True(t, exists)
 				require.Len(t, events, 1)
-				if tc.minutes == 0 {
+				if tc.wantCooldown == 0 {
 					require.Zero(t, repo.calls)
 				} else {
 					require.Equal(t, 1, repo.calls)
-					duration := time.Duration(tc.minutes) * time.Minute
-					require.False(t, repo.lastUntil.Before(before.Add(duration)))
-					require.False(t, repo.lastUntil.After(time.Now().Add(duration)))
+					require.False(t, repo.lastUntil.Before(before.Add(tc.wantCooldown)))
+					require.False(t, repo.lastUntil.After(time.Now().Add(tc.wantCooldown)))
 				}
 			})
 		}
@@ -174,12 +175,10 @@ func TestTransportErrorCooldownDoesNotChangeOtherPlatforms(t *testing.T) {
 			_ = svc.handleOpenAIUpstreamTransportError(context.Background(), c, account, errors.New("connection refused"), false)
 		}
 		require.Equal(t, 1, repo.calls, "platform=%s", platform)
-		// OpenAI 的「连不上」按可达性错误只冷却 30 秒（#9034），Gemini 仍是默认 10 分钟；
-		// 账号级的 transport_error_cooldown_* 只对 Anthropic 生效，不改变这两个平台的默认值。
-		want := 10 * time.Minute
-		if platform == PlatformOpenAI {
-			want = 30 * time.Second
-		}
+		// 吸收上游 0.2.32（93f713612）：OpenAI 与 Gemini 的「连不上」都按可达性错误冷却 30 秒
+		//（OpenAI 见 #9034，Gemini 经 tempUnscheduleAccountForTransportError 采用同一错误类型冷却）；
+		// 账号级 transport_error_cooldown_* 只对 Anthropic 生效，不改变这两个平台。
+		want := 30 * time.Second
 		require.WithinDuration(t, before.Add(want), repo.lastUntil, time.Second)
 	}
 }

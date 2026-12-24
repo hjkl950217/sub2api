@@ -85,7 +85,8 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 				})
 				msgParts = nil
 			}
-			// FORK-ANCHOR: thinking-signature-envelope-wide-gating（二开：不再限定 5 个 adaptive 模型，任一模型返回非空签名/密文即封信封）
+			// FORK-ANCHOR: thinking-signature-envelope-wide-gating（二开：不再限定模型清单，任一模型返回非空签名/密文即封信封；
+			// 上游 0.2.32 改为 claude.PreservesThinkingSignatures 限定 7 模型，宽判是其超集，5.6 行为已覆盖，保留二开）
 			if block.Signature != "" || block.Data != "" {
 				item := ResponsesOutput{Type: "reasoning", ID: generateItemID(), EncryptedContent: encodeAnthropicThinking(block)}
 				if block.Thinking != "" {
@@ -120,7 +121,10 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 			// citations 里带 url 的 web_search_result_location 转成 url_citation 注解挂到
 			// output_text part；无 url 的类型与定位不到 cited_text 的跳过）
 			annotations := anthropicTextCitationAnnotations(block.Citations, visibleText)
-			if (claude.IsOpus55(resp.Model) || claude.IsSonnet55(resp.Model) || claude.IsHaiku55(resp.Model) || claude.IsFable52(resp.Model) || claude.IsMythos52(resp.Model)) && visibleText != "" {
+			// FORK-ANCHOR: thinking-signature-envelope-wide-gating（二开直出分支原覆盖 5 个 5.5/5.2 模型；
+			// 吸收上游 0.2.32：直出条件改用 claude.PreservesThinkingSignatures，并入 opus/sonnet 5.6，
+			// 5.6 的 text 块同样独立成 message 直出，annotations 保留二开形态）
+			if claude.PreservesThinkingSignatures(resp.Model) && visibleText != "" {
 				outputs = append(outputs, ResponsesOutput{Type: "message", ID: generateItemID(), Role: "assistant", Status: "completed", Content: []ResponsesContentPart{{Type: "output_text", Text: visibleText, Annotations: annotations}}})
 				continue
 			}
@@ -723,7 +727,8 @@ func ResponsesEventToSSE(evt ResponsesStreamEvent) (string, error) {
 // --- internal handlers ---
 
 func anthToResHandleMessageStart(evt *AnthropicStreamEvent, state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
-	// FORK-ANCHOR: thinking-signature-envelope-wide-gating（二开：信封不再限定 5 个 adaptive 模型，所有模型返回的非空签名都保留）
+	// FORK-ANCHOR: thinking-signature-envelope-wide-gating（二开：信封不再限定模型清单，所有模型返回的非空签名都保留；
+	// 上游 0.2.32 在此处按 claude.PreservesThinkingSignatures 模型条件置位，宽判无条件置 true 是其超集，不吸收）
 	state.PreserveThinkingSignatures = true
 	if evt.Message != nil {
 		state.ResponseID = evt.Message.ID
