@@ -36,10 +36,12 @@ func (u *zstdProbeUpstream) serve(req *http.Request) (*http.Response, error) {
 		body, _ := io.ReadAll(req.Body)
 		probe.Record(UpstreamRequestZstdAttempt{Host: req.URL.Host, RawBytes: len(body), WireBytes: len(body) / 2})
 	}
+	// 对齐上游 26c547564「探针要求可见文本」：response.completed 需带 output_text，
+	// 否则吸收的可见文本要求会把无正文探针判为失败（chat 探针本就不通过，靠 responses 探针成功）。
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-		Body:       io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\"}\n\n")),
+		Body:       io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\",\"response\":{\"output_text\":\"hello\"}}\n\n")),
 	}, nil
 }
 
