@@ -782,15 +782,21 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 			return nil, fmt.Errorf("openai cyber_policy: %s", msg)
 		}
 		message := openAICompatFailedResponseMessage(finalResponse)
-		// FORK-ANCHOR: stream-failover-account-passthrough（二开：判定前先按账号 passthrough 规则豁免；error 事件按上游新增分支改走 error 判定）
-		shouldFailover := openAIStreamFailedEventShouldFailoverForAccount(c, account, payload, message)
-		if strings.TrimSpace(terminalEventType) == "error" {
-			shouldFailover = openAIStreamErrorEventShouldFailover(account, payload, message)
+		// FORK-ANCHOR: stream-failover-account-passthrough（二开：failover 判定走账号 passthrough 豁免变体；safeguard 命中时不 failover，走上游统一封号计次）
+		safeguardHit := isClaudeSafeguardForAccount(account, http.StatusOK, payload, originalModel, billingModel, upstreamModel)
+		shouldFailover := false
+		if !safeguardHit {
+			shouldFailover = openAIStreamFailedEventShouldFailoverForAccount(c, account, payload, message)
+			if strings.TrimSpace(terminalEventType) == "error" {
+				shouldFailover = openAIStreamErrorEventShouldFailover(account, payload, message)
+			}
 		}
 		if shouldFailover {
 			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp.Header)
 		}
-		MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payload, resp.Header.Get("x-request-id"))
+		if !MarkClaudeSafeguardErrorForAccount(c, account, http.StatusOK, payload, nil, originalModel, billingModel, upstreamModel) {
+			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payload, resp.Header.Get("x-request-id"))
+		}
 		// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），
 		// 使按错误码配置的透传规则可命中。
 		if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(
@@ -829,6 +835,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	// When the terminal event has an empty output array, reconstruct from
 	// accumulated delta events so the client receives the full content.
 	acc.SupplementResponseOutput(finalResponse)
+	MarkOpenAIResponsesStructRefusal(c, finalResponse, resp.Header.Get("x-request-id"))
 
 	anthropicResp := apicompat.ResponsesToAnthropic(finalResponse, compositeClientModel(c.Request.Context(), originalModel))
 
@@ -1323,7 +1330,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
 				}
 			}
-			if eventType == "response.incomplete" {
+			if eventType == "response.incomplete" || IsOpenAIRefusalStreamEvent(eventType, []byte(payload)) {
 				MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), resp.Header.Get("x-request-id"))
 			}
 			// cyber_policy 致命不可重试：标记供 handler 事后记录；以 Anthropic SSE error 事件
@@ -1351,18 +1358,24 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					}
 					return true
 				}
-				MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payloadBytes, resp.Header.Get("x-request-id"))
 				message := extractOpenAISSEErrorMessage(payloadBytes)
 				// Once Anthropic output has started, switching accounts would splice
 				// two model streams together. Surface a proper Anthropic error event
 				// instead of returning a failover error that the handler cannot retry.
-				shouldFailover := openAIStreamFailedEventShouldFailoverForAccount(c, account, payloadBytes, message)
-				if isBareErrorEvent {
-					shouldFailover = openAIStreamErrorEventShouldFailover(account, payloadBytes, message)
+				safeguardHit := isClaudeSafeguardForAccount(account, http.StatusOK, payloadBytes, originalModel, billingModel, upstreamModel)
+				shouldFailover := false
+				if !safeguardHit {
+					shouldFailover = openAIStreamFailedEventShouldFailoverForAccount(c, account, payloadBytes, message)
+					if isBareErrorEvent {
+						shouldFailover = openAIStreamErrorEventShouldFailover(account, payloadBytes, message)
+					}
 				}
 				if !clientOutputStarted && shouldFailover {
 					streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payloadBytes, message, upstreamModel, resp.Header)
 					return true
+				}
+				if !MarkClaudeSafeguardErrorForAccount(c, account, http.StatusOK, payloadBytes, nil, originalModel, billingModel, upstreamModel) {
+					MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payloadBytes, resp.Header.Get("x-request-id"))
 				}
 				s.handleOpenAIStreamTerminalAccountSideEffects(c, account, payloadBytes, message, resp.Header, upstreamModel)
 				// FORK-ANCHOR: stream-failover-credit-balance-message（二开：额度耗尽时给固定客户端文案，不进透传规则匹配）

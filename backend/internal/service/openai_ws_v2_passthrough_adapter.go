@@ -1351,6 +1351,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					}
 				case "response.incomplete":
 					MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payload, "")
+				default:
+					if IsOpenAIRefusalStreamEvent(eventType, payload) {
+						MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payload, "")
+					}
 				}
 				errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(payload)
 				if !wroteDownstream && (eventType == "error" || eventType == "response.failed") && isOpenAIAPIKeyCreditBalanceExhausted(account, http.StatusTooManyRequests, payload) {
