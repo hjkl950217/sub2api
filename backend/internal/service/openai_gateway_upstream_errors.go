@@ -424,6 +424,9 @@ func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(account *Acc
 	if isOpenAIAPIKeyCreditBalanceExhausted(account, statusCode, upstreamBody) {
 		return true
 	}
+	if isOpenAIUpstreamSafetyRefusal(statusCode, upstreamBody) {
+		return false
+	}
 	if isOpenAIContextWindowError(upstreamMsg, upstreamBody) {
 		return false
 	}
@@ -854,8 +857,9 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		markModels = append(markModels, strings.TrimSpace(bodyModel))
 	}
 	safeguardHit := MarkClaudeSafeguardErrorForAccount(c, account, resp.StatusCode, body, nil, markModels...)
+	openAISafetyHit := false
 	if !safeguardHit {
-		MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, body, resp.Header.Get("x-request-id"))
+		openAISafetyHit = MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, body, resp.Header.Get("x-request-id"))
 	}
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
@@ -971,7 +975,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		reqModel = canonicalOpenAIAccountSchedulingModel(account, reqModel)
 	}
 	shouldDisable := false
-	if !safeguardHit {
+	if !safeguardHit && !openAISafetyHit {
 		shouldDisable = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, reqModel)
 	}
 	// FORK-ANCHOR: openai-pool-relay-generic-failure-retry（二开：池模式下通用上游故障按重试处理）
@@ -1111,6 +1115,20 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	return nil, fmt.Errorf("upstream error: %d message=%s", resp.StatusCode, upstreamMsg)
 }
 
+func writeOpenAIJSONOrCommittedSSEError(c *gin.Context, statusCode int, errType, message string) {
+	if isOpenAISSEStreamCommitted(c) {
+		writeOpenAICompactSSEFailureMessage(c, statusCode, errType, message)
+		return
+	}
+	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+	c.JSON(statusCode, gin.H{
+		"error": gin.H{
+			"type":    errType,
+			"message": message,
+		},
+	})
+}
+
 // compatErrorWriter is the signature for format-specific error writers used by
 // the compat paths (Chat Completions and Anthropic Messages).
 type compatErrorWriter func(c *gin.Context, statusCode int, errType, message string)
@@ -1170,8 +1188,9 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	}
 
 	safeguardHit := MarkClaudeSafeguardErrorForAccount(c, account, resp.StatusCode, body, nil, requestedModel...)
+	openAISafetyHit := false
 	if !safeguardHit {
-		MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, body, resp.Header.Get("x-request-id"))
+		openAISafetyHit = MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, body, resp.Header.Get("x-request-id"))
 	}
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
@@ -1235,7 +1254,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		modelForCooldown = requestedModel[0]
 	}
 	shouldDisable := false
-	if !safeguardHit {
+	if !safeguardHit && !openAISafetyHit {
 		reqCtx := context.Background()
 		if c != nil && c.Request != nil {
 			reqCtx = c.Request.Context()

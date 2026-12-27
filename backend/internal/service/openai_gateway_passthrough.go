@@ -1119,6 +1119,7 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	reqModel, _, _ := extractOpenAIRequestMetaFromBody(requestBody)
 	cyberHit, cyberCode, cyberMsg := detectOpenAICyberPolicy(body)
 	safeguardHit := false
+	openAISafetyHit := false
 	if cyberHit {
 		MarkOpsCyberPolicy(c, CyberPolicyMark{
 			Code:           cyberCode,
@@ -1129,7 +1130,7 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	} else {
 		safeguardHit = MarkClaudeSafeguardErrorForAccount(c, account, resp.StatusCode, body, nil, reqModel)
 		if !safeguardHit {
-			MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, body, resp.Header.Get("x-request-id"))
+			openAISafetyHit = MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, body, resp.Header.Get("x-request-id"))
 		}
 	}
 
@@ -1146,8 +1147,8 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, upstreamDetail)
 	logOpenAIInstructionsRequiredDebug(ctx, c, account, resp.StatusCode, upstreamMsg, requestBody, body)
 	// 错误体虽不会原样透传，运行态账号状态仍需更新，避免粘性路由继续复用
-	// 刚被限流的账号。cyber / safeguard 例外：不冷却账号。
-	if !cyberHit && !safeguardHit {
+	// 刚被限流的账号。cyber / safeguard / 内容安全拒绝例外：不冷却账号。
+	if !cyberHit && !safeguardHit && !openAISafetyHit {
 		canonicalModel := canonicalOpenAIAccountSchedulingModel(account, reqModel)
 		_ = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, canonicalModel)
 	}
@@ -1298,7 +1299,11 @@ type openaiNonStreamingResultPassthrough struct {
 
 const openAIStreamKeepaliveBytesKey = "openai_stream_keepalive_bytes"
 
-func recordOpenAIStreamKeepaliveBytes(c *gin.Context, written int) {
+// RecordOpenAIStreamKeepaliveBytes records SSE keepalive/heartbeat bytes written
+// to c before semantic model output (including handler queue-wait pings), so
+// OpenAICompactKeepaliveAdjustedWrittenSize excludes them when deciding whether
+// pre-output failover and fallback error delivery are still safe.
+func RecordOpenAIStreamKeepaliveBytes(c *gin.Context, written int) {
 	if c == nil || written <= 0 {
 		return
 	}
@@ -1307,6 +1312,10 @@ func recordOpenAIStreamKeepaliveBytes(c *gin.Context, written int) {
 		current, _ = value.(int)
 	}
 	c.Set(openAIStreamKeepaliveBytesKey, current+written)
+}
+
+func recordOpenAIStreamKeepaliveBytes(c *gin.Context, written int) {
+	RecordOpenAIStreamKeepaliveBytes(c, written)
 }
 
 func openAIStreamClientOutputStarted(c *gin.Context, localStarted bool) bool {
@@ -2518,6 +2527,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				afterOutputFailureRecorded = true
 			}
 		}
+		// Stop the background keepalive goroutine before writing to the
+		// underlying ResponseWriter so EOF-synthesized frames cannot race beats.
+		stopKeepalive()
 		if clientDisconnected || !writePendingLines() {
 			return
 		}
@@ -2696,14 +2708,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 						// 命中透传规则也要记录 ops 上游错误事件（对齐 CC/Messages 与
 						// antigravity 先例），否则透传命中的 failed 在监控中不可见。
 						s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, "http_error", dataBytes, failedMessage)
+						stopKeepalive()
 						MarkResponseCommitted(c)
-						c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
-						c.JSON(status, gin.H{
-							"error": gin.H{
-								"type":    errType,
-								"message": errMsg,
-							},
-						})
+						writeOpenAIJSONOrCommittedSSEError(c, status, errType, errMsg)
 						return resultWithUsage(), fmt.Errorf("upstream response failed: passthrough rule matched message=%s", errMsg)
 					}
 				}

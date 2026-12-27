@@ -539,8 +539,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if fs.SwitchCount > 0 {
 				requestCtx = service.WithAccountSwitchCount(requestCtx, fs.SwitchCount, h.metadataBridgeEnabled())
 			}
-			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
-			writerSizeBeforeForward := c.Writer.Size()
+			// 记录 Forward 前排除心跳后的已写入字节数，Forward 后若增加则说明语义 SSE 内容已发，禁止 failover
+			writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 			if account.Platform == service.PlatformAntigravity {
 				result, err = h.antigravityGatewayService.ForwardGemini(
 					requestCtx,
@@ -562,10 +562,13 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if err != nil {
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
-					// 流式内容已写入客户端，无法撤销，禁止 failover 以防止流拼接腐化
-					if c.Writer.Size() != writerSizeBeforeForward {
+					// 流式语义内容已写入客户端，无法撤销，禁止 failover 以防止流拼接腐化
+					if service.OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward {
 						h.handleFailoverExhausted(c, failoverErr, service.PlatformGemini, true)
 						return
+					}
+					if c.Writer.Written() {
+						streamStarted = true
 					}
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 					switch action {
@@ -1178,7 +1181,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				accountReleaseFunc()
 			}
 			if delegated {
-				h.recordDelegatedCyberPolicyIfMarked(c, currentAPIKey, account, currentSubscription, reqModel, err != nil && delegatedResult == nil, attemptBody, clientRequestedUsageFields(c, billingChannelMapping, reqModel, ""))
+				h.recordDelegatedCyberPolicyIfMarked(c, currentAPIKey, account, currentSubscription, reqModel, err != nil && delegatedResult == nil, err, attemptBody, clientRequestedUsageFields(c, billingChannelMapping, reqModel, ""))
 			} else if service.GetOpsCyberPolicy(c) != nil {
 				quotaPlatformForCyber := service.QuotaPlatform(c.Request.Context(), currentAPIKey)
 				if isPoolAttempt {
@@ -1186,7 +1189,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 				h.recordGatewayCyberPolicyIfMarked(c, currentAPIKey, account, currentSubscription, reqModel, err != nil && result == nil, attemptBody, quotaPlatformForCyber, pricingAt, clientRequestedUsageFields(c, billingChannelMapping, reqModel, ""))
 			} else if service.GetOpsOpenAISafety(c) != nil {
-				h.recordGatewayOpenAISafetyIfMarked(c, currentAPIKey, account, reqModel, attemptBody)
+				if isUpstreamFailoverError(err) {
+					service.ClearOpsOpenAISafety(c)
+				} else {
+					h.recordGatewayOpenAISafetyIfMarked(c, currentAPIKey, account, reqModel, attemptBody)
+				}
 			}
 
 			// 提交 usage 记录。成功路径与"流中断但 Forward 已观测到 usage 的部分结果"

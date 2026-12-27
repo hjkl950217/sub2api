@@ -105,6 +105,15 @@ func writeOpenAICompactSSEFailure(c *gin.Context, statusCode int, errorBody []by
 	writeOpenAICompactSSEFailureMessage(c, statusCode, "upstream_error", message)
 }
 
+// FORK-ANCHOR: port-isOpenAISSEStreamCommitted（二开补移上游 6c2ff57bc 的 isOpenAISSEStreamCommitted：3b3d5e74b 审计修复的 writeOpenAIJSONOrCommittedSSEError 依赖它，fork 缺该前置提交，此处按上游原样补入）
+func isOpenAISSEStreamCommitted(c *gin.Context) bool {
+	if StopOpenAICompactSSEKeepaliveCommitted(c) {
+		return true
+	}
+	return c != nil && c.Writer != nil && c.Writer.Written() &&
+		strings.HasPrefix(strings.ToLower(c.Writer.Header().Get("Content-Type")), "text/event-stream")
+}
+
 // writeOpenAICompactSSEFailureMessage 写出 response.failed 终止事件。Codex 对
 // 流式 Responses 请求把 response.failed 作为合法终止事件处理（普通 error 帧
 // 不被识别，会退化为 "stream closed before response.completed" 盲重连）。

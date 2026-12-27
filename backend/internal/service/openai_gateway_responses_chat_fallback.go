@@ -235,6 +235,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 		ServiceTier:                   resolvedOpenAIUpstreamServiceTier(c, serviceTier),
 		Stream:                        false,
 		Duration:                      time.Since(startTime),
+		ImageCountUnmeasured:          true,
 	}, nil
 }
 
@@ -360,6 +361,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 			Stream:                        true,
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  scan.FirstTokenMs,
+			ImageCountUnmeasured:          true,
 		}, fmt.Errorf("stream usage incomplete: %w", scan.Err)
 	}
 	if err := state.ValidateToolCallArguments(); err != nil {
@@ -378,6 +380,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 			Stream:                        true,
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  scan.FirstTokenMs,
+			ImageCountUnmeasured:          true,
 		}, fmt.Errorf("invalid tool call arguments from upstream: %w", err)
 	}
 
@@ -421,6 +424,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		Stream:                        true,
 		Duration:                      time.Since(startTime),
 		FirstTokenMs:                  scan.FirstTokenMs,
+		ImageCountUnmeasured:          true,
 	}, nil
 }
 
