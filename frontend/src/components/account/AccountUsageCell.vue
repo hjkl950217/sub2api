@@ -2032,7 +2032,7 @@ watch(usageRefreshKey, (nextKey, prevKey) => {
   }
 
   if (isBatchManaged.value) {
-    requestParentBatchUsage(props.account.platform === 'openai' ? { force: true } : undefined)
+    requestParentBatchUsage()
     return
   }
 

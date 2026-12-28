@@ -2,8 +2,11 @@ package apicompat
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -19,7 +22,7 @@ type chatMessageContent struct {
 // true. store is always false and reasoning.encrypted_content is always
 // included so that the response translator has full context.
 func ChatCompletionsToResponses(req *ChatCompletionsRequest) (*ResponsesRequest, error) {
-	return ChatCompletionsToResponsesWithMinOutputTokens(req, DefaultMinMaxOutputTokens)
+	return ChatCompletionsToResponsesWithOptions(req, ChatCompletionsToResponsesOptions{MinOutputTokens: DefaultMinMaxOutputTokens})
 }
 
 // FORK-ANCHOR: chat-sampling-reasoning-gate（二开：导出推理模型是否接受 temperature/top_p 的判定，
@@ -35,14 +38,126 @@ func ChatSamplingParamsAllowed(model, reasoningEffort string) bool {
 // ChatCompletionsToResponsesWithMinOutputTokens converts a Chat Completions
 // request using the supplied max_output_tokens floor.
 func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, minOutputTokens int) (*ResponsesRequest, error) {
+	return ChatCompletionsToResponsesWithOptions(req, ChatCompletionsToResponsesOptions{MinOutputTokens: minOutputTokens})
+}
+
+// ChatCompletionsToResponsesOptions carries upstream-dependent conversion choices.
+type ChatCompletionsToResponsesOptions struct {
+	// MinOutputTokens is the max_output_tokens floor.
+	MinOutputTokens int
+	// ReplayAnthropicThinking replays anthropic-claude-v1 reasoning_details as
+	// signed thinking envelopes, which only ResponsesToAnthropicRequest decodes.
+	ReplayAnthropicThinking bool
+}
+
+// ChatCompletionsToResponsesWithOptions is ChatCompletionsToResponses with opts applied.
+func ChatCompletionsToResponsesWithOptions(req *ChatCompletionsRequest, opts ChatCompletionsToResponsesOptions) (*ResponsesRequest, error) {
+	return chatCompletionsToResponses(req, false, opts)
+}
+
+var ErrUnsupportedInputAudio = errors.New("input_audio is not supported on this conversion route")
+
+func ChatCompletionsToResponsesForGemini(req *ChatCompletionsRequest) (*ResponsesRequest, error) {
+	return ChatCompletionsToResponsesForGeminiWithMinOutputTokens(req, DefaultMinMaxOutputTokens)
+}
+
+func ChatCompletionsToResponsesForGeminiWithMinOutputTokens(req *ChatCompletionsRequest, minOutputTokens int) (*ResponsesRequest, error) {
+	return chatCompletionsToResponses(req, true, ChatCompletionsToResponsesOptions{MinOutputTokens: minOutputTokens})
+}
+
+func chatCompletionsToResponses(req *ChatCompletionsRequest, allowAudio bool, opts ChatCompletionsToResponsesOptions) (*ResponsesRequest, error) {
+	if req.ambiguousInputAudio {
+		if !allowAudio {
+			return nil, newInputAudioValidationError("duplicate input_audio message or content fields: %w", ErrUnsupportedInputAudio)
+		}
+		return nil, newInputAudioValidationError("invalid input_audio: duplicate message or content fields")
+	}
+	converted := *req
+	converted.Messages = append([]ChatMessage(nil), req.Messages...)
+	messageAudio := make(map[int]map[int]string)
+	for index, message := range converted.Messages {
+		var rawParts []json.RawMessage
+		if json.Unmarshal(message.Content, &rawParts) != nil {
+			continue
+		}
+		hasAudio, ambiguous := chatContentAudioStatus(message.Content)
+		if !hasAudio {
+			continue
+		}
+		if !allowAudio || message.Role != "user" {
+			return nil, newInputAudioValidationError("%w", ErrUnsupportedInputAudio)
+		}
+		if ambiguous {
+			return nil, newInputAudioValidationError("invalid input_audio: duplicate content fields")
+		}
+		if err := validateChatAudioParts(rawParts); err != nil {
+			return nil, newInputAudioValidationError("invalid input_audio message content: %w", err)
+		}
+		var parts []ChatContentPart
+		if err := json.Unmarshal(message.Content, &parts); err != nil {
+			return nil, newInputAudioValidationError("invalid input_audio message content: %w", err)
+		}
+		changed := false
+		audioParts := make(map[int]string)
+		responsePartIndex := 0
+		for partIndex, part := range parts {
+			if part.Type != "input_audio" {
+				responsePartIndex += len(convertChatContentPartsToResponses(parts[partIndex : partIndex+1]))
+				continue
+			}
+			var audio struct {
+				Data   string `json:"data"`
+				Format string `json:"format"`
+			}
+			if err := json.Unmarshal(part.InputAudio, &audio); err != nil {
+				return nil, newInputAudioValidationError("invalid input_audio: expected data and format strings")
+			}
+			mimeType := map[string]string{
+				"wav": "audio/wav", "mp3": "audio/mpeg", "ogg": "audio/ogg",
+				"flac": "audio/flac", "aac": "audio/aac", "mp4": "audio/mp4", "m4a": "audio/mp4",
+			}[audio.Format]
+			if mimeType == "" {
+				return nil, newInputAudioValidationError("unsupported input_audio format %q", audio.Format)
+			}
+			decoded, err := base64.StdEncoding.Strict().DecodeString(audio.Data)
+			if err != nil || len(decoded) == 0 {
+				return nil, newInputAudioValidationError("invalid input_audio data: expected non-empty base64")
+			}
+			parts[partIndex] = ChatContentPart{
+				Type: "file", PromptCacheBreakpoint: part.PromptCacheBreakpoint,
+				File: &ChatFile{FileData: "data:" + mimeType + ";base64," + audio.Data},
+			}
+			audioParts[responsePartIndex] = parts[partIndex].File.FileData
+			responsePartIndex++
+			changed = true
+		}
+		if changed {
+			content, err := json.Marshal(parts)
+			if err != nil {
+				return nil, err
+			}
+			converted.Messages[index].Content = content
+			messageAudio[index] = audioParts
+		}
+	}
+	req = &converted
 	if err := openai.ValidateGPT61ReasoningEffort(req.Model, req.ReasoningEffort); err != nil {
 		return nil, err
 	}
 	// FORK-ANCHOR: assistant-anthropic-blocks-input-items（二开：把目标模型透传到 assistant 内容解析，
 	// 供 gAAAA 密文按目标模型分流）
-	input, err := convertChatMessagesToResponsesInput(req.Model, req.Messages)
+	input, messageInputIndexes, err := convertChatMessagesToResponsesInputWithIndexes(req.Model, req.Messages, opts.ReplayAnthropicThinking)
 	if err != nil {
 		return nil, err
+	}
+	var inputAudio map[int]map[int]string
+	for messageIndex := range req.Messages {
+		if audioParts := messageAudio[messageIndex]; len(audioParts) > 0 {
+			if inputAudio == nil {
+				inputAudio = make(map[int]map[int]string)
+			}
+			inputAudio[messageInputIndexes[messageIndex]] = audioParts
+		}
 	}
 
 	inputJSON, err := json.Marshal(input)
@@ -51,6 +166,7 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 	}
 
 	out := &ResponsesRequest{
+		chatInputAudio:     inputAudio,
 		Model:              req.Model,
 		Instructions:       req.Instructions,
 		Input:              inputJSON,
@@ -125,8 +241,8 @@ func ConvertChatTopLevelFieldsToResponses(req *ChatCompletionsRequest, minOutput
 	}
 	if maxTokens > 0 {
 		v := maxTokens
-		if v < minOutputTokens {
-			v = minOutputTokens
+		if v < opts.MinOutputTokens {
+			v = opts.MinOutputTokens
 		}
 		out.MaxOutputTokens = &v
 	}
@@ -170,13 +286,16 @@ func ConvertChatTopLevelFieldsToResponses(req *ChatCompletionsRequest, minOutput
 	return out, nil
 }
 
-// convertChatMessagesToResponsesInput converts the Chat Completions messages
-// array into a Responses API input items array.
+// convertChatMessagesToResponsesInputWithIndexes converts the Chat Completions
+// messages array into a Responses API input items array and records, for each
+// message, the index of its first input item.
 // FORK-ANCHOR: legacy-thinking-gpt-ciphertext-split（二开：传入目标模型，供 assistant thinking 密文按目标分流）
-func convertChatMessagesToResponsesInput(model string, msgs []ChatMessage) ([]ResponsesInputItem, error) {
+func convertChatMessagesToResponsesInputWithIndexes(model string, msgs []ChatMessage, replayAnthropicThinking bool) ([]ResponsesInputItem, []int, error) {
 	var out []ResponsesInputItem
+	messageInputIndexes := make([]int, len(msgs))
 	callIDs := legacyFunctionCallIDs{msgs: msgs}
-	for _, m := range msgs {
+	for messageIndex, m := range msgs {
+		messageInputIndexes[messageIndex] = len(out)
 		switch {
 		case m.Role == "assistant" && m.FunctionCall != nil && len(m.ToolCalls) == 0:
 			m.ToolCalls = []ChatToolCall{{
@@ -236,13 +355,52 @@ func convertChatMessagesToResponsesInput(model string, msgs []ChatMessage) ([]Re
 			}
 		}
 		// FORK-ANCHOR: legacy-thinking-gpt-ciphertext-split（二开：向单条消息转换透传目标模型）
-		items, err := chatMessageToResponsesItems(model, m)
+		items, err := chatMessageToResponsesItems(model, m, replayAnthropicThinking)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out = append(out, items...)
 	}
-	return out, nil
+	return out, messageInputIndexes, nil
+}
+
+func validateChatAudioParts(parts []json.RawMessage) error {
+	for _, raw := range parts {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+			return fmt.Errorf("expected content part object")
+		}
+		var part ChatContentPart
+		if err := json.Unmarshal(raw, &part); err != nil {
+			return err
+		}
+		switch part.Type {
+		case "input_audio":
+		case "text":
+			var rawText json.RawMessage
+			for name, value := range fields {
+				if strings.EqualFold(name, "text") {
+					rawText = value
+					break
+				}
+			}
+			var text *string
+			if err := json.Unmarshal(rawText, &text); err != nil || text == nil {
+				return fmt.Errorf("expected text string")
+			}
+		case "image_url":
+			if part.ImageURL == nil || part.ImageURL.URL == "" || isEmptyBase64DataURI(part.ImageURL.URL) {
+				return fmt.Errorf("expected non-empty image_url")
+			}
+		case "file":
+			if part.File == nil || (part.File.FileData == "" && part.File.FileID == "") {
+				return fmt.Errorf("expected file_data or file_id")
+			}
+		default:
+			return fmt.Errorf("unsupported content part type %q", part.Type)
+		}
+	}
+	return nil
 }
 
 // legacyFunctionCallIDs assigns and pairs call IDs for replayed history. It
@@ -389,7 +547,7 @@ func orphanToolResultCallItem(callID, name string) ResponsesInputItem {
 // chatMessageToResponsesItems converts a single ChatMessage into one or more
 // ResponsesInputItem values.
 // FORK-ANCHOR: legacy-thinking-gpt-ciphertext-split（二开：透传目标模型到 assistant 分支）
-func chatMessageToResponsesItems(model string, m ChatMessage) ([]ResponsesInputItem, error) {
+func chatMessageToResponsesItems(model string, m ChatMessage, replayAnthropicThinking bool) ([]ResponsesInputItem, error) {
 	switch m.Role {
 	case "system", "developer":
 		return chatSystemToResponses(m)
@@ -397,7 +555,7 @@ func chatMessageToResponsesItems(model string, m ChatMessage) ([]ResponsesInputI
 		return chatUserToResponses(m)
 	case "assistant":
 		// FORK-ANCHOR: legacy-thinking-gpt-ciphertext-split（二开：透传目标模型到 assistant 内容解析）
-		return chatAssistantToResponses(model, m)
+		return chatAssistantToResponses(model, m, replayAnthropicThinking)
 	case "tool":
 		return chatToolToResponses(m)
 	case "function":
@@ -441,8 +599,11 @@ func chatUserToResponses(m ChatMessage) ([]ResponsesInputItem, error) {
 // first, then each tool_call becomes a function_call item. If the content is
 // empty/nil and there are tool_calls, only function_call items are emitted.
 // FORK-ANCHOR: legacy-thinking-gpt-ciphertext-split（二开：assistant 内容解析接收目标模型）
-func chatAssistantToResponses(model string, m ChatMessage) ([]ResponsesInputItem, error) {
+func chatAssistantToResponses(model string, m ChatMessage, replayAnthropicThinking bool) ([]ResponsesInputItem, error) {
 	var items []ResponsesInputItem
+	if replayAnthropicThinking {
+		items = anthropicReasoningDetailsToResponsesItems(m.ReasoningDetails)
+	}
 
 	// FORK-ANCHOR: assistant-anthropic-blocks-input-items（二开：parseAssistantContent 返回文本、推理与结构化输入项）
 	var parsed parsedAssistantContent
@@ -650,6 +811,38 @@ type parsedAssistantContent struct {
 	text      string
 	reasoning string
 	items     []ResponsesInputItem
+}
+
+// anthropicReasoningDetailsToResponsesItems turns the anthropic-claude-v1
+// reasoning.encrypted entries this bridge wrote back into the reasoning items
+// that ResponsesToAnthropicRequest decodes into thinking blocks. The field is
+// decoded entry by entry: a value or entry that does not decode is ignored.
+func anthropicReasoningDetailsToResponsesItems(raw json.RawMessage) []ResponsesInputItem {
+	var entries []json.RawMessage
+	if len(raw) == 0 || json.Unmarshal(raw, &entries) != nil {
+		return nil
+	}
+	var kept []ChatReasoningDetail
+	for _, entry := range entries {
+		var d ChatReasoningDetail
+		if json.Unmarshal(entry, &d) != nil || d.Format != anthropicReasoningDetailFormat || d.Type != "reasoning.encrypted" {
+			continue
+		}
+		if !strings.HasPrefix(d.Data, anthropicThinkingEnvelopePrefix) {
+			continue
+		}
+		if _, err := decodeAnthropicThinking(d.Data); err != nil {
+			continue
+		}
+		kept = append(kept, d)
+	}
+	sort.SliceStable(kept, func(i, j int) bool { return kept[i].Index < kept[j].Index })
+
+	var items []ResponsesInputItem
+	for _, d := range kept {
+		items = append(items, ResponsesInputItem{Type: "reasoning", EncryptedContent: d.Data})
+	}
+	return items
 }
 
 // parseAssistantContent splits assistant content into visible text, plain

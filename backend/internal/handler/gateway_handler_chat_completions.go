@@ -463,6 +463,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		if isPoolRequest {
 			attemptCtx = compositePoolAttemptContext(attemptCtx, account)
 		}
+		attemptCtx = compositePoolReasoningEffortContext(attemptCtx, c, schedAPIKey, account, body, false)
 		if account.Platform == service.PlatformGemini {
 			if h.geminiCompatService == nil {
 				h.chatCompletionsStreamingAwareError(c, http.StatusBadGateway, "upstream_error", "Gemini compatibility service is not configured", streamStarted)
@@ -554,7 +555,10 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 			}
 			sessionID := service.ExtractClientSessionID(c)
 			cyberBlocked := service.GetOpsCyberPolicy(c) != nil
-			stampForwardRequestedReasoningEffort(result, service.RequestedReasoningEffortFromContext(c.Request.Context()))
+			stampForwardRequestedReasoningEffort(
+				result,
+				service.RequestedReasoningEffortFromContextForModels(c.Request.Context(), result.UpstreamModel, result.Model),
+			)
 			channelUsageFields := clientRequestedUsageFields(c, billingChannelMapping, reqModel, result.UpstreamModel)
 			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
@@ -585,6 +589,16 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 
 		if err != nil {
 			var failoverErr *service.UpstreamFailoverError
+			if !delegated && service.IsReasoningEffortPolicyDenied(err) {
+				respondOpenAIReasoningEffortPolicyError(c, err, func(cc *gin.Context, status int, code, message string) {
+					if streamStarted {
+						h.handleStreamingAwareError(cc, status, code, message, true)
+					} else {
+						h.chatCompletionsErrorResponse(cc, status, code, message)
+					}
+				})
+				return
+			}
 			if errors.As(err, &failoverErr) {
 				if service.OpenAICompactKeepaliveAdjustedWrittenSize(c) != writerSizeBeforeForward {
 					h.handleCCFailoverExhausted(c, failoverErr, true)
@@ -678,7 +692,7 @@ func (h *GatewayHandler) chatCompletionsStreamingAwareError(c *gin.Context, stat
 // handleCCFailoverExhausted writes a failover-exhausted error in CC format.
 func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
 	// 仅写出过心跳时客户端尚未收到任何内容，须补发流内错误，否则表现为静默断流。
-	keepaliveOnly := c.Writer.Written() && service.OpenAICompactKeepaliveAdjustedWrittenSize(c) < 0
+	keepaliveOnly := c.Writer.Written() && (service.OpenAICompactKeepaliveAdjustedWrittenSize(c) < 0 || gatewayStreamHasOnlyHeartbeats(c))
 	if streamStarted && !keepaliveOnly {
 		return
 	}

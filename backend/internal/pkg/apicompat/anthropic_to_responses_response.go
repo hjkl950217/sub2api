@@ -47,6 +47,23 @@ func anthropicCacheCreationInputTokens(usage AnthropicUsage) int {
 	return max(usage.CacheCreationInputTokens, 0)
 }
 
+// decodeAnthropicThinking reverses encodeAnthropicThinking. The caller checks
+// the envelope prefix; signature validity stays with the upstream.
+func decodeAnthropicThinking(encrypted string) (AnthropicContentBlock, error) {
+	raw, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(encrypted, anthropicThinkingEnvelopePrefix))
+	if err != nil {
+		return AnthropicContentBlock{}, fmt.Errorf("invalid Anthropic thinking envelope: %w", err)
+	}
+	var block AnthropicContentBlock
+	if err := json.Unmarshal(raw, &block); err != nil {
+		return AnthropicContentBlock{}, fmt.Errorf("invalid Anthropic thinking block: %w", err)
+	}
+	if (block.Type != "thinking" || block.Signature == "") && (block.Type != "redacted_thinking" || block.Data == "") {
+		return AnthropicContentBlock{}, fmt.Errorf("invalid Anthropic signed thinking block")
+	}
+	return block, nil
+}
+
 // AnthropicToResponsesResponse converts an Anthropic Messages response into a
 // Responses API response. This is the reverse of ResponsesToAnthropic and
 // enables Anthropic upstream responses to be returned in OpenAI Responses format.
@@ -250,28 +267,26 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 		})
 	}
 
+	stopReason := AnthropicStopReasonString(resp.StopReason)
+	// FORK-ANCHOR: anthropic-refusal-stop-reason-mapping（二开：Anthropic stop_reason=refusal
+	// 映射为 Responses incomplete + content_filter，避免经 Responses→Chat 变成 finish_reason=stop；
+	// 上游 0.2.33 已在 anthropicResponsesStreamTerminalState 同源实现该映射，fork 旧版映射函数已删除）
+	out.Status, out.IncompleteDetails = anthropicResponsesStreamTerminalState(stopReason)
+
 	if len(outputs) == 0 {
-		outputs = append(outputs, ResponsesOutput{
-			Type:    "message",
-			ID:      generateItemID(),
-			Role:    "assistant",
-			Content: []ResponsesContentPart{{Type: "output_text", Text: ""}},
-			Status:  "completed",
-		})
+		if stopReason == "refusal" {
+			outputs = []ResponsesOutput{}
+		} else {
+			outputs = append(outputs, ResponsesOutput{
+				Type:    "message",
+				ID:      generateItemID(),
+				Role:    "assistant",
+				Content: []ResponsesContentPart{{Type: "output_text", Text: ""}},
+				Status:  "completed",
+			})
+		}
 	}
 	out.Output = outputs
-
-	// Map stop_reason → status
-	// FORK-ANCHOR: anthropic-refusal-stop-reason-mapping（二开：Anthropic stop_reason=refusal
-	// 映射为 Responses incomplete + content_filter，避免经 Responses→Chat 变成 finish_reason=stop）
-	out.Status = anthropicStopReasonToResponsesStatus(AnthropicStopReasonString(resp.StopReason), resp.Content)
-	if out.Status == "incomplete" {
-		reason := "max_output_tokens"
-		if AnthropicStopReasonString(resp.StopReason) == "refusal" {
-			reason = "content_filter"
-		}
-		out.IncompleteDetails = &ResponsesIncompleteDetails{Reason: reason}
-	}
 
 	// Usage
 	// Anthropic's input_tokens excludes cache_read/cache_creation, while OpenAI
@@ -308,18 +323,6 @@ func responsesReasoningTokensDetails(thinkingTokens, outputTokens int) *Response
 		return nil
 	}
 	return &ResponsesOutputTokensDetails{ReasoningTokens: reasoningTokens}
-}
-
-// anthropicStopReasonToResponsesStatus maps Anthropic stop_reason to Responses status.
-func anthropicStopReasonToResponsesStatus(stopReason string, blocks []AnthropicContentBlock) string {
-	switch stopReason {
-	case "max_tokens", "refusal":
-		return "incomplete"
-	case "end_turn", "tool_use", "stop_sequence":
-		return "completed"
-	default:
-		return "completed"
-	}
 }
 
 // FORK-ANCHOR: cm-anthropic-responses-text-citations-annotations（二开：Anthropic citations
@@ -1262,14 +1265,14 @@ func anthToResHandleMessageStop(state *AnthropicEventToResponsesState) []Respons
 // --- helper functions ---
 
 func anthropicResponsesStreamTerminalState(stopReason string) (string, *ResponsesIncompleteDetails) {
-	if stopReason == "max_tokens" {
+	switch strings.TrimSpace(stopReason) {
+	case "max_tokens":
 		return "incomplete", &ResponsesIncompleteDetails{Reason: "max_output_tokens"}
-	}
-	// FORK-ANCHOR: anthropic-refusal-stop-reason-mapping（二开：流式 stop_reason=refusal 同样映射为 content_filter）
-	if stopReason == "refusal" {
+	case "refusal":
 		return "incomplete", &ResponsesIncompleteDetails{Reason: "content_filter"}
+	default:
+		return "completed", nil
 	}
-	return "completed", nil
 }
 
 // seedToolArguments normalizes a tool_use content block's inline input into a

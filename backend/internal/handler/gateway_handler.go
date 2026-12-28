@@ -183,11 +183,6 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	reqStream := parsedReq.Stream
 	bindRequestedReasoningEffort(c, body, reqModel)
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
-	// 账号池没有单一目标平台，准入期判不出策略族：绑定分组策略，委派 OpenAI 网关链选中
-	// openai 账号时由 ForwardAsAnthropic 应用（与 OpenAI handler Messages 同语义）。
-	if service.GenericCompositePoolActive(c.Request.Context()) {
-		bindOpenAIReasoningEffortPolicyForMessagesRequest(c, apiKey, body)
-	}
 	if policyBody, changed, err := applyAnthropicReasoningEffortPolicyForRequest(c, apiKey, body); err != nil {
 		respondOpenAIReasoningEffortPolicyError(c, err, h.errorResponse)
 		return
@@ -915,7 +910,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				streamAwareWrite := func(cc *gin.Context, status int, code, message string) {
 					h.handleStreamingAwareError(cc, status, code, message, streamStarted)
 				}
-				cappedBody, changed, policyErr := applyCompositePoolAnthropicReasoningEffortPolicy(schedAPIKey, account, attemptParsedReq.Body.Bytes())
+				cappedBody, changed, policyErr := applyCompositePoolMessagesReasoningEffortPolicy(c, schedAPIKey, account, attemptParsedReq.Body.Bytes())
 				if policyErr != nil {
 					releaseCompositePoolSelection(selection)
 					h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
@@ -1128,6 +1123,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if isPoolRequest {
 				requestCtx = compositePoolAttemptContext(requestCtx, account)
 			}
+			requestCtx = compositePoolReasoningEffortContext(requestCtx, c, schedAPIKey, account, body, true)
 			if attemptChannelMapping.Mapped {
 				// 选号按客户端模型，转发按渠道映射后的模型：模型级账号状态按选号模型记录。
 				requestCtx = service.WithGatewaySchedulingModel(requestCtx, reqModel)
@@ -1226,7 +1222,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				inboundEndpoint := GetInboundEndpoint(c)
 				upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
 
-				stampForwardRequestedReasoningEffort(result, service.NormalizeClaudeOutputEffort(attemptParsedReq.OutputEffort))
+				stampForwardRequestedReasoningEffort(result, service.RequestedReasoningEffortFromContext(c.Request.Context()))
 				if result.ReasoningEffort == nil {
 					result.ReasoningEffort = service.NormalizeClaudeOutputEffort(attemptParsedReq.OutputEffort)
 				}
@@ -1285,6 +1281,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 			if err != nil {
 				// Beta policy block: return 400 immediately, no failover
+				if !delegated && service.IsReasoningEffortPolicyDenied(err) {
+					respondOpenAIReasoningEffortPolicyError(c, err, func(cc *gin.Context, status int, code, message string) {
+						h.handleStreamingAwareError(cc, status, code, message, streamStarted)
+					})
+					return
+				}
 				var betaBlockedErr *service.BetaBlockedError
 				if errors.As(err, &betaBlockedErr) {
 					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
@@ -1551,10 +1553,9 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		return
 	}
 
-	// ollama_cloud 账号侧清单缺失时回落实测默认目录（DefaultOllamaCloudModelIDs），
-	// 不得回落 Claude 默认模型。
-	if platform == service.PlatformOllamaCloud {
-		writeModelsList(c, platform, filter.FilterIDs(service.DefaultOllamaCloudModelIDs()))
+	// Use the same platform catalogs as allowlisted and Codex discovery.
+	if platform == service.PlatformOpenCodeGo || platform == service.PlatformOllamaCloud {
+		writeModelsList(c, platform, filter.FilterIDs(defaultModelIDsForPlatform(platform)))
 		return
 	}
 
@@ -1667,7 +1668,7 @@ func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *
 		if platform == service.PlatformTypeSafe && !includeSystemOne {
 			continue
 		}
-		platformModels := h.gatewayService.GetAvailableModels(ctx, groupID, platform)
+		platformModels := h.gatewayService.GetCompositePlatformModels(ctx, groupID, platform)
 		if len(platformModels) == 0 && (platform != service.PlatformOpenAI || platformModels == nil) {
 			// CN 供应商没有静态默认模型列表（defaultModelIDsForPlatform 的
 			// default 分支是 Claude 列表），composite 下只暴露账号映射键。

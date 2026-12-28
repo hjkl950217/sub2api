@@ -138,16 +138,23 @@ const (
 	SSEPingFormatComment SSEPingFormat = ":\n\n"
 )
 
-// queuePingFormat keeps shared gateway helpers compatible with the downstream
-// protocol, including requests routed to Anthropic or Antigravity accounts.
-func queuePingFormat(c *gin.Context, configured SSEPingFormat) SSEPingFormat {
-	if configured == SSEPingFormatClaude && c != nil && c.Request != nil {
-		switch c.Request.URL.Path {
-		case "/v1/chat/completions", "/v1/responses":
-			return SSEPingFormatComment
-		}
+// resolveSSEPingFormat maps Claude JSON pings to SSE comments on OpenAI-compatible routes.
+func resolveSSEPingFormat(c *gin.Context, configured SSEPingFormat) SSEPingFormat {
+	if configured != SSEPingFormatClaude {
+		return configured
+	}
+	if inboundIsOpenAICompatible(c) {
+		return SSEPingFormatComment
 	}
 	return configured
+}
+
+// queuePingFormat keeps shared gateway helpers compatible with the downstream
+// protocol, including requests routed to Anthropic or Antigravity accounts.
+// FORK-ANCHOR: queue-ping-format-alias（二开：保留旧函数名给 fork 自有测试 queue_ping_format_test.go，
+// 实现委托上游 resolveSSEPingFormat，语义一致）
+func queuePingFormat(c *gin.Context, configured SSEPingFormat) SSEPingFormat {
+	return resolveSSEPingFormat(c, configured)
 }
 
 // ConcurrencyError represents a concurrency limit error with context
@@ -453,7 +460,7 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType 
 	}
 
 	// Determine if ping is needed (streaming + ping format defined)
-	pingFormat := queuePingFormat(c, h.pingFormat)
+	pingFormat := resolveSSEPingFormat(c, h.pingFormat)
 	needPing := isStream && pingFormat != "" && h.pingInterval > 0
 
 	var flusher http.Flusher

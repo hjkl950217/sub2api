@@ -43,6 +43,9 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 ) (*OpenAIForwardResult, error) {
 	startTime := time.Now()
 	SetActualOpenAIUpstreamEndpoint(c, "/v1/messages")
+	if diagnosticRequestedReasoningEffortFromContext(ctx) == nil {
+		ctx = WithRawRequestedReasoningEffort(ctx, body)
+	}
 
 	// 1. Parse Chat Completions request
 	var ccReq apicompat.ChatCompletionsRequest
@@ -72,7 +75,9 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 	// 3. Convert CC → Responses → Anthropic (chained conversion)
 	responsesReq, err := chatCompletionsToResponses(s.cfg, &ccReq)
 	if err != nil {
-		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "Failed to convert request")
+		if !writeChatInputAudioValidationError(c, err) {
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", "Failed to convert request")
+		}
 		return nil, fmt.Errorf("convert chat completions to responses: %w", err)
 	}
 	responsesReq.Model = upstreamModel
@@ -126,6 +131,14 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 	// 前进的断点，否则上游每轮只有 cache_read，新增长的内容永远不写缓存。
 	anthropicBody = applyResponsesAnthropicCacheBreakpoints(anthropicBody, upstreamModel)
 	anthropicBody = enforceCacheControlLimit(anthropicBody)
+	if IsCNProvider(account.Platform) {
+		anthropicBody, _, err = applyFinalOpenAIReasoningEffortCeiling(ctx, account, anthropicBody, upstreamModel)
+		if err != nil {
+			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+			writeChatCompletionsError(c, http.StatusForbidden, "permission_error", err.Error())
+			return nil, err
+		}
+	}
 
 	apiKey := strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
 	if apiKey == "" {

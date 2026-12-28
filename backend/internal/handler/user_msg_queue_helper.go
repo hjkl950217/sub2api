@@ -86,7 +86,7 @@ func (h *UserMsgQueueHelper) waitForLockWithPing(
 	streamStarted *bool,
 	reqLog *zap.Logger,
 ) (func(), error) {
-	pingFormat := queuePingFormat(c, h.pingFormat)
+	pingFormat := resolveSSEPingFormat(c, h.pingFormat)
 	needPing := isStream && pingFormat != "" && h.pingInterval > 0
 
 	var flusher http.Flusher
@@ -197,7 +197,7 @@ func (h *UserMsgQueueHelper) ThrottleWithPing(
 	)
 
 	// 延迟期间发送 SSE ping（复用 waitForLockWithPing 的 ping 逻辑）
-	pingFormat := queuePingFormat(c, h.pingFormat)
+	pingFormat := resolveSSEPingFormat(c, h.pingFormat)
 	needPing := isStream && pingFormat != "" && h.pingInterval > 0
 	var flusher http.Flusher
 	if needPing {

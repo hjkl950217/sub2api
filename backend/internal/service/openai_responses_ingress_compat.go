@@ -149,7 +149,7 @@ func normalizeOpenAIResponsesLegacyIngressWithModel(cfg *config.Config, mappedMo
 		normalizeLegacyTopLevel = true
 		messages, messagesAreArray := messagesValue.([]any)
 		if messagesAreArray && len(messages) > 0 {
-			legacy, err := convertLegacyResponsesMessages(cfg, effectiveModel, body)
+			legacy, err := convertLegacyResponsesMessages(cfg, body, effectiveModel)
 			if err != nil {
 				return body, false, err
 			}
@@ -223,6 +223,14 @@ func normalizeOpenAIResponsesLegacyIngressWithModel(cfg *config.Config, mappedMo
 	return normalized, true, nil
 }
 
+// normalizeOpenAIResponsesLegacyIngressForUpstream also applies the history
+// rules of the mapped upstream model to legacy messages. Callers that do not
+// know the upstream model pass an empty string and keep history as sent.
+// FORK-ANCHOR: legacy-messages-normalize-mapped-model（二开：上游调用点包装，委托 WithModel，参数顺序按上游）
+func normalizeOpenAIResponsesLegacyIngressForUpstream(cfg *config.Config, body []byte, upstreamModel string) ([]byte, bool, error) {
+	return normalizeOpenAIResponsesLegacyIngressWithModel(cfg, upstreamModel, body)
+}
+
 type convertedLegacyResponsesMessages struct {
 	input               any
 	instructions        string
@@ -243,7 +251,7 @@ type convertedLegacyResponsesMessages struct {
 
 // FORK-ANCHOR: legacy-messages-normalize-mapped-model（二开：messages 分支转换前使用映射后的目标模型，
 // 供采样门控与 gAAAA thinking 密文分流使用，不改写请求自身 model）
-func convertLegacyResponsesMessages(cfg *config.Config, mappedModel string, body []byte) (convertedLegacyResponsesMessages, error) {
+func convertLegacyResponsesMessages(cfg *config.Config, body []byte, upstreamModel string) (convertedLegacyResponsesMessages, error) {
 	var converted convertedLegacyResponsesMessages
 	var rawRequest map[string]any
 	if err := decodeOpenAIJSONUseNumber(body, &rawRequest); err != nil {
@@ -267,8 +275,11 @@ func convertLegacyResponsesMessages(cfg *config.Config, mappedModel string, body
 	}
 	// FORK-ANCHOR: legacy-messages-normalize-mapped-model（二开：本地 chatRequest 使用映射后模型参与转换判定，
 	// 不回写 rawRequest 的 model 字段）
-	if mappedModel = strings.TrimSpace(mappedModel); mappedModel != "" {
-		chatRequest.Model = mappedModel
+	if model := strings.TrimSpace(upstreamModel); model != "" {
+		chatRequest.Model = model
+	}
+	if rejectsVisibleHistoryReasoning(upstreamModel) {
+		dropChatHistoryReasoning(chatRequest.Messages)
 	}
 	responsesRequest, err := chatCompletionsToResponses(cfg, &chatRequest)
 	if err != nil {

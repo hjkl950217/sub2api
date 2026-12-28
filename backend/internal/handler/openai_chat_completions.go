@@ -361,6 +361,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			if isPoolAttempt {
 				forwardCtx = attemptPolicy.AttemptCtx
 			}
+			forwardCtx = compositePoolReasoningEffortContext(forwardCtx, c, apiKey, account, body, false)
 			// FORK-ANCHOR: chat-completions-400-failover-request (二开：/v1/chat/completions 的 400 重试带原始请求体)
 			ctx := h.gatewayService.WithOpenAI400FailoverRequest(forwardCtx, account, originalBody)
 			return h.gatewayService.ForwardAsChatCompletions(ctx, c, account, forwardBody, promptCacheKey, "")

@@ -2130,39 +2130,6 @@
       <!-- FORK-ANCHOR: edit-account-tab-panels-continuation (二开：临时调度面板之后的基础字段继续归入基础信息 tab) -->
       <div v-show="activeTab === 'basic'" data-testid="edit-account-panel-basic-continuation" class="space-y-5">
 
-      <div
-        v-if="supportsAccountSchedulingThresholdOverride"
-        class="border-t border-gray-200 pt-4 dark:border-dark-600"
-        data-testid="account-scheduling-threshold-section"
-      >
-        <div class="mb-3 flex items-center justify-between">
-          <div>
-            <label class="input-label mb-0">{{ t('admin.accounts.accountSchedulingThresholdOverride') }}</label>
-            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('admin.accounts.accountSchedulingThresholdOverrideHint') }}
-            </p>
-          </div>
-          <input
-            v-model="accountSchedulingThresholdOverrideEnabled"
-            data-testid="account-scheduling-threshold-override-enabled"
-            type="checkbox"
-            class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
-          />
-        </div>
-        <div v-if="accountSchedulingThresholdOverrideEnabled">
-          <label class="input-label">{{ t('admin.accounts.accountSchedulingThresholdOverrideValue') }}</label>
-          <input
-            v-model.number="accountSchedulingThresholdOverrideValue"
-            data-testid="account-scheduling-threshold-override-value"
-            type="number"
-            min="1"
-            max="100"
-            class="input"
-          />
-          <p class="input-hint">{{ t('admin.accounts.accountSchedulingThresholdOverrideDisabledHint') }}</p>
-        </div>
-      </div>
-
       <!-- Intercept Warmup Requests (Anthropic/Antigravity) -->
       <div
         v-if="account?.platform === 'anthropic' || account?.platform === 'antigravity'"
@@ -2234,17 +2201,32 @@
         :type="account.type"
       />
 
-      <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <div>
           <label class="input-label">{{ t('admin.accounts.concurrency') }}</label>
-          <input v-model.number="form.concurrency" type="number" min="1" class="input"
-            @input="form.concurrency = Math.max(1, form.concurrency || 1)" />
+          <input
+            v-model.number="form.concurrency"
+            type="number"
+            inputmode="numeric"
+            min="1"
+            step="1"
+            placeholder="1"
+            class="input"
+            @blur="form.concurrency = normalizePositiveIntOnBlur(form.concurrency)"
+          />
         </div>
         <div>
           <label class="input-label">{{ t('admin.accounts.loadFactor') }}</label>
-          <input v-model.number="form.load_factor" type="number" min="1"
-            class="input" :placeholder="String(form.concurrency || 1)"
-            @input="form.load_factor = (form.load_factor &amp;&amp; form.load_factor >= 1) ? form.load_factor : null" />
+          <input
+            v-model.number="form.load_factor"
+            type="number"
+            inputmode="numeric"
+            min="1"
+            step="1"
+            class="input"
+            :placeholder="String(resolvePositiveIntInput(form.concurrency, 1))"
+            @blur="form.load_factor = resolveOptionalPositiveIntInput(form.load_factor)"
+          />
           <p class="input-hint">{{ t('admin.accounts.loadFactorHint') }}</p>
         </div>
         <div>
@@ -2252,9 +2234,13 @@
           <input
             v-model.number="form.priority"
             type="number"
+            inputmode="numeric"
             min="1"
+            step="1"
+            placeholder="1"
             class="input"
             data-tour="account-form-priority"
+            @blur="form.priority = normalizePositiveIntOnBlur(form.priority)"
           />
           <p class="input-hint">{{ t('admin.accounts.priorityHint') }}</p>
         </div>
@@ -2263,11 +2249,14 @@
           <input
             v-model.number="form.rate_multiplier"
             type="number"
+            inputmode="decimal"
             min="0"
             step="0.001"
+            placeholder="1"
             class="input disabled:cursor-not-allowed disabled:opacity-60"
             data-testid="account-rate-multiplier"
             :disabled="upstreamBillingRateSyncEnabled"
+            @blur="form.rate_multiplier = normalizeNonNegativeNumberOnBlur(form.rate_multiplier)"
           />
           <p class="input-hint">
             {{
@@ -3180,7 +3169,40 @@
         </div>
       </div>
 
-      <div>
+      <div
+        v-if="supportsAccountSchedulingThresholdOverride"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+        data-testid="account-scheduling-threshold-section"
+      >
+        <div class="mb-3 flex items-center justify-between">
+          <div>
+            <label class="input-label mb-0">{{ t('admin.accounts.accountSchedulingThresholdOverride') }}</label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.accountSchedulingThresholdOverrideHint') }}
+            </p>
+          </div>
+          <input
+            v-model="accountSchedulingThresholdOverrideEnabled"
+            data-testid="account-scheduling-threshold-override-enabled"
+            type="checkbox"
+            class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+          />
+        </div>
+        <div v-if="accountSchedulingThresholdOverrideEnabled">
+          <label class="input-label">{{ t('admin.accounts.accountSchedulingThresholdOverrideValue') }}</label>
+          <input
+            v-model.number="accountSchedulingThresholdOverrideValue"
+            data-testid="account-scheduling-threshold-override-value"
+            type="number"
+            min="1"
+            max="100"
+            class="input"
+          />
+          <p class="input-hint">{{ t('admin.accounts.accountSchedulingThresholdOverrideDisabledHint') }}</p>
+        </div>
+      </div>
+
+      <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div class="flex items-center justify-between">
           <div>
             <label class="input-label mb-0">{{
@@ -3907,6 +3929,14 @@ import {
   type OpenAIImageSizeTier
 } from '@/components/account/openaiImageSizeTiers'
 import Toggle from '@/components/common/Toggle.vue'
+import {
+  normalizeNonNegativeNumberOnBlur,
+  normalizePositiveIntOnBlur,
+  resolveNonNegativeNumberInput,
+  resolveOptionalPositiveIntInput,
+  resolvePositiveIntInput,
+  type NumericInputValue
+} from '@/utils/numberInput'
 import Icon from '@/components/icons/Icon.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
 // FORK-ANCHOR: edit-url-ping-import (二开：URL 输入框旁的 ping 按钮)
@@ -5453,10 +5483,10 @@ const form = reactive({
   name: '',
   notes: '',
   proxy_id: null as number | null,
-  concurrency: 1,
-  load_factor: null as number | null,
-  priority: 1,
-  rate_multiplier: 1,
+  concurrency: 1 as NumericInputValue,
+  load_factor: null as NumericInputValue,
+  priority: 1 as NumericInputValue,
+  rate_multiplier: 1 as NumericInputValue,
   status: 'active' as 'active' | 'inactive' | 'error',
   group_ids: [] as number[],
   expires_at: null as number | null
@@ -6801,11 +6831,12 @@ const handleSubmit = async () => {
     if (form.expires_at === null) {
       updatePayload.expires_at = 0
     }
+    // 数值字段允许清空编辑（清空后展示淡色默认占位 1），提交时统一归一化
+    updatePayload.concurrency = resolvePositiveIntInput(form.concurrency, 1)
+    updatePayload.priority = resolvePositiveIntInput(form.priority, 1)
+    updatePayload.rate_multiplier = resolveNonNegativeNumberInput(form.rate_multiplier, 1)
     // load_factor: 空值/NaN/0/负数 时发送 0（后端约定 <= 0 = 清除）
-    const lf = form.load_factor
-    if (lf == null || Number.isNaN(lf) || lf <= 0) {
-      updatePayload.load_factor = 0
-    }
+    updatePayload.load_factor = resolveOptionalPositiveIntInput(form.load_factor) ?? 0
     updatePayload.auto_pause_on_expired = autoPauseOnExpired.value
     if (props.account.type === 'apikey') {
       if (form.name === props.account.name) delete updatePayload.name

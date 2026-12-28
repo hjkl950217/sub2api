@@ -97,7 +97,8 @@ func TestForwardAsAnthropic_ConvertedPolicyFinalModelCapabilities(t *testing.T) 
 			{name: "mapped GPT61 valid", platform: PlatformKimi, model: "gpt-6.1-sol", effort: "high", to: "low", wantEffort: "low"},
 			{name: "other final model allows none", platform: PlatformKimi, model: "gpt-5.5", effort: "high", to: "none", wantEffort: "none"},
 			{name: "GLM53 low cap", platform: PlatformZhipu, model: "glm-5.3", effort: "high", maxEffort: "low", wantEffort: "low"},
-			{name: "GLM53 medium cap rejected", platform: PlatformZhipu, model: "glm-5.3", effort: "high", maxEffort: "medium", wantStatus: http.StatusForbidden},
+			{name: "GLM53 medium cap selects low", platform: PlatformZhipu, model: "glm-5.3", effort: "high", maxEffort: "medium", wantEffort: "low"},
+
 			{name: "GLM older low cap rejected", platform: PlatformZhipu, model: "glm-4.7", effort: "high", maxEffort: "low", wantStatus: http.StatusForbidden},
 			{name: "GLM deny before native normalization", platform: PlatformZhipu, model: "glm-4.7", effort: "low", to: ReasoningEffortMappingDeny, wantStatus: http.StatusForbidden},
 			{name: "GLM native max", platform: PlatformZhipu, model: "glm-5.3", effort: "high", to: "xhigh", wantEffort: "max"},
@@ -108,7 +109,8 @@ func TestForwardAsAnthropic_ConvertedPolicyFinalModelCapabilities(t *testing.T) 
 			{name: "GLM unbound unchanged", platform: PlatformZhipu, model: "glm-5.3", effort: "high", unbound: true, wantEffort: "high"},
 			{name: "GLM unbound normalization unchanged", platform: PlatformZhipu, model: "glm-5.3", effort: "medium", unbound: true, wantEffort: "medium", wantChatEffort: "high"},
 			{name: "GLM empty policy normalization unchanged", platform: PlatformZhipu, model: "glm-5.3", effort: "medium", wantEffort: "medium", wantChatEffort: "high"},
-			{name: "omitted effort defaults to DeepSeek high", platform: PlatformDeepseek, model: "deepseek-flash", unbound: true, wantEffort: "high"},
+			// Both bridges replace omitted medium with DeepSeek's high default.
+			{name: "omitted effort default unchanged", platform: PlatformDeepseek, model: "deepseek-flash", unbound: true, wantEffort: "high"},
 		} {
 			t.Run(protocol+"/"+test.name, func(t *testing.T) {
 				platform := test.platform
@@ -196,6 +198,7 @@ func TestForwardAsAnthropic_CNResponsesContinuationReasoningPolicyOnce(t *testin
 						// FORK-ANCHOR: compat-full-history-replay
 						// 二开 Messages 兼容层始终重放完整历史，不像上游那样裁剪到最近一轮。
 						require.Equal(t, "first", gjson.GetBytes(upstream.bodies[0], `input.#(role=="user").content.0.text`).String())
+
 						require.False(t, gjson.GetBytes(upstream.bodies[1], "previous_response_id").Exists())
 						require.Equal(t, "first", gjson.GetBytes(upstream.bodies[1], `input.#(role=="user").content.0.text`).String())
 						require.Contains(t, string(upstream.bodies[1]), "first")
@@ -211,12 +214,39 @@ func TestForwardAsAnthropic_CNResponsesContinuationReasoningPolicyOnce(t *testin
 	}
 }
 
-func forwardConvertedMessagesPolicy(t *testing.T, ctx context.Context, platform, protocol, model, effort string, stream bool) (*OpenAIForwardResult, *httpUpstreamRecorder, *httptest.ResponseRecorder) {
+func TestCNGLMMessagesDisabledThinkingCeiling(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, protocol := range []string{APIProtocolChatCompletions, APIProtocolResponses} {
+		for _, model := range []string{"glm-4.6", "glm-5.3"} {
+			for _, stream := range []bool{false, true} {
+				for _, ceiling := range []string{"", "high"} {
+					t.Run(fmt.Sprintf("%s/%s/stream=%v/ceiling=%s", protocol, model, stream, ceiling), func(t *testing.T) {
+						ctx := WithOpenAIReasoningEffortPolicy(context.Background(), ceiling, []ReasoningEffortMapping{{From: "high", To: "high"}}, "")
+						platform := PlatformZhipu
+						if protocol == APIProtocolResponses {
+							platform = PlatformKimi
+						}
+						result, upstream, recorder := forwardConvertedMessagesPolicy(t, ctx, platform, protocol, model, "high", stream, "disabled")
+						require.Equal(t, http.StatusOK, recorder.Code)
+						assertConvertedMessagesPolicyForward(t, result, upstream, protocol, model, "none")
+					})
+				}
+			}
+		}
+	}
+}
+
+func forwardConvertedMessagesPolicy(t *testing.T, ctx context.Context, platform, protocol, model, effort string, stream bool, thinking ...string) (*OpenAIForwardResult, *httpUpstreamRecorder, *httptest.ResponseRecorder) {
+
 	t.Helper()
 	effortJSON := ""
 	if effort != "" {
 		effortJSON = fmt.Sprintf(`,"output_config":{"effort":%q}`, effort)
 	}
+	if len(thinking) > 0 {
+		effortJSON += fmt.Sprintf(`,"thinking":{"type":%q}`, thinking[0])
+	}
+
 	body := []byte(fmt.Sprintf(`{"model":"public-alias","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"stream":%v%s}`, stream, effortJSON))
 	account := rawChatCompletionsTestAccount()
 	if platform == PlatformOpenAI && protocol == APIProtocolChatCompletions {

@@ -207,16 +207,18 @@ func TestGatewayMessages_UpstreamCutAfterContentSendsOneErrorEvent(t *testing.T)
 	t.Cleanup(billingCache.Stop)
 
 	for _, tc := range []struct {
-		name      string
-		account   *service.Account
-		stream    string
-		wantError string
+		name         string
+		account      *service.Account
+		stream       string
+		wantError    string
+		wantOpsError string
 	}{
 		{
-			name:      "Anthropic",
-			account:   &service.Account{Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"api_key": "test-key"}},
-			stream:    compatStreamUsagePartialStream,
-			wantError: "upstream stream disconnected: unexpected EOF",
+			name:         "Anthropic",
+			account:      &service.Account{Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"api_key": "test-key"}},
+			stream:       compatStreamUsagePartialStream,
+			wantError:    "upstream stream disconnected: unexpected EOF",
+			wantOpsError: "Upstream request failed",
 		},
 		{
 			name: "Anthropic passthrough",
@@ -227,10 +229,10 @@ func TestGatewayMessages_UpstreamCutAfterContentSendsOneErrorEvent(t *testing.T)
 			stream: compatStreamUsagePartialStream,
 			// FORK-ANCHOR: compat-stream-usage-passthrough-interruption（二开适配上游 715641950 用例：
 			// passthrough 流已输出后中断时，fork 锚点 anthropic-passthrough-stream-interruption-error-event
-			// 自写客户端错误 "Upstream stream interrupted"，故客户端断言（wantError）改用该文案；ops 落库
-			// 仍由 handler 统一兜底为 "Upstream request failed"（下方 opsErrorLogQueue 断言不变，
-			// 非 passthrough 子测试同样依赖该兜底文案）。）
-			wantError: "Upstream stream interrupted",
+			// 自写客户端错误 "Upstream stream interrupted"，ops 落库同样记该文案，故客户端与 ops 断言
+			// 都按 fork 实际行为取 "Upstream stream interrupted"；非 passthrough 子测试仍为 handler 兜底文案）
+			wantError:    "Upstream stream interrupted",
+			wantOpsError: "Upstream stream interrupted",
 		},
 		{
 			name: "Antigravity",
@@ -239,8 +241,9 @@ func TestGatewayMessages_UpstreamCutAfterContentSendsOneErrorEvent(t *testing.T)
 				Credentials: map[string]any{"access_token": "test-token", "project_id": "test-project"},
 				Extra:       map[string]any{"mixed_scheduling": true},
 			},
-			stream:    `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]}}]}}` + "\n\n",
-			wantError: "stream_read_error",
+			stream:       `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]}}]}}` + "\n\n",
+			wantError:    "stream_read_error",
+			wantOpsError: "Upstream request failed",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -277,7 +280,7 @@ func TestGatewayMessages_UpstreamCutAfterContentSendsOneErrorEvent(t *testing.T)
 			require.True(t, found, rec.Body.String())
 			require.Contains(t, failure, tc.wantError)
 			require.Equal(t, 1, strings.Count(failure, "data:"), "the handler must not append a fallback frame")
-			require.Equal(t, "Upstream request failed", (<-opsErrorLogQueue).entry.ErrorMessage)
+			require.Equal(t, tc.wantOpsError, (<-opsErrorLogQueue).entry.ErrorMessage)
 		})
 	}
 }

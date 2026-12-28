@@ -136,7 +136,110 @@ func TestNativeAnthropicBoundReasoningEffortPolicy(testContext *testing.T) {
 	}
 }
 
+func TestNativeAnthropicGLM46FinalCeiling(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, stream := range []bool{false, true} {
+		for _, test := range []struct {
+			name, effort, ceiling, want string
+			denied                      bool
+		}{
+			{name: "highest legal native tier", effort: "max", ceiling: "xhigh", want: "high"},
+			{name: "no legal native tier", effort: "medium", ceiling: "medium", denied: true},
+			{name: "none bypasses native tiers", effort: "none", ceiling: "low", want: "none"},
+			{name: "minimal bypasses native tiers", effort: "minimal", ceiling: "low", want: "minimal"},
+			{name: "omitted stays omitted", ceiling: "medium"},
+		} {
+			t.Run(fmt.Sprintf("%s/stream=%v", test.name, stream), func(t *testing.T) {
+				effortJSON := ""
+				if test.effort != "" {
+					effortJSON = fmt.Sprintf(`,"output_config":{"effort":%q}`, test.effort)
+				}
+				body := []byte(fmt.Sprintf(`{"model":"public-glm","max_tokens":32,"stream":%v,"messages":[{"role":"user","content":"hi"}]%s}`, stream, effortJSON))
+				ctx := WithOpenAIReasoningEffortPolicy(context.Background(), test.ceiling, nil, "")
+				response := nativeAnthropicBufferedResponse()
+				if stream {
+					response = nativeAnthropicStreamResponse()
+				}
+				upstream := &httpUpstreamRecorder{resp: response}
+				svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+				recorder := httptest.NewRecorder()
+				ginContext, _ := gin.CreateTestContext(recorder)
+				ginContext.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(body))).WithContext(ctx)
+				result, err := svc.ForwardAsAnthropic(ctx, ginContext, nativeAnthropicGLMTestAccount(), body, "", "glm-4.6")
+				if test.denied {
+					var denial *ReasoningEffortOverLimitError
+					require.ErrorAs(t, err, &denial)
+					require.Equal(t, test.effort, denial.Requested)
+					require.Equal(t, test.ceiling, denial.Max)
+					require.Nil(t, result)
+					require.Empty(t, upstream.requests)
+					require.Equal(t, http.StatusForbidden, recorder.Code)
+					return
+				}
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Len(t, upstream.requests, 1)
+				require.Equal(t, "glm-4.6", gjson.GetBytes(upstream.lastBody, "model").String())
+				require.Equal(t, test.want, gjson.GetBytes(upstream.lastBody, "output_config.effort").String())
+			})
+		}
+	}
+}
+
+func TestNativeAnthropicGLMMappingOnlyNoCeiling(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, model := range []string{"glm-4.6", "glm-5.2", "glm-5.3-flash", "glm-5.4"} {
+		for _, effort := range []string{"low", "medium"} {
+			for _, mappingModel := range []string{"public-glm", "deepseek-chat"} {
+				for _, stream := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/%s/%s/stream=%v", model, effort, mappingModel, stream), func(t *testing.T) {
+						body := []byte(fmt.Sprintf(`{"model":"public-glm","max_tokens":32,"stream":%v,"messages":[{"role":"user","content":"hi"}],"output_config":{"effort":%q}}`, stream, effort))
+						mappedEffort := "low"
+						if effort == "low" {
+							mappedEffort = "medium"
+						}
+						mappings := []ReasoningEffortMapping{{From: effort, To: mappedEffort, MatchType: "exact", Model: mappingModel}}
+						ctx := WithOpenAIReasoningEffortPolicy(context.Background(), "", mappings, ReasoningEffortOverLimitDeny)
+						response := nativeAnthropicBufferedResponse()
+						if stream {
+							response = nativeAnthropicStreamResponse()
+						}
+						upstream := &httpUpstreamRecorder{resp: response}
+						svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+						recorder := httptest.NewRecorder()
+						ginContext, _ := gin.CreateTestContext(recorder)
+						ginContext.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(body))).WithContext(ctx)
+						result, err := svc.ForwardAsAnthropic(ctx, ginContext, nativeAnthropicGLMTestAccount(), body, "", model)
+						require.NoError(t, err)
+						require.NotNil(t, result)
+						require.Len(t, upstream.requests, 1)
+						require.Equal(t, http.StatusOK, recorder.Code)
+						require.Equal(t, model, gjson.GetBytes(upstream.lastBody, "model").String())
+						want := effort
+						if mappingModel == "public-glm" {
+							want = mappedEffort
+						}
+						if (model == "glm-5.3-flash" || model == "glm-5.4") && want == "medium" {
+							want = "high"
+						}
+						require.Equal(t, want, gjson.GetBytes(upstream.lastBody, "output_config.effort").String())
+					})
+				}
+			}
+		}
+	}
+}
+
 func TestNativeAnthropicGLM53OutboundReasoningEffortPolicy(testContext *testing.T) {
+	for _, model := range []string{"glm-5.3", "glm-5.3-flash", "glm-5.4"} {
+		testContext.Run(model, func(testContext *testing.T) {
+			testNativeAnthropicGLMThreeTierOutboundReasoningEffortPolicy(testContext, model)
+		})
+	}
+}
+
+func testNativeAnthropicGLMThreeTierOutboundReasoningEffortPolicy(testContext *testing.T, model string) {
+	testContext.Helper()
 	gin.SetMode(gin.TestMode)
 	for _, stream := range []bool{false, true} {
 		for _, test := range []struct {
@@ -156,16 +259,16 @@ func TestNativeAnthropicGLM53OutboundReasoningEffortPolicy(testContext *testing.
 			{name: "max capped to high", effort: "max", maxEffort: "high", wantEffort: "high"},
 			{name: "max capped to low", effort: "max", maxEffort: "low", wantEffort: "low"},
 			{name: "max cap", effort: "max", maxEffort: "max", wantEffort: "max"},
-			{name: "max capped to unsupported medium", effort: "max", maxEffort: "medium", denyRequested: "high", denyMax: "medium", errorContains: `does not support capped reasoning effort "medium"`},
-			{name: "normalized medium exceeds medium cap", effort: "medium", maxEffort: "medium", denyRequested: "high", denyMax: "medium", errorContains: `does not support capped reasoning effort "medium"`},
-			{name: "xhigh cap incompatible with max", effort: "max", maxEffort: "xhigh", denyRequested: "max", denyMax: "xhigh", errorContains: `does not support capped reasoning effort "xhigh"`},
-			{name: "minimal cap incompatible with low", effort: "low", maxEffort: "minimal", denyRequested: "low", denyMax: "minimal", errorContains: `does not support capped reasoning effort "minimal"`},
+			{name: "max capped to native low below medium", effort: "max", maxEffort: "medium", wantEffort: "low"},
+			{name: "normalized medium capped to native low", effort: "medium", maxEffort: "medium", wantEffort: "low"},
+			{name: "xhigh cap selects high", effort: "max", maxEffort: "xhigh", wantEffort: "high"},
+			{name: "minimal cap incompatible with low", effort: "low", maxEffort: "minimal", denyRequested: "low", denyMax: "minimal", errorContains: "no supported native reasoning tier"},
 			{
 				name: "original medium mapped to low", effort: "medium", maxEffort: "medium", wantEffort: "low",
 				mappings: []ReasoningEffortMapping{{From: "medium", To: "low", MatchType: "exact", Model: "public-glm"}},
 			},
 			{
-				name: "original medium mapped to low before incompatible cap", effort: "medium", maxEffort: "minimal", denyRequested: "low", denyMax: "minimal",
+				name: "original medium mapped to low before incompatible cap", effort: "medium", maxEffort: "minimal", denyRequested: "medium", denyMax: "minimal",
 				mappings: []ReasoningEffortMapping{{From: "medium", To: "low", MatchType: "exact", Model: "public-glm"}},
 			},
 			{
@@ -199,12 +302,16 @@ func TestNativeAnthropicGLM53OutboundReasoningEffortPolicy(testContext *testing.
 				mappings: []ReasoningEffortMapping{{From: "low", To: ReasoningEffortMappingDeny, MatchType: "exact", Model: "public-glm"}},
 			},
 			{
-				name: "mapping ceiling deny", effort: "low", maxEffort: "high", overLimit: ReasoningEffortOverLimitDeny, denyRequested: "max", denyMax: "high",
+				name: "mapping ceiling deny", effort: "low", maxEffort: "high", overLimit: ReasoningEffortOverLimitDeny, denyRequested: "low", denyMax: "high",
 				mappings: []ReasoningEffortMapping{{From: "low", To: "max", MatchType: "exact", Model: "public-glm"}},
 			},
 			{name: "ceiling deny", effort: "max", maxEffort: "medium", overLimit: ReasoningEffortOverLimitDeny, denyRequested: "max", denyMax: "medium"},
-			{name: "normalized ceiling deny", effort: "medium", maxEffort: "medium", overLimit: ReasoningEffortOverLimitDeny, denyRequested: "high", denyMax: "medium"},
-			{name: "normalized xhigh ceiling deny", effort: "xhigh", maxEffort: "xhigh", overLimit: ReasoningEffortOverLimitDeny, denyRequested: "max", denyMax: "xhigh"},
+			{name: "normalized ceiling deny", effort: "medium", maxEffort: "medium", overLimit: ReasoningEffortOverLimitDeny, denyRequested: "medium", denyMax: "medium"},
+			{name: "normalized low ceiling deny", effort: "medium", maxEffort: "low", overLimit: ReasoningEffortOverLimitDeny, denyRequested: "medium", denyMax: "low"},
+			{name: "raw requested diagnostic", effort: " HIGH ", maxEffort: "medium", overLimit: ReasoningEffortOverLimitDeny, denyRequested: " HIGH ", denyMax: "medium"},
+			{name: "low allowed at low ceiling with deny", effort: "low", maxEffort: "low", overLimit: ReasoningEffortOverLimitDeny, wantEffort: "low"},
+			{name: "low allowed below medium ceiling with deny", effort: "low", maxEffort: "medium", overLimit: ReasoningEffortOverLimitDeny, wantEffort: "low"},
+			{name: "normalized xhigh ceiling deny", effort: "xhigh", maxEffort: "xhigh", overLimit: ReasoningEffortOverLimitDeny, denyRequested: "xhigh", denyMax: "xhigh"},
 			{name: "low remains supported below medium cap", effort: "low", maxEffort: "medium", wantEffort: "low"},
 			{name: "unbound retains normalization", effort: "medium", unbound: true, wantEffort: "high"},
 			{name: "empty policy retains normalization", effort: "medium", wantEffort: "high"},
@@ -216,7 +323,17 @@ func TestNativeAnthropicGLM53OutboundReasoningEffortPolicy(testContext *testing.
 				mappings: []ReasoningEffortMapping{{From: "low", To: ReasoningEffortMappingDeny, MatchType: "exact", Model: "public-glm"}},
 			},
 			{name: "disabled thinking unbound", thinking: "disabled", unbound: true, wantEffort: "low"},
-			{name: "disabled thinking incompatible cap", thinking: "disabled", maxEffort: "minimal", denyRequested: "low", denyMax: "minimal"},
+			{name: "enabled thinking omitted effort deny low", thinking: "enabled", maxEffort: "low", overLimit: ReasoningEffortOverLimitDeny, wantEffort: "high"},
+			{name: "enabled thinking omitted effort deny minimal", thinking: "enabled", maxEffort: "minimal", overLimit: ReasoningEffortOverLimitDeny, wantEffort: "high"},
+			{name: "disabled thinking omitted effort deny low", thinking: "disabled", maxEffort: "low", overLimit: ReasoningEffortOverLimitDeny, wantEffort: "low"},
+			{name: "disabled thinking omitted effort deny minimal", thinking: "disabled", maxEffort: "minimal", overLimit: ReasoningEffortOverLimitDeny, wantEffort: "low"},
+			{name: "disabled thinking incompatible cap", thinking: "disabled", maxEffort: "minimal", wantEffort: "low"},
+			{name: "explicit enabled effort still denied", thinking: "enabled", effort: "high", maxEffort: "low", overLimit: ReasoningEffortOverLimitDeny, denyRequested: "high", denyMax: "low"},
+			{name: "explicit disabled effort still denied", thinking: "disabled", effort: "low", maxEffort: "minimal", overLimit: ReasoningEffortOverLimitDeny, denyRequested: "low", denyMax: "minimal"},
+			{
+				name: "explicit none mapped effort still denied", thinking: "disabled", effort: "none", maxEffort: "low", overLimit: ReasoningEffortOverLimitDeny, denyRequested: "none", denyMax: "low",
+				mappings: []ReasoningEffortMapping{{From: "none", To: "high", MatchType: "exact", Model: "public-glm"}},
+			},
 			{name: "explicit medium overrides disabled thinking", thinking: "disabled", effort: "medium", wantEffort: "high"},
 		} {
 			testContext.Run(fmt.Sprintf("%s/stream=%v", test.name, stream), func(testContext *testing.T) {
@@ -228,7 +345,7 @@ func TestNativeAnthropicGLM53OutboundReasoningEffortPolicy(testContext *testing.
 					effortJSON += fmt.Sprintf(`,"thinking":{"type":%q}`, test.thinking)
 				}
 				body := []byte(fmt.Sprintf(`{"model":"public-glm","max_tokens":32,"stream":%v,"messages":[{"role":"user","content":"hi"}]%s}`, stream, effortJSON))
-				ctx := context.Background()
+				ctx := WithRawRequestedReasoningEffort(context.Background(), body)
 				if test.requested != "" {
 					ctx = WithRequestedReasoningEffort(ctx, test.requested)
 				}
@@ -244,7 +361,7 @@ func TestNativeAnthropicGLM53OutboundReasoningEffortPolicy(testContext *testing.
 				recorder := httptest.NewRecorder()
 				ginContext, _ := gin.CreateTestContext(recorder)
 				ginContext.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(body))).WithContext(ctx)
-				result, err := svc.ForwardAsAnthropic(ctx, ginContext, nativeAnthropicGLMTestAccount(), body, "", "glm-5.3")
+				result, err := svc.ForwardAsAnthropic(ctx, ginContext, nativeAnthropicGLMTestAccount(), body, "", model)
 				if test.denyRequested != "" {
 					require.Error(testContext, err)
 					require.True(testContext, IsReasoningEffortPolicyDenied(err))
@@ -273,12 +390,12 @@ func TestNativeAnthropicGLM53OutboundReasoningEffortPolicy(testContext *testing.
 				require.Len(testContext, upstream.requests, 1)
 				require.Equal(testContext, http.MethodPost, upstream.lastReq.Method)
 				require.Equal(testContext, "/api/anthropic/v1/messages", upstream.lastReq.URL.Path)
-				require.Equal(testContext, "glm-5.3", gjson.GetBytes(upstream.lastBody, "model").String())
+				require.Equal(testContext, model, gjson.GetBytes(upstream.lastBody, "model").String())
 				require.Equal(testContext, stream, gjson.GetBytes(upstream.lastBody, "stream").Bool())
 				require.Equal(testContext, test.wantEffort, gjson.GetBytes(upstream.lastBody, "output_config.effort").String())
 				require.Equal(testContext, stream, result.Stream)
 				require.Equal(testContext, "public-glm", result.Model)
-				require.Equal(testContext, "glm-5.3", result.UpstreamModel)
+				require.Equal(testContext, model, result.UpstreamModel)
 				if test.effort == "" && test.thinking == "" {
 					require.False(testContext, gjson.GetBytes(upstream.lastBody, "output_config.effort").Exists())
 					require.False(testContext, gjson.GetBytes(upstream.lastBody, "thinking").Exists())
@@ -762,4 +879,19 @@ func TestNativeAnthropicPassthroughBackfillsBufferedSignature(t *testing.T) {
 	_, err := svc.ForwardAsAnthropic(context.Background(), c, nativeAnthropicTestAccount(), body, "", "")
 	require.NoError(t, err)
 	require.Contains(t, recorder.Body.String(), `"signature":"`+nativeAnthropicSyntheticThinkingSignature+`"`)
+}
+
+func TestForwardAsAnthropic_InspectedContextDoesNotFabricateEffortFromMappedModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"model":"gpt-5.4-max","max_tokens":32,"stream":false,"messages":[{"role":"user","content":"hi"}]}`)
+	ctx := MarkRequestedReasoningEffortInspected(context.Background())
+	upstream := &httpUpstreamRecorder{resp: nativeAnthropicBufferedResponse()}
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+	ginContext := adaptiveProtocolTestContext("/v1/messages", body)
+	ginContext.Request = ginContext.Request.WithContext(ctx)
+
+	result, err := svc.ForwardAsAnthropic(ctx, ginContext, nativeAnthropicGLMTestAccount(), body, "", "")
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Nil(t, result.RequestedReasoningEffort)
 }

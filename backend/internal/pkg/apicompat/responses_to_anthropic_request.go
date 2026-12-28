@@ -1,7 +1,6 @@
 package apicompat
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -38,7 +37,7 @@ func ResponsesToAnthropicRequestWithOptions(req *ResponsesRequest, opts Response
 	isAdaptiveModel := claude.PreservesThinkingSignatures(req.Model)
 	// FORK-ANCHOR: thinking-signature-envelope-wide-gating（二开：信封解码不再限定 5 个 adaptive 模型，带 anthropic-thinking-v1: 信封即还原签名 thinking 块）
 	// FORK-ANCHOR: responses-anthropic-files-api-capability（二开：能力位透传到输入转换）
-	system, messages, err := convertResponsesInputToAnthropicWithSystem(req.Instructions, req.Input, true, opts.MidConversationSystem, opts.DisableFileSource)
+	system, messages, err := convertResponsesInputToAnthropicWithSystem(req.Instructions, req.Input, true, opts.MidConversationSystem, opts.DisableFileSource, req.chatInputAudio)
 	if err != nil {
 		return nil, err
 	}
@@ -400,13 +399,13 @@ func mapResponsesEffortToAnthropic(effort string) string {
 // convertResponsesInputToAnthropic extracts system prompt and messages from
 // a Responses API instructions + input array. Returns the system as raw JSON
 // (for Anthropic's polymorphic system field) and a list of Anthropic messages.
-func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMessage, preserveThinking bool) (json.RawMessage, []AnthropicMessage, error) {
-	return convertResponsesInputToAnthropicWithSystem(instructions, inputRaw, preserveThinking, false, false)
+func convertResponsesInputToAnthropic(instructions string, inputRaw json.RawMessage, preserveThinking bool, audioInputs ...map[int]map[int]string) (json.RawMessage, []AnthropicMessage, error) {
+	return convertResponsesInputToAnthropicWithSystem(instructions, inputRaw, preserveThinking, false, false, audioInputs...)
 }
 
 // FORK-ANCHOR: responses-anthropic-files-api-capability（二开：disableFileSource 透传到
 // user 消息分片转换；false = 上游支持 Files API，file_id 仍还原为 source.type=file）
-func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw json.RawMessage, preserveThinking, inlineSystem, disableFileSource bool) (json.RawMessage, []AnthropicMessage, error) {
+func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw json.RawMessage, preserveThinking, inlineSystem, disableFileSource bool, audioInputs ...map[int]map[int]string) (json.RawMessage, []AnthropicMessage, error) {
 	var systemParts []string
 	if strings.TrimSpace(instructions) != "" {
 		systemParts = append(systemParts, strings.TrimSpace(instructions))
@@ -439,6 +438,10 @@ func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw js
 	// FORK-ANCHOR: responses-anthropic-empty-call-id-fallback（二开：空 call_id 按输入项下标生成确定性唯一 ID，并按顺序配对）
 	var pendingEmptyCallIDs []string
 	for itemIndex, item := range items {
+		var audioParts map[int]string
+		if len(audioInputs) > 0 {
+			audioParts = audioInputs[0][itemIndex]
+		}
 		if item.Role == "assistant" || item.Type == "function_call" || item.Type == "reasoning" {
 			seenModelOutput = true
 		}
@@ -513,16 +516,9 @@ func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw js
 			// Only decode marked Anthropic bridge envelopes, not arbitrary
 			// OpenAI ciphertext. The upstream remains responsible for signature validation.
 			if preserveThinking && strings.HasPrefix(item.EncryptedContent, anthropicThinkingEnvelopePrefix) {
-				raw, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(item.EncryptedContent, anthropicThinkingEnvelopePrefix))
+				block, err := decodeAnthropicThinking(item.EncryptedContent)
 				if err != nil {
-					return nil, nil, fmt.Errorf("invalid Anthropic thinking envelope: %w", err)
-				}
-				var block AnthropicContentBlock
-				if err := json.Unmarshal(raw, &block); err != nil {
-					return nil, nil, fmt.Errorf("invalid Anthropic thinking block: %w", err)
-				}
-				if (block.Type != "thinking" || block.Signature == "") && (block.Type != "redacted_thinking" || block.Data == "") {
-					return nil, nil, fmt.Errorf("invalid Anthropic signed thinking block")
+					return nil, nil, err
 				}
 				// FORK-ANCHOR: rm-low-synthetic-signature-envelope-drop（二开：合成 thinking 签名
 				// sub2api-native-thought-v1 不是可回放密文，解信封时丢弃整个 thinking 块，与
@@ -563,7 +559,7 @@ func convertResponsesInputToAnthropicWithSystem(instructions string, inputRaw js
 
 		case item.Role == "user":
 			// FORK-ANCHOR: responses-anthropic-files-api-capability（二开：file_id 能力位透传）
-			content, err := convertResponsesUserToAnthropicContent(item.Content, disableFileSource)
+			content, err := convertResponsesUserToAnthropicContent(item.Content, disableFileSource, audioParts)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -956,7 +952,7 @@ func anthropicContentIsOnlyBlankText(content json.RawMessage) bool {
 
 // FORK-ANCHOR: responses-anthropic-files-api-capability（二开：disableFileSource=true 时
 // file_id 引用不再下发 source.type=file，降级为 text 占位块）
-func convertResponsesUserToAnthropicContent(raw json.RawMessage, disableFileSource bool) (json.RawMessage, error) {
+func convertResponsesUserToAnthropicContent(raw json.RawMessage, disableFileSource bool, audioParts ...map[int]string) (json.RawMessage, error) {
 	if len(raw) == 0 {
 		return json.Marshal("") // empty string content
 	}
@@ -976,7 +972,7 @@ func convertResponsesUserToAnthropicContent(raw json.RawMessage, disableFileSour
 	}
 
 	var blocks []AnthropicContentBlock
-	for _, p := range parts {
+	for partIndex, p := range parts {
 		switch p.Type {
 		case "input_text", "text":
 			// FORK-ANCHOR: responses-anthropic-user-blank-text-drop（二开：user 侧纯空白文本块与 assistant 分支一致地丢弃，Anthropic 拒收 "text content blocks must contain non-whitespace text"）
@@ -1013,9 +1009,13 @@ func convertResponsesUserToAnthropicContent(raw json.RawMessage, disableFileSour
 		case "input_file":
 			// FORK-ANCHOR: responses-to-anthropic-file-id-source（二开：只带 file_id 的 input_file 还原为 Anthropic document file source，filename 保留为 title）
 			if src := dataURIToAnthropicFileSource(p.FileData); src != nil {
+				blockType := "document"
+				if len(audioParts) > 0 && audioParts[0][partIndex] != "" && audioParts[0][partIndex] == p.FileData {
+					blockType = "image"
+				}
 				// FORK-ANCHOR: responses-to-anthropic-input-file-datauri-title（二开：data URI 路径同样用 filename 写 document.title，与 file_id 路径一致）
 				blocks = append(blocks, AnthropicContentBlock{
-					Type:   "document",
+					Type:   blockType,
 					Title:  strings.TrimSpace(p.Filename),
 					Source: src,
 				})
