@@ -1185,7 +1185,7 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 			"path", "legacy_sticky_hit",
 			"priority", account.Priority,
 		)
-		return nil
+		return nil, false
 	}
 
 	// 刷新会话 TTL 并返回账号

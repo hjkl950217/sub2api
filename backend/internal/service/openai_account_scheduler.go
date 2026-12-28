@@ -1470,7 +1470,7 @@ func (s *defaultOpenAIAccountScheduler) tryFallbackToWeightedSticky(
 			continue
 		}
 		// 与普通粘性路径同一判据：被调低优先级的账号不该在加权回退里重新接管会话。
-		if s.betterPriorityAccountExists(ctx, req, account, s.service.openAIStickyPriorityGapLimit()) {
+		if s.betterPriorityAccountExists(ctx, *req, account, s.service.openAIStickyPriorityGapLimit()) {
 			slog.Info("sticky_escape_triggered",
 				"account_id", account.ID,
 				"reason", "priority_gap",

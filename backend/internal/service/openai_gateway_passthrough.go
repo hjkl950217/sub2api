@@ -2002,7 +2002,7 @@ func openAIStreamFailedErrorPassthroughMessage(
 	}
 	failedMessage := extractOpenAISSEErrorMessage(payload)
 	ruleBody := openAIStreamFailedEventPassthroughBody(payload, failedMessage)
-	upstreamStatus := openAIStreamFailedEventSemanticStatus(payload, failedMessage)
+	upstreamStatus := openAIStreamFailedEventSemanticStatus(nil, payload, failedMessage)
 	rule := svc.MatchRule(platform, upstreamStatus, ruleBody)
 	if rule == nil || rule.PassthroughBody || rule.CustomMessage == nil {
 		return "", false
