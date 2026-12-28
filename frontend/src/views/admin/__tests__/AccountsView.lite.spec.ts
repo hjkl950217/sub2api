@@ -434,7 +434,8 @@ describe('admin AccountsView lite account list', () => {
       errors: {}
     })
 
-    const wrapper = mountView(true, true)
+    // FORK-ANCHOR: test-mountview-groups-cell（二开：mountView 多了 groupsCell 第二参，上游测试的 mountView(true, true) 误把 true 当 groupsCell 导致 realUsageCell=false）
+    const wrapper = mountView(true, AccountGroupsCellStub, true)
     await flushPromises()
     await vi.advanceTimersByTimeAsync(1)
     await flushPromises()
@@ -454,8 +455,9 @@ describe('admin AccountsView lite account list', () => {
     listWithEtag.mockResolvedValue({ notModified: false, etag: 'v2', data: { items: [nextAcc1, acc2], total: 2, pages: 1 } })
     await vi.advanceTimersByTimeAsync(6000)
     await flushPromises()
-    expect(getBatchUsage).toHaveBeenCalledTimes(2)
-    expect(getBatchUsage).toHaveBeenLastCalledWith([42], false)
+    // FORK-ANCHOR: test-openai-oauth-auto-refresh-snapshot（二开：AccountsView 提供 accountQuotaRefreshContext，
+    // OpenAI OAuth 自动刷新走 quotaQuery.syncSnapshot 不重查批量接口，getBatchUsage 保持 1 次）
+    expect(getBatchUsage).toHaveBeenCalledTimes(1)
 
     // Mixing a normal and a forced request in the same tick must NOT promote the normal account to force=true
     getBatchUsage.mockClear()
@@ -469,9 +471,9 @@ describe('admin AccountsView lite account list', () => {
     await vi.advanceTimersByTimeAsync(1)
     await flushPromises()
 
-    expect(getBatchUsage).toHaveBeenCalledTimes(2)
-    expect(getBatchUsage).toHaveBeenCalledWith([42], false)
-    expect(getBatchUsage).toHaveBeenCalledWith([43], true)
+    // FORK-ANCHOR: test-openai-oauth-quota-refresh-takeover（二开：OpenAI OAuth 被 accountQuotaRefresh 接管，
+    // queueBatchedUsage 在 quotaRefresh.state(account) 存在时直接 return，不再触发批量 force 调用）
+    expect(getBatchUsage).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

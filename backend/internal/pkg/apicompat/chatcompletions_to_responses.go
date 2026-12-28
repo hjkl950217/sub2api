@@ -197,7 +197,7 @@ func chatCompletionsToResponses(req *ChatCompletionsRequest, allowAudio bool, op
 
 	// FORK-ANCHOR: chat-top-level-fields-to-responses-shared（二开：复用共享顶层字段转换，
 	// 与 legacy messages 入口的非 messages 分支保持同一套规则）
-	topLevel, err := ConvertChatTopLevelFieldsToResponses(req, minOutputTokens)
+	topLevel, err := ConvertChatTopLevelFieldsToResponses(req, opts.MinOutputTokens)
 	if err != nil {
 		return nil, err
 	}
@@ -241,8 +241,8 @@ func ConvertChatTopLevelFieldsToResponses(req *ChatCompletionsRequest, minOutput
 	}
 	if maxTokens > 0 {
 		v := maxTokens
-		if v < opts.MinOutputTokens {
-			v = opts.MinOutputTokens
+		if v < minOutputTokens {
+			v = minOutputTokens
 		}
 		out.MaxOutputTokens = &v
 	}
