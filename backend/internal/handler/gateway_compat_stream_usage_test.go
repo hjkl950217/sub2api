@@ -224,8 +224,13 @@ func TestGatewayMessages_UpstreamCutAfterContentSendsOneErrorEvent(t *testing.T)
 				Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"api_key": "test-key"},
 				Extra: map[string]any{"anthropic_passthrough": true},
 			},
-			stream:    compatStreamUsagePartialStream,
-			wantError: "Upstream request failed",
+			stream: compatStreamUsagePartialStream,
+			// FORK-ANCHOR: compat-stream-usage-passthrough-interruption（二开适配上游 715641950 用例：
+			// passthrough 流已输出后中断时，fork 锚点 anthropic-passthrough-stream-interruption-error-event
+			// 自写客户端错误 "Upstream stream interrupted"，故客户端断言（wantError）改用该文案；ops 落库
+			// 仍由 handler 统一兜底为 "Upstream request failed"（下方 opsErrorLogQueue 断言不变，
+			// 非 passthrough 子测试同样依赖该兜底文案）。）
+			wantError: "Upstream stream interrupted",
 		},
 		{
 			name: "Antigravity",

@@ -51,7 +51,10 @@ func TestGatewayFailoverExhausted_RequestTooLarge(t *testing.T) {
 				}
 				if streamStarted {
 					require.Equal(t, http.StatusOK, rec.Code)
-					errorEvent := strings.TrimPrefix(rec.Body.String(), "event: ping\ndata: {}\n\ndata: ")
+					// FORK-ANCHOR: request-too-large-event-error-prefix（上游 715641950 起已提交流错误带
+					// event: error 行：handleStreamingAwareErrorWithCode 经 writeErrorEvent 先写事件名再写 data，
+					// 剥前缀须带上 event: error 行，否则 TrimPrefix 不命中、JSONEq 拿到整段 SSE 而解析失败。）
+					errorEvent := strings.TrimPrefix(rec.Body.String(), "event: ping\ndata: {}\n\nevent: error\ndata: ")
 					require.JSONEq(t, wantBody, strings.TrimSpace(errorEvent))
 					streamErr, ok := service.GetOpsStreamError(c)
 					require.True(t, ok)
