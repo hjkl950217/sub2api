@@ -773,7 +773,6 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 				multiplier,
 				pricingAt,
 				tokens,
-				result.ImageCount,
 				serviceTier,
 				optionalStringValue(result.ReasoningEffort),
 				longContextBillingGate,
