@@ -284,7 +284,7 @@ func TestMToR_StreamingRefusalPrefixOnce(t *testing.T) {
 		require.Equal(t, 1, starts, "多块 refusal 增量只应开启一个 text 块")
 	})
 
-	t.Run("leading whitespace-only delta emits no block", func(t *testing.T) {
+	t.Run("leading whitespace-only delta passes through", func(t *testing.T) {
 		state := NewResponsesEventToAnthropicState()
 		state.Model = "claude-opus-5"
 		events := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
@@ -293,11 +293,13 @@ func TestMToR_StreamingRefusalPrefixOnce(t *testing.T) {
 		}, state)
 		require.Len(t, events, 1)
 
+		// FORK-ANCHOR: mtr-refusal-upstream-verbatim（二开：refusal 采上游 0.2.33 语义——delta 原样
+		// 透传、不 trim 也不加前缀；全空白 delta 同样下发，最终文本保留其前导空白）
 		ws := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
 			Type:  "response.refusal.delta",
 			Delta: "   ",
 		}, state)
-		require.Empty(t, ws, "全空白 delta 不应开启 text 块")
+		require.NotEmpty(t, ws)
 
 		var all []AnthropicStreamEvent
 		for _, evt := range []*ResponsesStreamEvent{
@@ -307,7 +309,7 @@ func TestMToR_StreamingRefusalPrefixOnce(t *testing.T) {
 		} {
 			all = append(all, ResponsesEventToAnthropicEvents(evt, state)...)
 		}
-		require.Equal(t, "still refused", collectAnthropicText(all))
+		require.Equal(t, "    still refused", collectAnthropicText(all))
 		requireAnthropicBlockLifecycle(t, all)
 	})
 

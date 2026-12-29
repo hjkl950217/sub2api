@@ -277,7 +277,11 @@ func TestCMNonStreamZeroArgToolCallRemainsEmptyObject(t *testing.T) {
 
 func TestCMAudioImageInputDropped(t *testing.T) {
 	require.Nil(t, dataURIToAnthropicImageSource("data:audio/ogg;base64,QUJD"))
-	require.Nil(t, dataURIToAnthropicFileSource("data:audio/ogg;base64,QUJD"))
+	// FORK-ANCHOR: c-to-audio-document-source（二开：上游 0.2.33 chat input audio 需 audio/*
+	// 经 input_file 转 document/image 块下发，file source 不再拒绝 audio/*）
+	audioDoc := dataURIToAnthropicFileSource("data:audio/ogg;base64,QUJD")
+	require.NotNil(t, audioDoc)
+	require.Equal(t, "audio/ogg", audioDoc.MediaType)
 
 	src := dataURIToAnthropicImageSource("data:image/png;base64,QUJD")
 	require.NotNil(t, src)
@@ -340,9 +344,10 @@ func TestCMAudioImageInputDropped(t *testing.T) {
 	require.Contains(t, string(fileOut.Messages[0].Content), `"type":"document"`)
 	require.Contains(t, string(fileOut.Messages[0].Content), `"media_type":"application/pdf"`)
 
-	// input_file 的 audio data URI 被拒绝。
+	// input_file 的 audio data URI 同样接受（上游 0.2.33 chat input audio 通道）。
 	audioFile := dataURIToAnthropicFileSource("data:audio/mpeg;base64,QUJD")
-	require.Nil(t, audioFile)
+	require.NotNil(t, audioFile)
+	require.Equal(t, "audio/mpeg", audioFile.MediaType)
 }
 
 // ---------------------------------------------------------------- C→M#5

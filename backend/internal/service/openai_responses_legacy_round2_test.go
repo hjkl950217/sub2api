@@ -766,6 +766,10 @@ func TestNormalizeOpenAIResponsesLegacyIngressAssistantGPT6CiphertextReplay(t *t
 }
 
 func TestNormalizeOpenAIResponsesLegacyIngressAssistantMediaBlocksNotDumpedAsBase64(t *testing.T) {
+	// 上游 0.2.33 起非 Gemini 的 Chat→Responses 转换对 input_audio 返回
+	// apicompat.ErrUnsupportedInputAudio（assistant 角色即使 allowAudio=true 也会被拒），
+	// 本用例的 assistant 媒体降级不再包含 input_audio；tool_result 内的 input_audio
+	// 仍走占位降级，见下方 ToolResultMediaBlocks 用例。
 	const payload = "QUJDREVGRw=="
 	body := []byte(`{"model":"gpt-5.4","messages":[` +
 		`{"role":"user","content":"see"},` +
@@ -796,7 +800,8 @@ func TestNormalizeOpenAIResponsesLegacyIngressToolResultMediaBlocksNotDumpedAsBa
 		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_media","content":[` +
 		`{"type":"text","text":"ok"},` +
 		`{"type":"image_url","image_url":{"url":"data:image/png;base64,` + payload + `"}},` +
-		`{"type":"file","file":{"filename":"secret.pdf","file_data":"data:application/pdf;base64,` + payload + `"}}` +
+		`{"type":"file","file":{"filename":"secret.pdf","file_data":"data:application/pdf;base64,` + payload + `"}},` +
+		`{"type":"input_audio","input_audio":{"data":"` + payload + `","format":"wav"}}` +
 		`]}]}]}`)
 
 	normalized, changed, err := normalizeOpenAIResponsesLegacyIngress(body)
@@ -810,6 +815,7 @@ func TestNormalizeOpenAIResponsesLegacyIngressToolResultMediaBlocksNotDumpedAsBa
 	require.Contains(t, output, "ok", "%s", normalized)
 	require.Contains(t, output, "[image block]", "%s", normalized)
 	require.Contains(t, output, "[file block: secret.pdf]", "%s", normalized)
+	require.Contains(t, output, "[input_audio block]", "%s", normalized)
 }
 
 func TestNormalizeOpenAIResponsesLegacyIngressPairedWebSearchErrorStatus(t *testing.T) {

@@ -164,7 +164,9 @@ func TestAnthropicRefusal_NonStreamingMapsToIncompleteContentFilter(t *testing.T
 		cc := ResponsesToChatCompletions(resp, "claude-opus-4-6")
 		require.Len(t, cc.Choices, 1)
 		assert.Equal(t, "content_filter", cc.Choices[0].FinishReason)
-		assert.Empty(t, cc.Choices[0].Message.Content)
+		// FORK-ANCHOR: responses-to-chat-content-null-when-empty-test（二开：无可见文本时显式输出
+		// content:null 而非省略字段；上游用例断言字段为空，二开语义下是 JSON null 字面量）
+		assert.JSONEq(t, `null`, string(cc.Choices[0].Message.Content))
 	})
 
 	t.Run("refusal with explanation text preserves message and content_filter reason", func(t *testing.T) {

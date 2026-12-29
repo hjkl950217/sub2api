@@ -154,7 +154,7 @@ func TestAnthropicRequestPreservesLargeIntegers(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 
-			err := tt.run(svc, c, tt.account, parsed)
+			err = tt.run(svc, c, tt.account, parsed)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 				// 不做工具块降级：首个 rejection 之后只再发了一次 thinking 变形重试，

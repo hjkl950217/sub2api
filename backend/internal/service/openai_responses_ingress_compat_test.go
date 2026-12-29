@@ -315,6 +315,9 @@ func TestNormalizeOpenAIResponsesLegacyIngressAnthropicMixedToolResultIDs(t *tes
 }
 
 func TestNormalizeOpenAIResponsesLegacyIngressKeepsChatContentParts(t *testing.T) {
+	// FORK: 上游 0.2.33 起非 Gemini 的 Chat→Responses 转换对 input_audio 返回
+	// apicompat.ErrUnsupportedInputAudio（legacy ingress 无平台信息，按非 Gemini 口径拒绝），
+	// 本用例不再携带 input_audio 分片；下方断言保留对 audio 伪装成 input_image 的守卫。
 	body := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":[` +
 		`{"type":"image_url","image_url":{"url":"https://example.com/a.png"}},` +
 		`{"type":"file","file":{"filename":"a.pdf","file_data":"data:application/pdf;base64,AA=="}},` +
