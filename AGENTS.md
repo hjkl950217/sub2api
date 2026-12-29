@@ -31,6 +31,8 @@ git remote -v
 
 最近一次合并：2026-12-28 全量合并上游 0.2.33（`upstream/main` = `efc24fdc0`，合并提交 `748c71350`；160 提交；46 冲突文件 / 约 118 冲突块；版本号 `0.2.32` → `0.2.33`）。逐条判定见 `合并判定清单.md`「2026-12-28 全量合并上游 0.2.33」节（reasoning policy PR #8309 整体采上游、CN minimal→low 采上游、chat input audio 采上游、responses_to_anthropic/responses_to_chatcompletions 两边都要、failover 判定保留二开）；锚点 1844 → 1851（新增 5、消失 2）登记见 `锚点清单.md`「2026-12-28 补登十一」。
 
+合并后 CI run 52262907426 的 43 条测试失败已逐项判定并修复（提交 `418e4ee25`、`1b96f85e4`、`770d254e9`、`0cace0b0b`；判定表见 `合并判定清单.md`「2026-12-29 合并上游 0.2.33 后测试失败逐项判定」节），锚点 1851 → 1870（新增 17 个名 / 24 处、消失 4 个名：`queue-ping-format-alias`、`mtr-refusal-prefix-once{,-helper,-state}`），登记见 `锚点清单.md` 主表末段。
+
 ### 2.0 标记纪律（强制，长空 2026-09-30 定）
 
 **所有改动过的上游源码文件——前端和后端都算——必须在每处改动的紧邻位置带一个 `FORK-ANCHOR` 标记。**

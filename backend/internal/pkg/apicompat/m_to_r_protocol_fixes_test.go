@@ -284,7 +284,7 @@ func TestMToR_StreamingRefusalPrefixOnce(t *testing.T) {
 		require.Equal(t, 1, starts, "多块 refusal 增量只应开启一个 text 块")
 	})
 
-	t.Run("leading whitespace-only delta emits no block", func(t *testing.T) {
+	t.Run("leading whitespace-only delta is buffered then emitted", func(t *testing.T) {
 		state := NewResponsesEventToAnthropicState()
 		state.Model = "claude-opus-5"
 		events := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
@@ -294,13 +294,13 @@ func TestMToR_StreamingRefusalPrefixOnce(t *testing.T) {
 		require.Len(t, events, 1)
 
 		// FORK-ANCHOR: mtr-refusal-upstream-verbatim（二开：refusal 采上游 0.2.33 语义——delta 原样
-		// 透传、不 trim 也不加前缀；resToAnthEmitText 对空串 delta 不开块，全空白 delta 文本非空
-		// 故会开块并原样下发，前导空白保留）
+		// 透传、不 trim 也不加前缀；ccTextGuard 在 Deciding 态把全空白先缓冲，等下一个非空白 delta
+		// 一起决定，故此处不发块，后续 " still refused" 到来时合并输出，前导空白保留）
 		ws := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
 			Type:  "response.refusal.delta",
 			Delta: "   ",
 		}, state)
-		require.NotEmpty(t, ws)
+		require.Empty(t, ws, "Deciding 态的全空白 delta 先缓冲、不开块")
 
 		var all []AnthropicStreamEvent
 		for _, evt := range []*ResponsesStreamEvent{
