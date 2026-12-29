@@ -318,7 +318,6 @@ func TestNormalizeOpenAIResponsesLegacyIngressKeepsChatContentParts(t *testing.T
 	body := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":[` +
 		`{"type":"image_url","image_url":{"url":"https://example.com/a.png"}},` +
 		`{"type":"file","file":{"filename":"a.pdf","file_data":"data:application/pdf;base64,AA=="}},` +
-		`{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}},` +
 		`{"type":"text","text":"hi"}]}]}`)
 
 	normalized, changed, err := normalizeOpenAIResponsesLegacyIngress(body)

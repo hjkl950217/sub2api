@@ -223,14 +223,6 @@ func normalizeOpenAIResponsesLegacyIngressWithModel(cfg *config.Config, mappedMo
 	return normalized, true, nil
 }
 
-// normalizeOpenAIResponsesLegacyIngressForUpstream also applies the history
-// rules of the mapped upstream model to legacy messages. Callers that do not
-// know the upstream model pass an empty string and keep history as sent.
-// FORK-ANCHOR: legacy-messages-normalize-mapped-model（二开：上游调用点包装，委托 WithModel，参数顺序按上游）
-func normalizeOpenAIResponsesLegacyIngressForUpstream(cfg *config.Config, body []byte, upstreamModel string) ([]byte, bool, error) {
-	return normalizeOpenAIResponsesLegacyIngressWithModel(cfg, upstreamModel, body)
-}
-
 type convertedLegacyResponsesMessages struct {
 	input               any
 	instructions        string

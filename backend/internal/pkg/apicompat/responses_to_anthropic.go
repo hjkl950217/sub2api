@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode"
 )
 
 // FORK-ANCHOR: responses-anthropic-bridge-thinking-signature-backfill-const (二开：Responses 桥空 thinking 签名补合成值)
@@ -55,13 +54,7 @@ func ResponsesToAnthropic(resp *ResponsesResponse, model string) *AnthropicRespo
 		case "message":
 			for _, part := range item.Content {
 				refused = refused || part.Type == "refusal"
-				text := ""
-				switch part.Type {
-				case "output_text":
-					text = part.Text
-				case "refusal":
-					text = visibleOpenAIRefusal(part.Refusal)
-				}
+				text := anthropicMessageText(part)
 				if text != "" {
 					// FORK-ANCHOR: cc-anthropic-bridge-thinking-tag-guard（非流式：标签内容搬进 thinking 块）
 					visible, leaked := ccSplitThinkingTagsFromText(text)
@@ -283,9 +276,6 @@ type ResponsesEventToAnthropicState struct {
 	currentThinkingItemID string
 	// FORK-ANCHOR: mtr-tool-args-backfill-item-done-state（二开：记录当前 tool_use 块的 item id，output_index 映射缺失时兜底匹配）
 	currentToolItemID string
-	// FORK-ANCHOR: mtr-refusal-prefix-once-state（二开：流式 refusal 的 "Refusal: " 前缀只加一次）
-	// refusalPrefixSent 标记当前消息已发出 refusal 可见前缀，后续 refusal.delta 原样透传。
-	refusalPrefixSent bool
 	HasToolCall       bool
 
 	// textGuard 把上游正文里的 <thinking> 等标签搬进 thinking 块。
@@ -342,15 +332,10 @@ func ResponsesEventToAnthropicEvents(
 		return resToAnthHandleCreated(evt, state)
 	case "response.output_item.added":
 		events = resToAnthHandleOutputItemAdded(evt, state)
-	case "response.output_text.delta":
+	case "response.output_text.delta", "response.refusal.delta":
 		events = resToAnthHandleTextDelta(evt, state)
-	case "response.output_text.done":
+	case "response.output_text.done", "response.refusal.done":
 		events = resToAnthHandleTextDone(evt, state)
-	case "response.refusal.delta":
-		// FORK-ANCHOR: mtr-refusal-prefix-once（二开：流式 refusal 前缀只加一次，后续 delta 原样透传）
-		events = resToAnthHandleRefusalDelta(evt, state)
-	case "response.refusal.done":
-		events = resToAnthHandleBlockDone(state)
 	case "response.function_call_arguments.delta",
 		// custom/freeform 工具的输入增量与 function_call 参数增量同形。
 		"response.custom_tool_call_input.delta":
@@ -381,33 +366,6 @@ func ResponsesEventToAnthropicEvents(
 		events = append([]AnthropicStreamEvent{resToAnthMessageStartEvent(state)}, events...)
 	}
 	return events
-}
-
-// FORK-ANCHOR: mtr-refusal-prefix-once-helper（二开：流式 refusal 一次性前缀；全空白前缀前 delta 丢弃，保留首块尾部空白）
-func resToAnthHandleRefusalDelta(evt *ResponsesStreamEvent, state *ResponsesEventToAnthropicState) []AnthropicStreamEvent {
-	if evt.Delta == "" {
-		return nil
-	}
-	text := evt.Delta
-	if !state.refusalPrefixSent {
-		trimmed := strings.TrimLeftFunc(text, unicode.IsSpace)
-		if trimmed == "" {
-			return nil
-		}
-		text = "Refusal: " + trimmed
-		state.refusalPrefixSent = true
-	}
-	deltaEvt := *evt
-	deltaEvt.Delta = text
-	return resToAnthHandleTextDelta(&deltaEvt, state)
-}
-
-func visibleOpenAIRefusal(text string) string {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return ""
-	}
-	return "Refusal: " + text
 }
 
 // FinalizeResponsesAnthropicStream emits synthetic termination events if the

@@ -65,7 +65,7 @@ func TestResponsesToAnthropic_RefusalRemainsVisibleToClaudeCode(t *testing.T) {
 	converted := ResponsesToAnthropic(resp, "claude-opus-5")
 	require.Len(t, converted.Content, 1)
 	require.Equal(t, "text", converted.Content[0].Type)
-	require.Equal(t, "Refusal: sanitized refusal reason", converted.Content[0].Text)
+	require.Equal(t, "sanitized refusal reason", converted.Content[0].Text)
 }
 
 func TestResponsesToAnthropic_StreamingRefusalRemainsVisibleToClaudeCode(t *testing.T) {
@@ -81,5 +81,5 @@ func TestResponsesToAnthropic_StreamingRefusalRemainsVisibleToClaudeCode(t *test
 	require.Equal(t, "content_block_start", events[1].Type)
 	require.Equal(t, "content_block_delta", events[2].Type)
 	require.Equal(t, "text_delta", events[2].Delta.Type)
-	require.Equal(t, "Refusal: sanitized refusal reason", events[2].Delta.Text)
+	require.Equal(t, "sanitized refusal reason", events[2].Delta.Text)
 }

@@ -254,9 +254,9 @@ func TestMToR_ToolArgsBackfilledFromOutputItemDone(t *testing.T) {
 	})
 }
 
-// #3：流式 refusal 的前缀只加一次，后续增量原样透传。
+// #3：流式 refusal 正文按上游 0.2.33 语义原样透传（不加 "Refusal: " 前缀），多增量只开一个 text 块。
 func TestMToR_StreamingRefusalPrefixOnce(t *testing.T) {
-	t.Run("multi chunk keeps text and adds prefix once", func(t *testing.T) {
+	t.Run("multi chunk keeps text", func(t *testing.T) {
 		state := NewResponsesEventToAnthropicState()
 		state.Model = "claude-opus-5"
 		var events []AnthropicStreamEvent
@@ -273,7 +273,7 @@ func TestMToR_StreamingRefusalPrefixOnce(t *testing.T) {
 			events = append(events, ResponsesEventToAnthropicEvents(evt, state)...)
 		}
 
-		require.Equal(t, "Refusal: I can't help with that.", collectAnthropicText(events))
+		require.Equal(t, "I can't help with that.", collectAnthropicText(events))
 		requireAnthropicBlockLifecycle(t, events)
 		starts := 0
 		for _, evt := range events {
@@ -297,7 +297,7 @@ func TestMToR_StreamingRefusalPrefixOnce(t *testing.T) {
 			Type:  "response.refusal.delta",
 			Delta: "   ",
 		}, state)
-		require.Empty(t, ws, "前缀前的全空白 delta 不应开启 text 块")
+		require.Empty(t, ws, "全空白 delta 不应开启 text 块")
 
 		var all []AnthropicStreamEvent
 		for _, evt := range []*ResponsesStreamEvent{
@@ -307,11 +307,11 @@ func TestMToR_StreamingRefusalPrefixOnce(t *testing.T) {
 		} {
 			all = append(all, ResponsesEventToAnthropicEvents(evt, state)...)
 		}
-		require.Equal(t, "Refusal: still refused", collectAnthropicText(all))
+		require.Equal(t, "still refused", collectAnthropicText(all))
 		requireAnthropicBlockLifecycle(t, all)
 	})
 
-	t.Run("single delta keeps legacy prefix semantics", func(t *testing.T) {
+	t.Run("single delta passes through without prefix", func(t *testing.T) {
 		state := NewResponsesEventToAnthropicState()
 		state.Model = "claude-opus-5"
 		events := ResponsesEventToAnthropicEvents(&ResponsesStreamEvent{
@@ -323,7 +323,7 @@ func TestMToR_StreamingRefusalPrefixOnce(t *testing.T) {
 		require.Equal(t, "content_block_start", events[1].Type)
 		require.Equal(t, "content_block_delta", events[2].Type)
 		require.Equal(t, "text_delta", events[2].Delta.Type)
-		require.Equal(t, "Refusal: sanitized refusal reason", events[2].Delta.Text)
+		require.Equal(t, "sanitized refusal reason", events[2].Delta.Text)
 	})
 }
 

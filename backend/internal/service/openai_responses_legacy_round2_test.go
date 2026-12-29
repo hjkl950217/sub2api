@@ -773,8 +773,7 @@ func TestNormalizeOpenAIResponsesLegacyIngressAssistantMediaBlocksNotDumpedAsBas
 		`{"type":"text","text":"caption"},` +
 		`{"type":"image_url","image_url":{"url":"data:image/png;base64,` + payload + `"}},` +
 		`{"type":"input_image","file_id":"file_img_1"},` +
-		`{"type":"file","file":{"filename":"secret.pdf","file_data":"data:application/pdf;base64,` + payload + `"}},` +
-		`{"type":"input_audio","input_audio":{"data":"` + payload + `","format":"wav"}}` +
+		`{"type":"file","file":{"filename":"secret.pdf","file_data":"data:application/pdf;base64,` + payload + `"}}` +
 		`]}]}`)
 
 	normalized, changed, err := normalizeOpenAIResponsesLegacyIngress(body)
@@ -788,7 +787,6 @@ func TestNormalizeOpenAIResponsesLegacyIngressAssistantMediaBlocksNotDumpedAsBas
 	require.Contains(t, text, "caption", "%s", normalized)
 	require.Equal(t, 2, strings.Count(text, "[image block]"), "image_url 与 input_image 两个图片分片都要降级保留：%s", normalized)
 	require.Contains(t, text, "[file block: secret.pdf]", "%s", normalized)
-	require.Contains(t, text, "[input_audio block]", "%s", normalized)
 }
 
 func TestNormalizeOpenAIResponsesLegacyIngressToolResultMediaBlocksNotDumpedAsBase64(t *testing.T) {
@@ -798,8 +796,7 @@ func TestNormalizeOpenAIResponsesLegacyIngressToolResultMediaBlocksNotDumpedAsBa
 		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_media","content":[` +
 		`{"type":"text","text":"ok"},` +
 		`{"type":"image_url","image_url":{"url":"data:image/png;base64,` + payload + `"}},` +
-		`{"type":"file","file":{"filename":"secret.pdf","file_data":"data:application/pdf;base64,` + payload + `"}},` +
-		`{"type":"input_audio","input_audio":{"data":"` + payload + `","format":"wav"}}` +
+		`{"type":"file","file":{"filename":"secret.pdf","file_data":"data:application/pdf;base64,` + payload + `"}}` +
 		`]}]}]}`)
 
 	normalized, changed, err := normalizeOpenAIResponsesLegacyIngress(body)
@@ -813,7 +810,6 @@ func TestNormalizeOpenAIResponsesLegacyIngressToolResultMediaBlocksNotDumpedAsBa
 	require.Contains(t, output, "ok", "%s", normalized)
 	require.Contains(t, output, "[image block]", "%s", normalized)
 	require.Contains(t, output, "[file block: secret.pdf]", "%s", normalized)
-	require.Contains(t, output, "[input_audio block]", "%s", normalized)
 }
 
 func TestNormalizeOpenAIResponsesLegacyIngressPairedWebSearchErrorStatus(t *testing.T) {

@@ -318,6 +318,20 @@ func dropChatReasoningContentParts(content json.RawMessage) json.RawMessage {
 	for _, part := range parts {
 		switch gjson.GetBytes(part, "type").String() {
 		case "thinking", "reasoning":
+			// FORK-ANCHOR: legacy-history-signed-thinking-keep（二开：带签名的 thinking 会转成
+			// anthropic-thinking-v1 信封 reasoning 输入项，不会以可见文本下发 Claude，不能丢弃）
+			if strings.TrimSpace(gjson.GetBytes(part, "signature").String()) != "" {
+				kept = append(kept, part)
+				continue
+			}
+			continue
+		case "redacted_thinking":
+			// FORK-ANCHOR: legacy-history-redacted-thinking-keep（二开：带 data 的 redacted_thinking
+			// 同样封进 anthropic-thinking-v1 信封回放，Claude 目标不能丢）
+			if strings.TrimSpace(gjson.GetBytes(part, "data").String()) != "" {
+				kept = append(kept, part)
+				continue
+			}
 			continue
 		}
 		kept = append(kept, part)

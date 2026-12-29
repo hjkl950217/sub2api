@@ -1094,6 +1094,17 @@ func convertResponsesAssistantToAnthropicContent(raw json.RawMessage) (json.RawM
 	return json.Marshal(blocks)
 }
 
+// FORK-ANCHOR: anthropic-refusal-visible-prefix（二开：M→C 直桥与 R→M 请求历史把
+// 结构化 refusal 降级成可见文本时加 "Refusal: " 前缀，与正常正文区分；响应侧的
+// Responses→Anthropic 转换按上游 0.2.33 语义保留原文，不再加前缀）
+func visibleOpenAIRefusal(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	return "Refusal: " + text
+}
+
 // fromResponsesCallIDToAnthropic converts an OpenAI function call ID back to
 // Anthropic format. Reverses toResponsesCallID.
 func fromResponsesCallIDToAnthropic(id string) string {
@@ -1198,9 +1209,10 @@ func dataURIToAnthropicFileSource(fileData string) *AnthropicImageSource {
 	if !strings.HasPrefix(fileData, "data:") {
 		return nil
 	}
-	// FORK-ANCHOR: responses-to-anthropic-image-mime-whitelist（二开：document 源不复用图片白名单，接受 pdf/text 等并拒绝 audio/*）
+	// FORK-ANCHOR: responses-to-anthropic-image-mime-whitelist（二开：document 源不复用图片白名单，接受 pdf/text 等；
+	// 上游 0.2.33 chat input audio 需 audio/* 通过 input_file 转 image 块，不再拒绝 audio/*）
 	mediaType, data, ok := parseAnthropicDataURI(fileData)
-	if !ok || strings.HasPrefix(mediaType, "audio/") {
+	if !ok {
 		return nil
 	}
 	// FORK-ANCHOR: responses-anthropic-document-text-source（二开：text/* 文档按 Anthropic 规范改用 source.type=text，不再被包成 base64）

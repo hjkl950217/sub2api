@@ -1100,7 +1100,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				}
 			}
 			if !removedReasoningItems {
-				removedReasoningItems = trimOpenAIEncryptedReasoningItems(wsReqBody)
+				removedReasoningItems = stripOpenAIUnhydratableEncryptedContent(wsReqBody)
 			}
 			if !removedReasoningItems {
 				logOpenAIWSModeInfo(
@@ -1317,7 +1317,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if decodeErr != nil {
 			return false, decodeErr
 		}
-		if !trimOpenAIEncryptedReasoningItems(decoded) {
+		if !stripOpenAIUnhydratableEncryptedContent(decoded) {
 			return false, nil
 		}
 		body, err = marshalOpenAIUpstreamJSON(decoded)
@@ -1503,7 +1503,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 						}
 					}
 					if !removed {
-						removed = trimOpenAIEncryptedReasoningItems(decoded)
+						removed = stripOpenAIUnhydratableEncryptedContent(decoded)
 					}
 					if removed {
 						body, err = marshalOpenAIUpstreamJSON(decoded)

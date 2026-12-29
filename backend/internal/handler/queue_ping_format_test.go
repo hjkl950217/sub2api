@@ -19,12 +19,12 @@ func TestQueuePingFormat(t *testing.T) {
 			if path == "/v1/messages" {
 				want = SSEPingFormatClaude
 			}
-			require.Equal(t, want, queuePingFormat(c, SSEPingFormatClaude))
-			require.Equal(t, SSEPingFormatNone, queuePingFormat(c, SSEPingFormatNone))
-			require.Equal(t, SSEPingFormatComment, queuePingFormat(c, SSEPingFormatComment))
+			require.Equal(t, want, resolveSSEPingFormat(c, SSEPingFormatClaude))
+			require.Equal(t, SSEPingFormatNone, resolveSSEPingFormat(c, SSEPingFormatNone))
+			require.Equal(t, SSEPingFormatComment, resolveSSEPingFormat(c, SSEPingFormatComment))
 		})
 	}
-	require.Equal(t, SSEPingFormatClaude, queuePingFormat(nil, SSEPingFormatClaude))
+	require.Equal(t, SSEPingFormatClaude, resolveSSEPingFormat(nil, SSEPingFormatClaude))
 }
 
 func TestSharedGatewayQueueHeartbeatMatchesDownstreamProtocol(t *testing.T) {

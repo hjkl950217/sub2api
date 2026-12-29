@@ -149,14 +149,6 @@ func resolveSSEPingFormat(c *gin.Context, configured SSEPingFormat) SSEPingForma
 	return configured
 }
 
-// queuePingFormat keeps shared gateway helpers compatible with the downstream
-// protocol, including requests routed to Anthropic or Antigravity accounts.
-// FORK-ANCHOR: queue-ping-format-alias（二开：保留旧函数名给 fork 自有测试 queue_ping_format_test.go，
-// 实现委托上游 resolveSSEPingFormat，语义一致）
-func queuePingFormat(c *gin.Context, configured SSEPingFormat) SSEPingFormat {
-	return resolveSSEPingFormat(c, configured)
-}
-
 // ConcurrencyError represents a concurrency limit error with context
 type ConcurrencyError struct {
 	SlotType  string

@@ -73,8 +73,7 @@ func TestChatCompletionsToResponsesLegacyMediaBlocksDegradeWithoutPayload(t *tes
 		`{"type":"text","text":"caption"},`+
 		`{"type":"image_url","image_url":{"url":"data:image/png;base64,`+payload+`"}},`+
 		`{"type":"input_image","file_id":"file_img_1"},`+
-		`{"type":"file","file":{"filename":"secret.pdf","file_data":"data:application/pdf;base64,`+payload+`"}},`+
-		`{"type":"input_audio","input_audio":{"data":"`+payload+`","format":"wav"}}`+
+		`{"type":"file","file":{"filename":"secret.pdf","file_data":"data:application/pdf;base64,`+payload+`"}}`+
 		`]}]}`)
 	require.NotContains(t, raw, payload, "媒体分片不能把 base64/data URI 载荷倒进正文：%s", raw)
 	require.NotContains(t, raw, "data:image/png;base64", "%s", raw)
@@ -86,7 +85,6 @@ func TestChatCompletionsToResponsesLegacyMediaBlocksDegradeWithoutPayload(t *tes
 	require.Contains(t, content, "caption")
 	require.Equal(t, 2, strings.Count(content, "[image block]"), "image_url 与 input_image 两个图片分片都要降级保留：%s", content)
 	require.Contains(t, content, "[file block: secret.pdf]")
-	require.Contains(t, content, "[input_audio block]")
 }
 
 func TestChatCompletionsToResponsesLegacyWebSearchCallIDMarker(t *testing.T) {

@@ -940,11 +940,14 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 
 	applyExtraToUsage(usage, account.Extra, now)
 
-	if force {
+	// FORK-ANCHOR: openai-force-probe-cooldown-gate（二开：强制刷新同样受
+	// shouldProbeOpenAICodexSnapshot 的 force 冷却闸门节流，短时间重复 force 直接返回上次快照）
+	if force && s.shouldProbeOpenAICodexSnapshot(account.ID, now, true) {
 		if s.openAIQuotaService == nil {
 			// 没有配额服务时保留上次快照并标错误，不能把失败当成新的成功读取。
 		} else if quotaUsage, err := s.openAIQuotaService.QueryUsage(WithScopedAdminAccountOperation(ctx, "accounts.usage.read"), account.ID); err != nil {
 			if !account.IsShadow() {
+				s.releaseOpenAIForceProbeCooldown(account.ID, now)
 				return nil, fmt.Errorf("query OpenAI usage: %w", err)
 			}
 		} else {
@@ -959,10 +962,12 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 			if has5h || has7d {
 				if err := scopedAccountIDAccess(ctx, s.accountRepo, account.ID, "accounts.usage.read", true); err != nil {
 					if !account.IsShadow() {
+						s.releaseOpenAIForceProbeCooldown(account.ID, now)
 						return nil, err
 					}
 				} else if err := s.accountRepo.UpdateExtra(ctx, account.ID, updates); err != nil {
 					if !account.IsShadow() {
+						s.releaseOpenAIForceProbeCooldown(account.ID, now)
 						return nil, fmt.Errorf("persist OpenAI usage snapshot: %w", err)
 					}
 				} else {
@@ -976,15 +981,17 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 					usage.Source = "active"
 				}
 			} else if !account.IsShadow() {
+				s.releaseOpenAIForceProbeCooldown(account.ID, now)
 				return nil, fmt.Errorf("OpenAI usage API returned an empty snapshot")
 			}
 		}
 		if usage.Source != "active" {
+			s.releaseOpenAIForceProbeCooldown(account.ID, now)
 			// 二开的 spark 影子账号：强制刷新失败时保留上次快照并标错误，而不是让整个行报错。
 			usage.ErrorCode = errorCodeQuotaRefreshFailed
 			usage.Error = "Unable to refresh OpenAI quota; displayed values may be from an earlier observation"
 		}
-	} else if shouldRefreshOpenAICodexSnapshot(account, usage, now) && s.shouldProbeOpenAICodexSnapshot(account.ID, now) {
+	} else if !force && shouldRefreshOpenAICodexSnapshot(account, usage, now) && s.shouldProbeOpenAICodexSnapshot(account.ID, now) {
 		if adminaccess.RestrictedFromContext(ctx) != nil {
 			// 受限额度读取只调用额度 API，不生成 /responses 合成请求或消费重置次数。
 			if s.openAIQuotaService != nil {
