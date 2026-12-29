@@ -88,7 +88,9 @@ func TestOpenAIChatStreamReadErrorExhaustedKeepsStableCode(t *testing.T) {
 				require.Equal(t, http.StatusBadGateway, rec.Code)
 			}
 			require.Equal(t, service.OpenAIUpstreamHTTP2StreamErrorCode, gjson.Get(payload, "error.code").String(), "body: %q", body)
-			require.Equal(t, "Upstream HTTP/2 stream failed", gjson.Get(payload, "error.message").String())
+			// FORK-ANCHOR: stream-read-error-retry-guidance-test（二开：fork 提交 71c6805a0 给上游流读取错误
+			// 文案统一追加 " You can retry your request."，上游 0.2.33 用例仍断言旧文案。）
+			require.Equal(t, "Upstream HTTP/2 stream failed. You can retry your request.", gjson.Get(payload, "error.message").String())
 			require.Equal(t, "upstream_error", gjson.Get(payload, "error.type").String())
 		})
 	}

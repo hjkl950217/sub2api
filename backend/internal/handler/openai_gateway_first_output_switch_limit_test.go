@@ -138,7 +138,10 @@ func TestOpenAIFirstOutputSwitchLimitDefaultSwitchesOnce(t *testing.T) {
 	require.Equal(t, []int64{1, 2}, upstream.callIDs(), "zero-value config must keep the default one-switch budget")
 	require.Equal(t, http.StatusBadGateway, rec.Code)
 	require.Equal(t, "upstream_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
-	require.Equal(t, "Upstream service temporarily unavailable", gjson.GetBytes(rec.Body.Bytes(), "error.message").String())
+	// FORK-ANCHOR: first-output-switch-limit-test-upstream-message（二开：fork 提交 63dde898f 起
+	// handleFailoverExhausted 在非 401 时优先回传上游原文，first_output_timeout 的 ResponseBody
+	// message 为 "Upstream produced no output before the deadline"；上游 0.2.33 用例仍断言内置映射文案。）
+	require.Equal(t, "Upstream produced no output before the deadline", gjson.GetBytes(rec.Body.Bytes(), "error.message").String())
 }
 
 func TestOpenAIFirstOutputSwitchLimitTwoSwitchesRecoversOnThirdAccount(t *testing.T) {
@@ -165,5 +168,6 @@ func TestOpenAIFirstOutputSwitchLimitTwoSwitchesExhaustsAfterThirdTimeout(t *tes
 	require.Equal(t, []int64{1, 2, 3}, upstream.callIDs(), "two switches allow at most three attempts")
 	require.Equal(t, http.StatusBadGateway, rec.Code)
 	require.Equal(t, "upstream_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
-	require.Equal(t, "Upstream service temporarily unavailable", gjson.GetBytes(rec.Body.Bytes(), "error.message").String())
+	// FORK-ANCHOR: first-output-switch-limit-test-upstream-message（二开：同上，上游原文透传文案。）
+	require.Equal(t, "Upstream produced no output before the deadline", gjson.GetBytes(rec.Body.Bytes(), "error.message").String())
 }

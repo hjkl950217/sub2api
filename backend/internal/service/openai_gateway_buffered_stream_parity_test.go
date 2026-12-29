@@ -484,7 +484,9 @@ func TestBufferedCompat_SummaryPartsAreParagraphs(t *testing.T) {
 		t.Run(tc.name+" messages", func(t *testing.T) {
 			var want []string
 			for _, text := range tc.wantMessages {
-				want = append(want, fmt.Sprintf("thinking %q signature=%q", text, ""))
+				// FORK-ANCHOR: buffered-parity-synthetic-signature（二开：空签名 thinking 块在出站
+				// 转换时补合成签名防思考块泄露，流式与非流式两侧都带，断言随之取该值）
+				want = append(want, fmt.Sprintf("thinking %q signature=%q", text, syntheticThinkingSignature))
 			}
 			streamed := forwardBufferedParity(t, "/v1/messages", fmt.Sprintf(bufferedParityMessagesBody, true), tc.sse)
 			buffered := forwardBufferedParity(t, "/v1/messages", fmt.Sprintf(bufferedParityMessagesBody, false), tc.sse)

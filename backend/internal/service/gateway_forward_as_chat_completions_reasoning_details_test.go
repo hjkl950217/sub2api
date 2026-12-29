@@ -182,8 +182,12 @@ func TestChatReasoningDetails_NonAnthropicPathKeepsLegacyConversion(t *testing.T
 	require.NoError(t, err)
 
 	require.NotContains(t, string(input), "anthropic-thinking-v1:", "input: %s", input)
-	require.Len(t, gjson.ParseBytes(input).Array(), 2, "input: %s", input)
-	require.Equal(t, "<thinking>summary</thinking>\nchecking", gjson.GetBytes(input, "1.content.0.text").String())
+	// FORK-ANCHOR: reasoning-input-item-test（二开：reasoning_content 走标准 reasoning 输入项，
+	// 不再内联 <thinking> 文本；非 Anthropic 目标同样如此，故为 user + reasoning + assistant 三条）
+	require.Len(t, gjson.ParseBytes(input).Array(), 3, "input: %s", input)
+	require.Equal(t, "reasoning", gjson.GetBytes(input, "1.type").String())
+	require.Equal(t, "summary", gjson.GetBytes(input, "1.summary.0.text").String())
+	require.Equal(t, "checking", gjson.GetBytes(input, "2.content.0.text").String())
 }
 
 func TestChatReasoningDetails_RoundTripRestoresUpstreamThinkingBlocks(t *testing.T) {

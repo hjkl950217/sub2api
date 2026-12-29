@@ -126,11 +126,15 @@ func TestCNNativeAnthropicFinalReasoningCeiling(t *testing.T) {
 							require.Nil(t, result)
 							require.Empty(t, upstream.requests)
 							require.Equal(t, http.StatusForbidden, c.Writer.Status())
-							errorField := "error.type"
-							if endpoint == "responses" {
-								errorField = "error.code"
+							// FORK-ANCHOR: responses-error-body-type-spec（二开：writeResponsesError 按
+							// {type, code, param, message} 输出，permission_error 落在 error.type，
+							// error.code 为 null；此处按「类别字段取其一」断言，兼容两种错误体形态）
+							body := recorder.Body.Bytes()
+							deniedType := gjson.GetBytes(body, "error.type").String()
+							if deniedType == "" {
+								deniedType = gjson.GetBytes(body, "error.code").String()
 							}
-							require.Equal(t, "permission_error", gjson.GetBytes(recorder.Body.Bytes(), errorField).String())
+							require.Equal(t, "permission_error", deniedType, "body: %s", body)
 							continue
 						}
 						require.NoError(t, err)

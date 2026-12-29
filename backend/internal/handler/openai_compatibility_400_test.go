@@ -569,19 +569,37 @@ func TestOpenAICompatibility400DisabledQueuePingBaseline(t *testing.T) {
 				h.ChatCompletions(c)
 				// 吸收上游 0.2.32 keepalive 提交（f05fbb5ff/b45056f4e 等）：响应已以 SSE 提交
 				// （queue ping 已 flush）后，chat 错误改写 SSE error 帧（data: 行 + 空行），
-				// 不再回落到裸 JSON。/v1/responses 分支未变，仍写原始 JSON 错误（见下）。
+				// 不再回落到裸 JSON。
 				want = `data: {"error":{"message":"Unsupported content type","type":"invalid_request_error"}}` + "\n\n"
 			} else {
 				c.Request = httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"gpt-5.2","stream":true,"input":"hello"}`))
 				h.Responses(c)
+				// FORK-ANCHOR: compat400-queue-ping-responses-failed-event（二开：适配上游 0.2.33 提交 6c2ff57bc，
+				// 响应已以 SSE 提交（queue ping 已 flush）后，原生 /v1/responses 的确定性 400 经
+				// writeOpenAIUpstreamClientError → isOpenAISSEStreamCommitted 改写 response.failed 终止事件，
+				// 不再把裸 JSON 追加进已提交的 SSE 流；事件 id/created_at 随机，按字段断言。）
 			}
 			require.Equal(t, []int64{1}, upstream.calls)
 			require.Equal(t, 200, rec.Code)
 			require.Equal(t, "text/event-stream", rec.Result().Header.Get("Content-Type"))
-			// 先 flush queue ping 注释；随后 chat 分支写 SSE error 帧（上游 0.2.32 keepalive 后语义），
-			// responses 分支仍写原始 JSON 错误（v0.2.26 起的既有行为，未变）。
+			// 先 flush queue ping 注释；随后 chat 分支写 SSE error 帧、responses 分支写
+			// response.failed 终止事件（上游 0.2.33 起 SSE 已提交后的统一语义）。
 			require.True(t, strings.HasPrefix(rec.Body.String(), string(SSEPingFormatComment)))
-			require.Equal(t, want, strings.TrimLeft(rec.Body.String(), ":\n"))
+			tail := strings.TrimLeft(rec.Body.String(), ":\n")
+			if chat {
+				require.Equal(t, want, tail)
+				return
+			}
+			require.True(t, strings.HasPrefix(tail, "event: response.failed\ndata: "), "body: %q", tail)
+			payload := strings.TrimSuffix(strings.TrimPrefix(tail, "event: response.failed\ndata: "), "\n\n")
+			require.Equal(t, "response.failed", gjson.Get(payload, "type").String())
+			require.Equal(t, int64(0), gjson.Get(payload, "sequence_number").Int())
+			require.Equal(t, "response", gjson.Get(payload, "response.object").String())
+			require.Equal(t, "failed", gjson.Get(payload, "response.status").String())
+			require.Equal(t, "gpt-5.2", gjson.Get(payload, "response.model").String())
+			require.Equal(t, "unsupported_content_type", gjson.Get(payload, "response.error.code").String())
+			require.Equal(t, "Unsupported content type", gjson.Get(payload, "response.error.message").String())
+			require.True(t, gjson.Get(payload, "response.output").IsArray())
 		})
 	}
 }

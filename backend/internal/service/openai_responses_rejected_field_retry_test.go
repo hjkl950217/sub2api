@@ -637,9 +637,12 @@ func TestOpenAIGatewayServiceProactivelyStripsCrossProviderReasoningContent(t *t
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Len(t, upstream.bodies, 1, "reasoning content should be normalized before the first upstream request")
-	require.Equal(t, "reasoning", gjson.GetBytes(upstream.bodies[0], "input.5.type").String())
-	require.False(t, gjson.GetBytes(upstream.bodies[0], "input.5.content").Exists())
-	require.Equal(t, "keep", gjson.GetBytes(upstream.bodies[0], "input.5.summary.0.text").String())
+	// FORK-ANCHOR: r2r-official-openai-summary-only-reasoning-strip-spec（二开：发往官方 OpenAI
+	// Responses 端点前，无 encrypted_content 的 summary-only reasoning 项整条剔除（该端点会 400），
+	// 而不是保留条目只删 content；因此这里断言 reasoning 项已不存在、其余 5 项保序。）
+	require.Equal(t, int64(5), gjson.GetBytes(upstream.bodies[0], "input.#").Int())
+	require.False(t, strings.Contains(string(upstream.bodies[0]), `"reasoning"`), "body: %s", upstream.bodies[0])
+	require.Equal(t, "five", gjson.GetBytes(upstream.bodies[0], "input.4.content").String())
 }
 
 func TestOpenAIGatewayServicePreservesReasoningContentForCustomBaseURL(t *testing.T) {

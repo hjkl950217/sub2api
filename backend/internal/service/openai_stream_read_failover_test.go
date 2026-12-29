@@ -195,7 +195,9 @@ func TestResponsesStreamReadErrorAfterOutputIsRecorded(t *testing.T) {
 		wantBody    string
 	}{
 		{"native", false, streamReadFailoverDelta + "event: error\n" +
-			`data: {"type":"error","sequence_number":0,"code":"upstream_http2_stream_error","message":"Upstream HTTP/2 stream failed","param":null}` + "\n\n"},
+			// FORK-ANCHOR: stream-read-error-retry-guidance-test（二开：fork 提交 71c6805a0 给上游流读取错误
+			// 文案统一追加 " You can retry your request."，上游 0.2.33 用例仍断言旧文案。）
+			`data: {"type":"error","sequence_number":0,"code":"upstream_http2_stream_error","message":"Upstream HTTP/2 stream failed. You can retry your request.","param":null}` + "\n\n"},
 		{"passthrough", true, streamReadFailoverDelta},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

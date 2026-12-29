@@ -48,6 +48,9 @@ func TestAnthropicRequestPreservesLargeIntegers(t *testing.T) {
 		rejections []string
 		success    string
 		run        func(*GatewayService, *gin.Context, *Account, *ParsedRequest) error
+		// FORK-ANCHOR: signature-retry-no-tool-downgrade（二开：wantErr 非空表示该用例期望请求
+		// 直接失败、不再发降级重试；用于工具签名错误这类不做二阶段降级的场景）
+		wantErr string
 	}{
 		{
 			name:    "empty text block",
@@ -94,6 +97,9 @@ func TestAnthropicRequestPreservesLargeIntegers(t *testing.T) {
 			rejections: []string{signatureError, toolSignatureError},
 			success:    okResponse,
 			run:        forward,
+			// FORK-ANCHOR: signature-retry-no-tool-downgrade（二开：#8881 起不再把 tool_use/tool_result
+			// 降级为纯文本——那会把工具调用当普通对话发给上游、污染后续上下文；工具签名错误时请求直接失败）
+			wantErr: "Invalid signature in tool_use block",
 		},
 		{
 			name:       "count_tokens signature retry",
@@ -148,7 +154,15 @@ func TestAnthropicRequestPreservesLargeIntegers(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 
-			require.NoError(t, tt.run(svc, c, tt.account, parsed))
+			err := tt.run(svc, c, tt.account, parsed)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				// 不做工具块降级：首个 rejection 之后只再发了一次 thinking 变形重试，
+				// 上游第二次拒绝（工具签名）即直接把错误返回客户端。
+				require.Len(t, upstream.requestBodies, len(tt.rejections))
+				return
+			}
+			require.NoError(t, err)
 			require.Len(t, upstream.requestBodies, len(tt.rejections)+1)
 			sent := string(upstream.requestBodies[len(tt.rejections)])
 			if tt.block != "" {

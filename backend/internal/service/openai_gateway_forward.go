@@ -1099,8 +1099,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					usedTargetedStrip = true
 				}
 			}
-			if !removedReasoningItems {
-				removedReasoningItems = stripOpenAIUnhydratableEncryptedContent(wsReqBody)
+			// FORK-ANCHOR: invalid-encrypted-content-parts-on-targeted-retry（二开：精准剥离只覆盖
+			// reasoning/compaction 项，content[] 里的 encrypted_content 分片不在 lineage 摘要内；
+			// 上游 0.2.33 精准重试分支会漏剥这类分片（PR #9192 的剥离语义），这里统一补剥。）
+			if trimOpenAIEncryptedContentParts(wsReqBody) {
+				removedReasoningItems = true
+			}
+			if !usedTargetedStrip && stripOpenAIUnhydratableEncryptedContent(wsReqBody) {
+				removedReasoningItems = true
 			}
 			if !removedReasoningItems {
 				logOpenAIWSModeInfo(
@@ -1502,8 +1508,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 							usedTargetedStrip = true
 						}
 					}
-					if !removed {
-						removed = stripOpenAIUnhydratableEncryptedContent(decoded)
+					// FORK-ANCHOR: invalid-encrypted-content-parts-on-targeted-retry（二开：精准剥离只覆盖
+					// reasoning/compaction 项，content[] 里的 encrypted_content 分片不在 lineage 摘要内；
+					// 上游 0.2.33 精准重试分支会漏剥这类分片（PR #9192 的剥离语义），这里统一补剥。）
+					if trimOpenAIEncryptedContentParts(decoded) {
+						removed = true
+					}
+					if !usedTargetedStrip && stripOpenAIUnhydratableEncryptedContent(decoded) {
+						removed = true
 					}
 					if removed {
 						body, err = marshalOpenAIUpstreamJSON(decoded)

@@ -415,8 +415,19 @@ func applyAnthropicBufferedContentDelta(finalResp *apicompat.AnthropicResponse, 
 // chatReplaysAnthropicThinking reports whether Chat carries signed thinking blocks for the
 // upstream model: one that signs them, under a name /v1/messages also treats as Claude.
 // A prefixed spelling such as anthropic/claude-opus-5-5 passes the first test only.
+//
+// FORK-ANCHOR: cc-replay-gate-bare-model-only（二开：thinking-protocol-prefix-normalization 让
+// ShouldPreFilterThinkingBlocks 对带 provider/区域前缀的模型名也判 anthropic-strict，但
+// /v1/messages 只把裸名当 Claude，回放门控因此额外要求裸名）
 func chatReplaysAnthropicThinking(mappedModel string) bool {
-	return isClaude55SignedThinkingModel(mappedModel) && ShouldPreFilterThinkingBlocks(mappedModel)
+	if !isClaude55SignedThinkingModel(mappedModel) {
+		return false
+	}
+	bare := strings.ToLower(strings.TrimSpace(mappedModel))
+	if bare != normalizeThinkingProtocolModelID(bare) {
+		return false
+	}
+	return ShouldPreFilterThinkingBlocks(mappedModel)
 }
 
 // thinkingBlockDeletions returns the edits that delete the thinking and redacted_thinking
