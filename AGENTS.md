@@ -33,6 +33,8 @@ git remote -v
 
 合并后 CI run 52262907426 的 43 条测试失败已逐项判定并修复（提交 `418e4ee25`、`1b96f85e4`、`770d254e9`、`0cace0b0b`；判定表见 `合并判定清单.md`「2026-12-29 合并上游 0.2.33 后测试失败逐项判定」节），锚点 1851 → 1870（新增 17 个名 / 24 处、消失 4 个名：`queue-ping-format-alias`、`mtr-refusal-prefix-once{,-helper,-state}`），登记见 `锚点清单.md` 主表末段。
 
+0.2.33 已发版并部署 NAS：backend-ci run `52456059706`（head `e26fb069a`）六作业全绿后跑 `release.yml`（run `52459667568`，`-f tag=main -f use_version_file=true -f simple_release=true`），tag `v0.2.33` 重建指向 `e26fb069a`；NAS 容器 `dockerdata-sub2api-1` 回读 revision `e26fb069a`、版本 `0.2.33`、`/health` 200，旧镜像留 `rollback-b60651c88`。
+
 ### 2.0 标记纪律（强制，长空 2026-09-30 定）
 
 **所有改动过的上游源码文件——前端和后端都算——必须在每处改动的紧邻位置带一个 `FORK-ANCHOR` 标记。**
